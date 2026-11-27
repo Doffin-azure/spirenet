@@ -12,10 +12,11 @@ GitHub Release 中。
 > SpireNet 是独立项目，与 Mega Crit 没有任何关联，也未获其认可。仓库中不包含任何游戏文件、游戏代码或游戏文本。
 > 运行需要你自己拥有的正版游戏。
 
-## 结果
+## 结果（`v1.1`，游戏 `v0.113.1`）
 
 纯网络、贪心选择、对局时不做任何搜索。进阶 10，每个角色 1,000 个固定种子
-（`eval/panels/<角色>-a10-dev1000.json`），每个种子打一局。
+（`eval/panels/<角色>-a10-dev1000.json`），每个种子打一局，测于《杀戮尖塔 2》**v0.113.1**
+（发行标签 [`v1.1`](https://github.com/YuuLuo/spirenet/releases/tag/v1.1)）。
 
 | 角色 | 模型 | 参数量 | 训练样本数 | 胜场 | 胜率（95% 置信区间） |
 |---|---|---:|---:|---:|---|
@@ -26,7 +27,13 @@ GitHub Release 中。
 
 ¹ 同一批 1,000 个种子跑了两次（788 胜和 812 胜）。
 
-- 胜率是在 Windows 上用本仓库的代码和宿主测得的（`spire.habit_eval`，见[评测](#评测)）。
+- 上表胜率是在 Windows 上使用 `v1.1` 标签与游戏 **v0.113.1** 测得的（`spire.habit_eval`）。
+  如需原样复现 `v1.1` 在 `v0.113.1` 上的结果，请执行 `git checkout v1.1` 并按其 README 操作。
+- 在游戏 **v0.114.0** 中，静默猎手、故障机器人与铁甲战士没有卡牌、遗物或药水改动（铁甲战士仅修了一处
+  `UnmovablePower` 计数问题），而**愚者（Fool）**约 55% 的牌池被大幅重做（新增 `OPTIMISM`、`TWIN_SHOT`，
+  移除 `RAPID_SHOT`，旋律/塔罗大幅削弱、箭矢大幅加强）。`v1.1` 权重可以无损迁移到只追加的 `v0.114.0`
+  词表且张量形状完全不变（见下方第 5 步），但迁移后的 `v1.1` 愚者权重**未针对 v0.114.0 重做重新训练**，
+  不会复现上表在 `v0.113.1` 上的胜率。`v0.114.0` 的正式 1,000 局胜率将在发布新的 `v0.114.0` 权重后另行公布。
 - 置信区间为 Wilson 区间。1,000 局读数的二项标准误约 1.3 个百分点。此外 GPU 上的贪心对局不能逐位复现（bf16 下的近似
   平局、批次组成不同）：同一份故障机器人权重在同一批种子上跑两次，1,000 局里有 100 局结果翻转，总胜率相差 2.4 个百分点。
   比较模型时请用同一批种子做配对，并且不只跑一次。
@@ -84,9 +91,10 @@ docs/                 训练说明
   （分叉服务使用 `fork(2)`）。
 - .NET 9 SDK。
 - Python 3.11+、带 CUDA 的 PyTorch 2.7+、NumPy。一张 NVIDIA 显卡（评测一张就够）。
-- 《杀戮尖塔 2》**v0.113.1**（`sts2.dll` 的 SHA256 为
-  `62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`）。宿主拒绝其他任何版本。
-  如果你的游戏已经更新，可以用 Steam 的 depot 下载取回旧版本。
+- 《杀戮尖塔 2》**v0.114.0**（`sts2.dll` 的 SHA256 为
+  `ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d`）。宿主拒绝其他任何版本。
+  如果你仍在使用游戏 **v0.113.1**（`62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`），
+  请检出旧标签 `v1.1`（`git checkout v1.1`）。若本地版本不匹配，可用 Steam 的 depot 下载取回对应版本。
 
 ### 1–3. 用你的游戏编译宿主
 
@@ -116,7 +124,7 @@ dotnet build host/SpireHost/SpireHost.csproj -c Release -nodeReuse:false -p:UseS
    中抽取英文本地化表，打包成宿主读取的格式。写入任何文件之前，它会先校验 `sts2.dll` 和本地化包的哈希。
 2. `make-publicized` 生成 `sts2.dll` 的编译期引用，运行时从不加载它。
 3. `--export-vocab` 从你的游戏生成 `catalog.json`（卡牌、遗物、怪物的静态数据，含卡牌文本）。输出必须是
-   vocab 哈希 `0xB824481A`、catalog 哈希 `0x6D9889A2`，且 `merge_report` 为空；已发布的权重拒绝其他哈希。
+   vocab 哈希 `0x82D83FD5`、catalog 哈希 `0x664D4DF9`，且 `merge_report` 为空；权重拒绝其他哈希。
    第二次编译会把 catalog 复制到可执行文件旁边。
 
 `py/configs/` 中的启动配置使用 `host/out/bin/SpireHost/release/` 下的编译结果。重新编译会覆盖这些文件，
@@ -133,17 +141,36 @@ python py/native/build.py                         # 可选的 C 加速模块（L
 如果 pip 会装成 CPU 版 PyTorch，请先安装与你的 CUDA 版本匹配的 PyTorch。所有命令都在 `py/` 下运行
 （`python -m spire.<模块>`），不需要把它安装成包。C 加速模块只让 tokenize 更快，没有它时走 NumPy 路径，结果完全相同。
 
-### 5. 下载权重
+### 5. 下载（或迁移）权重
 
-从 Release 下载 `*-ema.pt` 放到 `checkpoints/`，并用 `models/SHA256SUMS` 校验。文件中只有对局使用的 EMA 权重（`ema`）、
-模型与 tokenizer 配置（`extra`）、训练计数器和 PPO 配置。
+从 GitHub Release 下载 `*-ema.pt` 放到 `checkpoints/`，并用 `models/SHA256SUMS` 校验。文件中只有对局使用的
+EMA 权重（`ema`）、模型与 tokenizer 配置（`extra`）、训练计数器和 PPO 配置。
+
+如果你要在当前 **v0.114.0** 宿主上运行 `v1.1`（`v0.113.1`）权重，需先做一次无损词表迁移（所有旧 ID 与张量
+逐位不变，无需调整权重形状）。在仓库根目录：
+
+```
+# 导出一次 v1.1（v0.113.1）词表
+git show v1.1:host/vocab/vocab.json > host/out/vocab-v01131.json
+
+# 将 v1.1 权重迁移到 v0.114.0（在 py/ 下运行）
+python -B scripts/migrate_vocab.py \
+  --in ../checkpoints/silent-19m-ema.pt \
+  --out ../checkpoints/silent-19m-v01140-ema.pt \
+  --old-vocab ../host/out/vocab-v01131.json \
+  --new-vocab ../host/vocab/vocab.json \
+  --new-catalog ../host/vocab/catalog.json \
+  --removal-ratings configs/removal-ratings.json
+```
+
+（Windows PowerShell 下换行请用 `` ` ``，导出旧词表请用 `cmd /c "git show v1.1:host/vocab/vocab.json > host\out\vocab-v01131.json"` 以保持无 BOM UTF-8。）
 
 ### 评测
 
 在 `py/` 下运行（Windows 用 `configs/real_host.toml`，Linux 用 `configs/hosts/linux.toml`）：
 
 ```
-python -B -m spire.habit_eval --checkpoint ../checkpoints/silent-19m-ema.pt \
+python -B -m spire.habit_eval --checkpoint ../checkpoints/silent-19m-v01140-ema.pt \
   --host-config configs/real_host.toml --panel ../eval/panels/SILENT-a10-dev1000.json \
   --habit baseline --commit-select on --removal-rule configs/removal-ratings.json --rules-mode free \
   --envs 16 --gamelog-games 0 --out ../eval/results/silent-19m

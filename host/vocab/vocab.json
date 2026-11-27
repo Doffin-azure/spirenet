@@ -746,9 +746,13 @@
     "WROUGHT_IN_WAR",
     "YAH",
     "YOGA",
-    "ZAP"
+    "ZAP",
+    "OPTIMISM",
+    "TWIN_SHOT"
    ],
-   "retired": []
+   "retired": [
+    "RAPID_SHOT"
+   ]
   },
   "card_pool": {
    "entries": [
@@ -942,7 +946,9 @@
     "Away",
     "Destroyed"
    ],
-   "retired": []
+   "retired": [
+    "Destroyed"
+   ]
   },
   "enum:AscensionLevel": {
    "entries": [
@@ -2523,7 +2529,9 @@
     "YAH_POWER",
     "YOU_ARE_MINE_POWER"
    ],
-   "retired": []
+   "retired": [
+    "FREE_CARD_POWER"
+   ]
   },
   "prompt_key": {
    "entries": [
@@ -2585,9 +2593,13 @@
     "relics/GAMBLING_CHIP.selectionScreenPrompt",
     "relics/SEA_GLASS.selectionScreenPrompt",
     "gameplay_ui/CHOOSE_CARD_HEADER",
-    "gameplay_ui/CHOOSE_CARD_UPGRADE_HEADER"
+    "gameplay_ui/CHOOSE_CARD_UPGRADE_HEADER",
+    "cards/WAH_KI.selectionScreenPrompt"
    ],
-   "retired": []
+   "retired": [
+    "cards/ARROW_STAB.selectionScreenPrompt",
+    "cards/RECALL.selectionScreenPrompt"
+   ]
   },
   "relic": {
    "entries": [
@@ -4466,11 +4478,14 @@
      "var_class": "PowerVar"
     }
    },
-   "retired": []
+   "retired": [
+    "CalculatedStretch",
+    "Upgraded"
+   ]
   }
  },
- "game_version": "v0.113.1",
+ "game_version": "v0.114.0",
  "schema": 1,
- "sts2_sha256": "62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3",
- "vocab_version": 3
+ "sts2_sha256": "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d",
+ "vocab_version": 4
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
@@ -605,8 +606,23 @@ internal sealed partial class HookCache
         if (runGlobalHooks)
         {
             num = ModifyDamage(card.Owner.RunState, card.CombatState, target, card.Owner.Creature, dv.BaseValue, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
+            if (target != null)
+            {
+                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, target, num, dv.Props, card.Owner.Creature, card);
+            }
         }
         dv.PreviewValue = num;
+    }
+
+    private static decimal PreviewDamageResultSum(IRunState runState, ICombatState? combatState, Creature target, decimal damage, ValueProp props, Creature? dealer, CardModel cardSource)
+    {
+        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
+        int sum = 0;
+        for (int i = 0; i < list.Count; i++)
+        {
+            sum += list[i].TotalDamage + list[i].OverkillDamage;
+        }
+        return sum;
     }
 
     /// <summary>OstyDamageVar.UpdateCardPreview (Localization.DynamicVars/OstyDamageVar.cs).</summary>
@@ -627,6 +643,10 @@ internal sealed partial class HookCache
         {
             ICombatState? combatState = card.CombatState ?? card.Owner.Creature.CombatState;
             num = ModifyDamage(card.Owner.RunState, combatState, target, card.Owner.Osty, dv.BaseValue, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
+            if (target != null)
+            {
+                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, target, num, dv.Props, card.Owner.Creature, card);
+            }
         }
         dv.PreviewValue = num;
     }
@@ -675,7 +695,12 @@ internal sealed partial class HookCache
         if (runGlobalHooks)
         {
             ICombatState? combatState = card.CombatState ?? card.Owner.Creature.CombatState;
-            dv.PreviewValue = ModifyDamage(card.Owner.RunState, combatState, target, dv.IsFromOsty ? card.Owner.Osty : card.Owner.Creature, num, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
+            num = ModifyDamage(card.Owner.RunState, combatState, target, dv.IsFromOsty ? card.Owner.Osty : card.Owner.Creature, num, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
+            if (target != null)
+            {
+                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, target, num, dv.Props, card.Owner.Creature, card);
+            }
+            dv.PreviewValue = Math.Max(num, 0m);
         }
         else if (!card.IsEnchantmentPreview)
         {
@@ -684,9 +709,8 @@ internal sealed partial class HookCache
                 num += enchantment.EnchantDamageAdditive(num, dv.Props);
                 num *= enchantment.EnchantDamageMultiplicative(num, dv.Props);
             }
-            dv.PreviewValue = num;
+            dv.PreviewValue = Math.Max(num, 0m);
         }
-        dv.PreviewValue = Math.Max(dv.PreviewValue, 0m);
     }
 
     /// <summary>CalculatedBlockVar.UpdateCardPreview (Localization.DynamicVars/CalculatedBlockVar.cs).</summary>

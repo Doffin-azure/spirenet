@@ -13,10 +13,11 @@ release.
 > SpireNet is an independent project. It is not affiliated with or endorsed by Mega Crit. The repository
 > contains no game files, game code or game text. Running it requires your own copy of the game.
 
-## Results
+## Results (`v1.1` on game `v0.113.1`)
 
 Raw network, greedy, no search at play time. Ascension 10, 1,000 fixed seeds per character
-(`eval/panels/<CHARACTER>-a10-dev1000.json`), one game per seed.
+(`eval/panels/<CHARACTER>-a10-dev1000.json`), one game per seed, measured on *Slay the Spire 2* **v0.113.1**
+(release tag [`v1.1`](https://github.com/YuuLuo/spirenet/releases/tag/v1.1)).
 
 | Character | Model | Parameters | Training samples | Wins | Win rate (95 % CI) |
 |---|---|---:|---:|---:|---|
@@ -27,8 +28,15 @@ Raw network, greedy, no search at play time. Ascension 10, 1,000 fixed seeds per
 
 ¹ Two runs of the same 1,000 seeds (788 and 812 wins).
 
-- The win rates were measured on Windows with the code and host in this repository (`spire.habit_eval`,
-  see [Evaluate](#evaluate)).
+- The win rates above were measured on Windows on game **v0.113.1** using tag `v1.1` (`spire.habit_eval`).
+  To reproduce `v1.1` on `v0.113.1` verbatim, run `git checkout v1.1` and follow its README.
+- On game **v0.114.0**, Silent, Defect and Ironclad had no card, relic or potion changes (Ironclad had one
+  `UnmovablePower` bugfix), while **Fool** had ~55 % of its card pool reworked (added `OPTIMISM` and
+  `TWIN_SHOT`, removed `RAPID_SHOT`, heavy Melody/Tarot nerfs and Arrow buffs). The `v1.1` weights migrate
+  losslessly to the append-only `v0.114.0` vocabulary with identical tensor shapes (see step 5 below), but
+  the migrated `v1.1` Fool weights are **not** retrained for the `v0.114.0` rework and will not reproduce the
+  `v0.113.1` win rate above. Formal 1,000-seed `v0.114.0` win rates will be reported separately once new
+  `v0.114.0` release weights are published.
 - The 95 % interval is the Wilson interval. A 1,000-game reading has a binomial standard error of about 1.3
   points. Greedy play is also not bit-for-bit repeatable on a GPU (near-ties in bf16, batch composition): in
   two runs of the same Defect weights on the same seeds, 100 of 1,000 games changed outcome and the totals
@@ -98,9 +106,11 @@ docs/                 training notes
   ExIt workers need Linux (the fork server uses `fork(2)`).
 - .NET 9 SDK.
 - Python 3.11+, PyTorch 2.7+ with CUDA, NumPy. An NVIDIA GPU (one is enough for evaluation).
-- *Slay the Spire 2* **v0.113.1** (`sts2.dll` SHA256
-  `62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`). The host refuses any other build.
-  If your installation has updated, Steam's depot download can fetch the old build.
+- *Slay the Spire 2* **v0.114.0** (`sts2.dll` SHA256
+  `ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d`). The host refuses any other build.
+  For game **v0.113.1** (`62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`), check out tag
+  `v1.1` (`git checkout v1.1`). If your installation is on a different version, Steam's depot download can
+  fetch the matching build.
 
 ### 1–3. Build the host from your game
 
@@ -131,9 +141,8 @@ dotnet build host/SpireHost/SpireHost.csproj -c Release -nodeReuse:false -p:UseS
    It checks the `sts2.dll` and bundle hashes before writing anything.
 2. `make-publicized` makes a compile-time reference of `sts2.dll`; it is never loaded at run time.
 3. `--export-vocab` writes `catalog.json` (static card, relic and monster data, including card text)
-   from your game. It must print vocab hash `0xB824481A`, catalog hash `0x6D9889A2` and an empty
-   `merge_report`; the released weights refuse other hashes. The second build copies the catalog next to
-   the executable.
+   from your game. It must print vocab hash `0x82D83FD5`, catalog hash `0x664D4DF9` and an empty
+   `merge_report`; weights refuse other hashes. The second build copies the catalog next to the executable.
 
 The launch specs in `py/configs/` start the build in `host/out/bin/SpireHost/release/`. A rebuild replaces
 those files, so for long training runs make an immutable dist (`make-dist`, see `host/README.md`) and point
@@ -151,18 +160,38 @@ Install the PyTorch build that matches your CUDA version first if pip would pick
 commands run from `py/` (`python -m spire.<module>`); nothing needs to be installed as a package. The C
 kernels only make tokenization faster; without them the NumPy path gives identical results.
 
-### 5. Download the weights
+### 5. Download (or migrate) the weights
 
-Download the `*-ema.pt` files from the release into `checkpoints/` and check them against
+Download the `*-ema.pt` files from the GitHub release into `checkpoints/` and verify them against
 `models/SHA256SUMS`. They contain only the EMA weights used for play (`ema`), the model and tokenizer
 configuration (`extra`), the training counters and the PPO configuration.
+
+If you are using the `v1.1` (`v0.113.1`) weights with this **v0.114.0** host, migrate them once to the
+append-only `v0.114.0` vocabulary and catalog (zero tensor resizing; all existing IDs and weights remain
+bit-identical). From the repository root:
+
+```
+# Extract the v1.1 (v0.113.1) vocab once
+git show v1.1:host/vocab/vocab.json > host/out/vocab-v01131.json
+
+# Migrate a v1.1 checkpoint to v0.114.0 (run from py/)
+python -B scripts/migrate_vocab.py \
+  --in ../checkpoints/silent-19m-ema.pt \
+  --out ../checkpoints/silent-19m-v01140-ema.pt \
+  --old-vocab ../host/out/vocab-v01131.json \
+  --new-vocab ../host/vocab/vocab.json \
+  --new-catalog ../host/vocab/catalog.json \
+  --removal-ratings configs/removal-ratings.json
+```
+
+(On Windows PowerShell, use `` ` `` for line continuation and `cmd /c "git show v1.1:host/vocab/vocab.json > host\out\vocab-v01131.json"` so the output stays UTF-8 without BOM.)
 
 ### Evaluate
 
 From `py/` (Windows uses `configs/real_host.toml`, Linux `configs/hosts/linux.toml`):
 
 ```
-python -B -m spire.habit_eval --checkpoint ../checkpoints/silent-19m-ema.pt \
+python -B -m spire.habit_eval --checkpoint ../checkpoints/silent-19m-v01140-ema.pt \
   --host-config configs/real_host.toml --panel ../eval/panels/SILENT-a10-dev1000.json \
   --habit baseline --commit-select on --removal-rule configs/removal-ratings.json --rules-mode free \
   --envs 16 --gamelog-games 0 --out ../eval/results/silent-19m

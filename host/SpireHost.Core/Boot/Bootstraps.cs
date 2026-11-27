@@ -90,7 +90,7 @@ public static class SaveBootstrap
 }
 
 /// <summary>
-/// Builds the game's LocManager from a pinned English bundle (extracted from the game's own
+/// Builds the game's LocManager from the pinned English bundle (extracted from the game's own
 /// res://localization/eng/*.json) without Godot FileAccess. The game's own formatter set
 /// (LocManager.LoadLocFormatters) is used unchanged, so LocString formatting runs original code.
 /// </summary>
@@ -98,16 +98,8 @@ public static class LocalizationBootstrap
 {
     public const string BundleName = "fair-localization-eng.json";
 
-    /// <summary>
-    /// SHA256 -> game version of the accepted bundles: the v0.113.0 bundle, and the v0.113.1 bundle that
-    /// host\tools\prepare_game_dir.py builds from SlayTheSpire2.pck. Same 46 tables and 7749 keys; they differ only
-    /// in four values of the table "epochs" (timeline text).
-    /// </summary>
-    public static readonly IReadOnlyDictionary<string, string> AcceptedBundles = new Dictionary<string, string>
-    {
-        { "3c157b72e3f2f3a462b0caf854168a65ca165ddb1891ef6d425c39db41c9eae1", "v0.113.0" },
-        { "7ed2a457ca4073b5f7b2b8abe497b53da428e63a02b838aefb6230106ccb669e", "v0.113.1" },
-    };
+    /// <summary>SHA256 of the v0.114.0 English bundle that host\tools\prepare_game_dir.py builds from SlayTheSpire2.pck.</summary>
+    public const string ExpectedBundleSha256 = "930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb";
 
     public static int Tables;
     public static int Entries;
@@ -116,15 +108,15 @@ public static class LocalizationBootstrap
     {
         byte[] bytes = File.ReadAllBytes(Path.Combine(GameAssemblies.GameDir, BundleName));
         string sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        if (!AcceptedBundles.TryGetValue(sha, out string? version))
+        if (sha != ExpectedBundleSha256)
         {
             throw new InvalidOperationException("Localization bundle hash mismatch: " + sha + " (build host\\game with host\\tools\\prepare_game_dir.py)");
         }
         using JsonDocument doc = JsonDocument.Parse(bytes);
         JsonElement root = doc.RootElement;
-        if (root.GetProperty("version").GetString() != version || root.GetProperty("language").GetString() != "eng")
+        if (root.GetProperty("version").GetString() != "v0.114.0" || root.GetProperty("language").GetString() != "eng")
         {
-            throw new InvalidOperationException("Localization bundle is not " + version + "/eng.");
+            throw new InvalidOperationException("Localization bundle is not v0.114.0/eng.");
         }
         if (LocManager.Instance != null)
         {
@@ -162,7 +154,7 @@ public static class LocalizationBootstrap
         Tables = tables.Count;
         Entries = entries;
         PatchRegistry.Note("localization-managed-tables", "MegaCrit.Sts2.Core.Localization.LocManager (constructed without its Godot file loader)", "reflection construct", PatchCategory.Plumbing,
-            $"LocManager.Instance is populated from a pinned eng bundle ({tables.Count} tables, {entries} entries, sha256 one of LocalizationBootstrap.AcceptedBundles) instead of res:// FileAccess. " +
+            $"LocManager.Instance is populated from the pinned eng bundle ({tables.Count} tables, {entries} entries, sha256 {ExpectedBundleSha256.Substring(0, 12)}...) instead of res:// FileAccess. " +
             "Formatters are the game's own (LoadLocFormatters). Text never reaches the policy; it exists so that game code that formats strings behaves as in the real game.");
     }
 

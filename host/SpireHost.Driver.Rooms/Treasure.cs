@@ -264,7 +264,7 @@ internal sealed class TreasureHandler : IRoomHandler
                 if (client != null)
                 {
                     RoomsProbe.RemoteTreasurePicks++;
-                    client.SendAction(new PickRelicAction(client.Player, a.Source.Index));
+                    client.SendAction(new PickRelicAction(client.Player, a.Source.Index, sync._currentRound));
                 }
                 else
                 {
