@@ -350,7 +350,8 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         // RESET, erratum H5; bit 8 FORECAST for 1-4 seats, notes/forecast/contract.md 2.1): a client that believes in an
         // option this host does not have must hear about it.
         // Bit 9 CALC (notes/calc/contract.md 2.1) for 1-4 seats, only together with bit 4 TARGET_PREVIEWS.
-        int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc;
+        // Bit 11 KNOWN_DRAW_POSITIONS (GitHub Issue #2) for 1-4 seats.
+        int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions;
         if ((c.Flags & ~definedFlags) != 0)
         {
             why = "RESET flags 0x" + c.Flags.ToString("X") + " contain undefined bits";

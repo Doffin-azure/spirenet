@@ -443,12 +443,47 @@ public sealed class LeakProbe : IEpisodeObserver
                 {
                     continue;
                 }
+                if (t == PileType.Draw && _enc.Options.KnownDrawPositions)
+                {
+                    PlayerDrawKnowledge? dk = ctx.DrawKnowledge.TryGet(p);
+                    if (dk != null && dk.HasAnyConstraint)
+                    {
+                        dk.VerifyAgainstLive(pile._cards);
+                        int n = pile._cards.Count;
+                        int top = dk.Top.Count;
+                        int tu = dk.TopUnordered.Count;
+                        int bot = dk.Bottom.Count;
+                        int bu = dk.BottomUnordered.Count;
+                        int unkStart = top + tu;
+                        int unkCount = n - top - tu - bu - bot;
+                        bool anySlice = tu > 1 || unkCount > 1 || bu > 1;
+                        if (!anySlice)
+                        {
+                            continue;
+                        }
+                        undo.Add(RestoreList(pile._cards));
+                        if (tu > 1) ShuffleSlice(pile._cards, top, tu);
+                        if (unkCount > 1) ShuffleSlice(pile._cards, unkStart, unkCount);
+                        if (bu > 1) ShuffleSlice(pile._cards, n - bot - bu, bu);
+                        continue;
+                    }
+                }
                 undo.Add(RestoreList(pile._cards));
                 pile._cards.Reverse(); // guaranteed different order, then random
                 Shuffle(pile._cards);
             }
         }
         return Combine(undo);
+    }
+
+    private void ShuffleSlice<TItem>(List<TItem> list, int start, int count)
+    {
+        list.Reverse(start, count);
+        for (int i = count - 1; i > 0; i--)
+        {
+            int j = _rng.Next(i + 1);
+            (list[start + i], list[start + j]) = (list[start + j], list[start + i]);
+        }
     }
 
     private Action? DrawOrder(RunContext ctx, Decision d) => ShufflePiles(ctx, PileType.Draw);

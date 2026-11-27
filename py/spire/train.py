@@ -542,6 +542,8 @@ def check_forecast_flags(cfg: TrainConfig) -> None:
         "actor.reset_flags must include 2 (MAP_IN_COMBAT) iff tokenizer.route_summary"
     assert not map_in_combat or cfg.tokenizer.map_tokens != "frame", \
         "actor.reset_flags bit 2 (MAP_IN_COMBAT) needs tokenizer.map_tokens != 'frame'"
+    assert bool(cfg.actor.reset_flags & int(ResetFlag.KNOWN_DRAW_POSITIONS)) == cfg.tokenizer.known_draw_positions, \
+        "actor.reset_flags must include 2048 (KNOWN_DRAW_POSITIONS) iff tokenizer.known_draw_positions"
 
 
 

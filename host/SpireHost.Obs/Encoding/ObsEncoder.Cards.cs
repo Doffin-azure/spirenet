@@ -24,6 +24,9 @@ public sealed partial class ObsEncoder
     };
 
     private readonly List<Creature> _targets = new List<Creature>(8);
+    private readonly List<CardModel> _unknownDrawBuf = new List<CardModel>(32);
+    private readonly int[] _drawRangeStart = new int[4];
+    private readonly int[] _drawRangeEnd = new int[4];
     private decimal[] _savedVals = new decimal[64];
     private int[] _keyBuf = new int[4096];
     private int[] _keyOff = new int[256];
@@ -151,9 +154,105 @@ public sealed partial class ObsEncoder
                 PileType.Discard => pcs.DiscardPile,
                 _ => pcs.ExhaustPile,
             };
-            // PublicMultiset: the draw pile's order is hidden information; only its content (as a multiset) is public
-            EncodeMultiset(p.Cards, zone, s);
+            if (pile == PileType.Draw && Options.KnownDrawPositions)
+            {
+                int startRow = _w.Count(T.Cards);
+                EncodeDrawPileKnown(p.Cards, _ctx.DrawKnowledge.TryGet(_run.Players[s]), s);
+                if (s < _drawRangeStart.Length)
+                {
+                    _drawRangeStart[s] = startRow;
+                    _drawRangeEnd[s] = _w.Count(T.Cards);
+                }
+            }
+            else
+            {
+                // PublicMultiset: the draw pile's order is hidden information; only its content (as a multiset) is public
+                EncodeMultiset(p.Cards, zone, s);
+            }
         }
+    }
+
+    /// <summary>
+    /// Known-draw mode (ResetFlag.KnownDrawPositions): emit publicly known top (0..T-1) and bottom (N-B..N-1)
+    /// cards as count=1 rows with exact 0-based pos, then merge all remaining cards (TopUnordered + Unknown +
+    /// BottomUnordered) as a canonical pos=-1 multiset so hidden relative order is never exposed.
+    /// </summary>
+    private void EncodeDrawPileKnown(IReadOnlyList<CardModel> cards, PlayerDrawKnowledge? dk, int seat)
+    {
+        int n = cards.Count;
+        if (n == 0)
+        {
+            return;
+        }
+        if (dk == null || !dk.HasAnyConstraint)
+        {
+            EncodeMultiset(cards, Zone.Draw, seat);
+            return;
+        }
+        dk.VerifyAgainstLive(cards);
+        int t = dk.Top.Count;
+        int b = dk.Bottom.Count;
+        if (t == 0 && b == 0)
+        {
+            EncodeMultiset(cards, Zone.Draw, seat);
+            return;
+        }
+        // 1. Exact known top prefix [0 .. t-1]
+        for (int i = 0; i < t; i++)
+        {
+            _cardRow[cards[i]] = EncodeCardRow(cards[i], Zone.Draw, seat, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+        }
+        // 2. Exact known bottom suffix [n-b .. n-1] in strictly ascending 0-based pos order
+        for (int j = 0; j < b; j++)
+        {
+            int idx = n - b + j;
+            _cardRow[cards[idx]] = EncodeCardRow(cards[idx], Zone.Draw, seat, idx, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+        }
+        // 3. Unknown middle + TopUnordered + BottomUnordered as canonical pos=-1 multiset
+        int rem = n - t - b;
+        if (rem > 0)
+        {
+            _unknownDrawBuf.Clear();
+            for (int i = t; i < n - b; i++)
+            {
+                _unknownDrawBuf.Add(cards[i]);
+            }
+            EncodeMultiset(_unknownDrawBuf, Zone.Draw, seat);
+        }
+    }
+
+    /// <summary>
+    /// Canonicalizes CHOICE.link_row when selecting from Zone.Draw under KnownDrawPositions: maps any option
+    /// card to the lowest-index Zone.Draw row of that seat with the same public content key, so filtered
+    /// random draw-pile prompts (e.g. SeekerStrike) never leak whether a top vs unknown identical copy was picked.
+    /// </summary>
+    private int CanonicalDrawLink(int rawLink, int seat)
+    {
+        if (rawLink < 0 || seat < 0 || seat >= _drawRangeStart.Length)
+        {
+            return rawLink;
+        }
+        int start = _drawRangeStart[seat];
+        int end = _drawRangeEnd[seat];
+        if (rawLink < start || rawLink >= end || end - start <= 1)
+        {
+            return rawLink;
+        }
+        EnsureKeyScratch(2);
+        int len0 = WriteKey(rawLink, 0);
+        _keyOff[0] = 0;
+        _keyLen[0] = len0;
+        for (int r = start; r < rawLink; r++)
+        {
+            int end1 = WriteKey(r, len0);
+            _keyOff[1] = len0;
+            _keyLen[1] = end1 - len0;
+            if (CompareKeys(0, 1) == 0)
+            {
+                return r;
+            }
+        }
+        return rawLink;
     }
 
     /// <summary>
@@ -348,6 +447,10 @@ public sealed partial class ObsEncoder
             CardModel c = options[i];
             int link = _cardRow.TryGetValue(c, out int lr) ? lr : -1;
             int linkZone = link >= 0 ? _w.Get(T.Cards, link, CardC.Zone) : Zone.None;
+            if (Options.KnownDrawPositions && fromPile && linkZone == Zone.Draw)
+            {
+                link = CanonicalDrawLink(link, seat);
+            }
             int pos;
             int count = 1;
             if (fromPile)

@@ -786,6 +786,7 @@ def frame_problems(f: Frame) -> list[str]:
             out.append(f"SEATS has {seats.shape[0]} rows, global n_seats={n_seats}")
         if (seats[:, SeatCol.SEAT] != np.arange(seats.shape[0])).any():
             out.append("SEATS not one row per seat in seat order")
+    out.extend(_draw_known_pos_problems(T[Table.CARDS], seats))
     out.extend(_multiset_problems(T[Table.CARDS], v))
     if f.hd_rows >= 0:
         out.extend(hdraw_problems(f))
@@ -829,9 +830,43 @@ def hdraw_problems(f: Frame) -> list[str]:
     return out
 
 
+def _draw_known_pos_problems(cards: I32, seats: I32) -> list[str]:
+    out: list[str] = []
+    if cards.shape[0] == 0:
+        return out
+    zone = cards[:, CardCol.ZONE]
+    draw_rows = np.flatnonzero(zone == Zone.DRAW)
+    if not draw_rows.size:
+        return out
+    last_pos: dict[int, int] = {}
+    saw_multiset: set[int] = set()
+    n_seats = seats.shape[0]
+    for r in draw_rows.tolist():
+        seat = int(cards[r, CardCol.SEAT])
+        pos = int(cards[r, CardCol.POS])
+        cnt = int(cards[r, CardCol.COUNT])
+        if pos >= 0:
+            if cnt != 1:
+                out.append(f"CARDS row {r}: known Zone.DRAW row has count={cnt}, expected 1")
+            if 0 <= seat < n_seats:
+                draw_cnt = int(seats[seat, SeatCol.DRAW_COUNT])
+                if pos >= draw_cnt:
+                    out.append(f"CARDS row {r}: known Zone.DRAW pos={pos} >= DRAW_COUNT={draw_cnt}")
+            if seat in saw_multiset:
+                out.append(f"CARDS row {r}: known Zone.DRAW row (pos={pos}) after pos=-1 multiset row for seat {seat}")
+            prev = last_pos.get(seat)
+            if prev is not None and pos <= prev:
+                out.append(f"CARDS row {r}: known Zone.DRAW pos={pos} not strictly ascending after {prev} for seat {seat}")
+            last_pos[seat] = pos
+        else:
+            saw_multiset.add(seat)
+    return out
+
+
 def _multiset_problems(cards: I32, vars_: I32) -> list[str]:
     zone, pos = cards[:, CardCol.ZONE], cards[:, CardCol.POS]
-    deduped = np.isin(zone, [int(z) for z in MULTISET_ZONES]) | ((zone == Zone.CHOICE) & (pos == -1))
+    always_multiset = [int(z) for z in MULTISET_ZONES if z != Zone.DRAW]
+    deduped = np.isin(zone, always_multiset) | (((zone == Zone.DRAW) | (zone == Zone.CHOICE)) & (pos == -1))
     out: list[str] = []
     if not deduped.any():
         return out

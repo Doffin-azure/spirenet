@@ -195,6 +195,13 @@ public static class ResetFlag
     /// </summary>
     public const int Calc = 1 << 9;
 
+    /// <summary>
+    /// GitHub Issue #2 (opt-in; 1 to 4 seats): encode publicly known draw-pile top/bottom positions explicitly via
+    /// CARDS[POS] = 0-based pile index (count = 1), keeping unknown/unordered cards merged as pos = -1 multisets.
+    /// Off by default so pre-existing checkpoints (e.g. reset_flags = 795) receive 100% bit-identical frames.
+    /// </summary>
+    public const int KnownDrawPositions = 1 << 11;
+
     /// <summary>Errata-v1: the default Python sends (DECISIONS-H1 F.2: combat frames carry neither map nor deck).</summary>
     public const int Default = AutoSingle | UpgradePreviews | TargetPreviews;
 }

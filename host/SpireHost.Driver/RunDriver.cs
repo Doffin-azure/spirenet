@@ -425,6 +425,7 @@ internal sealed class RunDriver
             MultiSeatStats.Runs++;
         }
         DriverPatches.ResetIntentTracker();
+        DrawPileKnowledgePatches.ResetTransientState();
         rm.RoomEntered += _roomEntered;
         CombatManager.Instance.CombatWon += _combatWon;
         _combatWonSubscribed = true;
@@ -539,6 +540,7 @@ internal sealed class RunDriver
 
         _ctx = new RunContext(_session, this, spec, _opt, run, seed);
         DriverPatches.ResetIntentTracker();
+        DrawPileKnowledgePatches.ResetTransientState();
         rm.RoomEntered += _roomEntered;
         CombatManager.Instance.CombatWon += _combatWon;
         _combatWonSubscribed = true;
@@ -1902,6 +1904,8 @@ internal sealed class RunDriver
             _combatWonSubscribed = false;
         }
         DriverPatches.ResetIntentTracker();
+        DrawPileKnowledgePatches.ResetTransientState();
+        ctx?.DrawKnowledge.Clear();
         _stack.Clear();
         _ops.Clear();
         _quiescenceWaiters.Clear();

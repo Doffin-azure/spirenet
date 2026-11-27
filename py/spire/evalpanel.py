@@ -396,7 +396,8 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
     actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),
                   ActorConfig(mode="eval", max_batch=max_batch, max_episode_decisions=max_episode_decisions,
                               reset_flags=reset_flags_for(tokenizer.config.forecast, calc=tokenizer.config.calc,
-                                                          map_in_combat=tokenizer.config.route_summary)),
+                                                          map_in_combat=tokenizer.config.route_summary,
+                                                          known_draw_positions=tokenizer.config.known_draw_positions)),
                   on_episode=on_episode, on_decision=on_decision, override=override)
     try:
         counters = actor.run(round_stopped)

@@ -602,7 +602,7 @@ public static class ForkTests
         }
     }
 
-    /// <summary>leakA: reverse every draw pile, replace every Rng object of the run, the seats, the monsters and the encounter.</summary>
+    /// <summary>leakA: reverse every hidden draw-pile slice, replace every Rng object of the run, the seats, the monsters and the encounter.</summary>
     private static object PerturbAll(RunContext ctx)
     {
         int differingPairsReordered = 0;
@@ -613,14 +613,27 @@ public static class ForkTests
             {
                 continue;
             }
-            differingPairsReordered += DifferingSameIdPairs(cards).Count;
-            cards.Reverse();
+            PlayerDrawKnowledge? dk = ctx.DrawKnowledge.TryGet(p);
+            if (dk == null || !dk.HasAnyConstraint)
+            {
+                differingPairsReordered += DifferingSameIdPairs(cards, 0, cards.Count).Count;
+                cards.Reverse();
+            }
+            else
+            {
+                dk.VerifyAgainstLive(cards);
+                int n = cards.Count, t = dk.Top.Count, tu = dk.TopUnordered.Count, b = dk.Bottom.Count, bu = dk.BottomUnordered.Count;
+                int unkStart = t + tu, unkCount = n - t - tu - bu - b;
+                if (tu > 1) { differingPairsReordered += DifferingSameIdPairs(cards, t, tu).Count; cards.Reverse(t, tu); }
+                if (unkCount > 1) { differingPairsReordered += DifferingSameIdPairs(cards, unkStart, unkCount).Count; cards.Reverse(unkStart, unkCount); }
+                if (bu > 1) { differingPairsReordered += DifferingSameIdPairs(cards, n - b - bu, bu).Count; cards.Reverse(n - b - bu, bu); }
+            }
         }
         ReplaceEveryRng(ctx, new System.Random(77));
         return new { piles_reversed = true, same_id_differing_pairs = differingPairsReordered };
     }
 
-    /// <summary>leakC: only the relative order of same-Id cards whose states differ changes (each such pair swapped); every Rng replaced.</summary>
+    /// <summary>leakC: only the relative order of same-Id cards whose states differ within hidden slices changes; every Rng replaced.</summary>
     private static object SwapDifferingPairs(RunContext ctx)
     {
         int swapped = 0;
@@ -631,17 +644,35 @@ public static class ForkTests
             {
                 continue;
             }
-            HashSet<int> used = new HashSet<int>();
-            foreach ((int i, int j) in DifferingSameIdPairs(cards))
+            PlayerDrawKnowledge? dk = ctx.DrawKnowledge.TryGet(p);
+            List<(int start, int count)> slices = new List<(int, int)>(3);
+            if (dk == null || !dk.HasAnyConstraint)
             {
-                if (used.Contains(i) || used.Contains(j))
+                slices.Add((0, cards.Count));
+            }
+            else
+            {
+                dk.VerifyAgainstLive(cards);
+                int n = cards.Count, t = dk.Top.Count, tu = dk.TopUnordered.Count, b = dk.Bottom.Count, bu = dk.BottomUnordered.Count;
+                int unkStart = t + tu, unkCount = n - t - tu - bu - b;
+                if (tu > 1) slices.Add((t, tu));
+                if (unkCount > 1) slices.Add((unkStart, unkCount));
+                if (bu > 1) slices.Add((n - b - bu, bu));
+            }
+            HashSet<int> used = new HashSet<int>();
+            foreach ((int start, int count) in slices)
+            {
+                foreach ((int i, int j) in DifferingSameIdPairs(cards, start, count))
                 {
-                    continue;
+                    if (used.Contains(i) || used.Contains(j))
+                    {
+                        continue;
+                    }
+                    used.Add(i);
+                    used.Add(j);
+                    (cards[i], cards[j]) = (cards[j], cards[i]);
+                    swapped++;
                 }
-                used.Add(i);
-                used.Add(j);
-                (cards[i], cards[j]) = (cards[j], cards[i]);
-                swapped++;
             }
         }
         ReplaceEveryRng(ctx, new System.Random(78));
@@ -649,12 +680,15 @@ public static class ForkTests
     }
 
     /// <summary>Position pairs (i &lt; j) of cards with the same model Id whose card states differ (state bytes or variables).</summary>
-    private static List<(int, int)> DifferingSameIdPairs(List<CardModel> cards)
+    private static List<(int, int)> DifferingSameIdPairs(List<CardModel> cards) => DifferingSameIdPairs(cards, 0, cards.Count);
+
+    private static List<(int, int)> DifferingSameIdPairs(List<CardModel> cards, int start, int count)
     {
         List<(int, int)> pairs = new List<(int, int)>();
-        for (int i = 0; i < cards.Count; i++)
+        int end = start + count;
+        for (int i = start; i < end; i++)
         {
-            for (int j = i + 1; j < cards.Count; j++)
+            for (int j = i + 1; j < end; j++)
             {
                 if (cards[i].Id == cards[j].Id && !SameState(cards[i], cards[j]))
                 {

@@ -2504,7 +2504,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     gl = GameLogger(tok.vocab, out_dir / f".gl-{a.worker_id}", {})
-    flags = reset_flags_for(tok.config.forecast, calc=tok.config.calc, map_in_combat=tok.config.route_summary)
+    flags = reset_flags_for(
+        tok.config.forecast,
+        calc=tok.config.calc,
+        map_in_combat=tok.config.route_summary,
+        known_draw_positions=tok.config.known_draw_positions,
+    )
     ctx = TeacherCtx(
         tok=tok,
         net=net,

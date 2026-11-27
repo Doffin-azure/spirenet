@@ -316,21 +316,57 @@ public static class FrameCheck
                 break;
             }
         }
-        // multiset zones: strictly ascending content keys per (zone, seat)
+        // multiset zones: strictly ascending content keys per (zone, seat).
+        // Zone.Draw may additionally start with publicly known position rows (pos >= 0, count == 1, strictly ascending pos < DRAW_COUNT[seat])
+        // before its pos == -1 multiset suffix (ResetFlag.KnownDrawPositions).
         Dictionary<long, int> last = new Dictionary<long, int>();
+        Dictionary<int, int> lastDrawPos = new Dictionary<int, int>();
+        HashSet<int> drawSawMultiset = new HashSet<int>();
         for (int r = 0; r < v.Rows[T.Cards]; r++)
         {
             int zone = v.Get(T.Cards, r, CardC.Zone);
-            bool dedup = zone is Zone.Draw or Zone.Discard or Zone.Exhaust or Zone.Deck || (zone == Zone.Choice && v.Get(T.Cards, r, CardC.Pos) == -1);
+            int seat = v.Get(T.Cards, r, CardC.Seat);
+            int pos = v.Get(T.Cards, r, CardC.Pos);
+            int count = v.Get(T.Cards, r, CardC.Count);
+            if (zone == Zone.Draw && pos >= 0)
+            {
+                if (count != 1)
+                {
+                    p.Add($"CARDS[{r}] known Zone.Draw row with count != 1 ({count})");
+                }
+                if (seat >= 0 && seat < seats)
+                {
+                    int drawCnt = v.Get(T.Seats, seat, SeatC.DrawCount);
+                    if (pos >= drawCnt)
+                    {
+                        p.Add($"CARDS[{r}] known Zone.Draw pos {pos} >= DRAW_COUNT {drawCnt}");
+                    }
+                }
+                if (drawSawMultiset.Contains(seat))
+                {
+                    p.Add($"CARDS[{r}] known Zone.Draw row (pos={pos}) appears after pos=-1 multiset row for seat {seat}");
+                }
+                if (lastDrawPos.TryGetValue(seat, out int prevPos) && pos <= prevPos)
+                {
+                    p.Add($"CARDS[{r}] known Zone.Draw pos {pos} not strictly ascending after {prevPos} for seat {seat}");
+                }
+                lastDrawPos[seat] = pos;
+                continue;
+            }
+            bool dedup = zone is Zone.Draw or Zone.Discard or Zone.Exhaust or Zone.Deck || (zone == Zone.Choice && pos == -1);
             if (!dedup)
             {
                 continue;
             }
-            if (v.Get(T.Cards, r, CardC.Count) < 1 || v.Get(T.Cards, r, CardC.Pos) != -1)
+            if (zone == Zone.Draw)
+            {
+                drawSawMultiset.Add(seat);
+            }
+            if (count < 1 || pos != -1)
             {
                 p.Add($"CARDS[{r}] multiset row with count < 1 or pos != -1");
             }
-            long g = ((long)zone << 32) | (uint)v.Get(T.Cards, r, CardC.Seat);
+            long g = ((long)zone << 32) | (uint)seat;
             if (last.TryGetValue(g, out int prev) && CompareCardKeys(v, prev, r) >= 0)
             {
                 p.Add($"CARDS[{r}] multiset zone {zone} not strictly ascending");

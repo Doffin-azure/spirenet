@@ -695,6 +695,11 @@ class TokenizerConfig:
     acting, plus the removal teach term in the loss) | "free" (the removal prompt offers every row the host offers and
     the commit / cycle masks leave; the term continues, fading). "teach" and "free" need ``cycle_ban`` and
     ``removal_rule`` (the rule is the teacher)."""
+    known_draw_positions: bool = False
+    """Opt-in flag matching ``ResetFlag.KNOWN_DRAW_POSITIONS`` (bit 11): when True, requests explicit 0-based
+    ``CardCol.POS`` for publicly known top/bottom draw-pile positions (count = 1), keeping unknown/unordered cards
+    merged at ``pos = -1``. Default False preserves identical observation semantics for existing checkpoints with
+    zero tensor-shape change."""
 
     def __post_init__(self) -> None:
         assert self.removal_rule == bool(self.removal_ratings), "tokenizer.removal_rule iff tokenizer.removal_ratings"

@@ -41,6 +41,8 @@ internal static class DriverPatches
             "is set (RunContext.OpenMap, idempotent; reset at the next room entry). Callers: the room owners' LEAVE / PROCEED actions call the game method exactly as the UI nodes do " +
             "(NMerchantRoom.cs:183, NRestSiteRoom.cs:477, NFakeMerchant.cs:249, NEventRoom.cs:310, NCrystalSphereScreen.cs:330) and ProceedFromTerminalRewardsScreenAsync (:1266-1287). " +
             "The game's own state is not touched.");
+
+        DrawPileKnowledgePatches.Install();
     }
 
     // -----------------------------------------------------------------------------------------------------

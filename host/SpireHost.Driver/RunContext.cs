@@ -96,6 +96,9 @@ public sealed class RunContext
 
     public AbstractRoom? CurrentRoom => Run.CurrentRoom;
 
+    /// <summary>Per-player publicly known draw-pile top/bottom positions (GitHub Issue #2), shared by encoder and resampler.</summary>
+    public DrawPileKnowledge DrawKnowledge { get; } = new DrawPileKnowledge();
+
     /// <summary>
     /// The host's card selector of this run: the object whose GetSelectedCards parks CARD_SELECT frames.
     /// Set in OnRunSetUp by the lifecycle that installs it (CardSelectorStack.UseLocalSelector). Code that
@@ -141,6 +144,7 @@ public sealed class RunContext
     {
         RoomSerial++;
         MapOpen = false;
+        DrawKnowledge.Clear();
         for (int s = 0; s < _seatMapOpen.Length; s++)
         {
             _seatMapOpen[s] = false;

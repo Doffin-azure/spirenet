@@ -177,6 +177,8 @@ public static class Commands
                 return SpireHost.Search.ShadowServe.SelfTest(session, a);
             case "search-fork-test":
                 return SpireHost.Search.Tests.ForkTests.Run(session, a);
+            case "draw-knowledge-test":
+                return SpireHost.Search.Tests.DrawKnowledgeTests.Run(session, a);
             case "serve":
             case "export-vocab":
                 return SpireHost.Obs.ObsCommands.Run(session, a);

@@ -171,6 +171,8 @@ public sealed partial class ObsEncoder
         _mapRow.Clear();
         Array.Fill(_seatCreatureRow, -1);
         Array.Fill(_potionRow, -1);
+        Array.Fill(_drawRangeStart, 0);
+        Array.Fill(_drawRangeEnd, 0);
         _optRefKind = -1;
     }
 

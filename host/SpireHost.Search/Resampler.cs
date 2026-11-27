@@ -39,11 +39,11 @@ public enum PileOrder
 /// <summary>
 /// Re-randomisation of a fork child (plan step H3; fork study section 3): every hidden quantity of the running fight is
 /// replaced by a fresh sample drawn from the search seed alone, through the game's own objects and routines.
-///   * every seat's DRAW PILE ORDER: the pile is put into a canonical order that is a function of the multiset of card
-///     states only (<see cref="SortCanonical"/>), then shuffled with the game's UnstableShuffle and a fresh Rng. The
-///     content (multiset) is public and kept. Discard and exhaust piles keep their order (the game shows them unsorted).
-///     NOT handled: draw-pile positions that are public (a card put on top / bottom by a displayed effect, PerfectFit):
-///     the uniform re-draw forgets them (fair, pessimistic);
+///   * every seat's DRAW PILE ORDER: driven by the shared per-player <see cref="DrawPileKnowledge"/> (GitHub Issue #2).
+///     Publicly known exact Top [0..T-1] and Bottom [N-B..N-1] slots are pinned in place; each hidden slice
+///     (TopUnordered, Unknown middle, BottomUnordered) is independently put into a total canonical order that is a
+///     function of that slice's multiset of card states only (<see cref="SortCanonical"/>), then shuffled with the
+///     game's UnstableShuffle and a fresh Rng. Discard and exhaust piles keep their order (the game shows them unsorted);
 ///   * all 12 RUN streams (RunRngSet.MockRng), every seat's 4 PLAYER streams, every monster's own Rng and the encounter's Rng.
 /// Kept from the truth: each monster's displayed next move and its move-state machine (public history), and every hidden
 /// but deterministic field (audit H5).
@@ -113,14 +113,59 @@ public static class Resampler
             if (pcs != null)
             {
                 List<CardModel> cards = pcs.DrawPile._cards;
+                PlayerDrawKnowledge? dk = ctx.DrawKnowledge.TryGet(p);
                 if (order == PileOrder.Canonical)
                 {
-                    info.CanonicalTies += SortCanonical(ctx, keyEncoder, cards, s);
-                    cards.UnstableShuffle(new Rng(r.NextUnsignedLong()));
+                    if (dk == null || !dk.HasAnyConstraint)
+                    {
+                        info.CanonicalTies += SortCanonical(ctx, keyEncoder, cards, s);
+                        cards.UnstableShuffle(new Rng(r.NextUnsignedLong()));
+                    }
+                    else
+                    {
+                        dk.VerifyAgainstLive(cards);
+                        int n = cards.Count;
+                        int t = dk.Top.Count;
+                        int tu = dk.TopUnordered.Count;
+                        int b = dk.Bottom.Count;
+                        int bu = dk.BottomUnordered.Count;
+                        int unkStart = t + tu;
+                        int unkCount = n - t - tu - bu - b;
+                        // Top [0..t-1] and Bottom [n-b..n-1] are pinned in place.
+                        if (tu > 1)
+                        {
+                            info.CanonicalTies += ResampleSlice(ctx, keyEncoder, cards, t, tu, s, r);
+                        }
+                        if (unkCount > 1)
+                        {
+                            info.CanonicalTies += ResampleSlice(ctx, keyEncoder, cards, unkStart, unkCount, s, r);
+                        }
+                        if (bu > 1)
+                        {
+                            info.CanonicalTies += ResampleSlice(ctx, keyEncoder, cards, n - b - bu, bu, s, r);
+                        }
+                    }
                 }
                 else
                 {
-                    cards.StableShuffle(new Rng(r.NextUnsignedLong()));
+                    if (dk == null || !dk.HasAnyConstraint)
+                    {
+                        cards.StableShuffle(new Rng(r.NextUnsignedLong()));
+                    }
+                    else
+                    {
+                        dk.VerifyAgainstLive(cards);
+                        int n = cards.Count;
+                        int t = dk.Top.Count;
+                        int tu = dk.TopUnordered.Count;
+                        int b = dk.Bottom.Count;
+                        int bu = dk.BottomUnordered.Count;
+                        int unkStart = t + tu;
+                        int unkCount = n - t - tu - bu - b;
+                        if (tu > 1) StableShuffleSlice(cards, t, tu, r);
+                        if (unkCount > 1) StableShuffleSlice(cards, unkStart, unkCount, r);
+                        if (bu > 1) StableShuffleSlice(cards, n - b - bu, bu, r);
+                    }
                 }
                 info.CardsRedrawn += cards.Count;
             }
@@ -334,6 +379,40 @@ public static class Resampler
     /// enchanted and preview value, just-upgraded). Cards equal on all three are indistinguishable states; the result as a
     /// sequence of states depends only on the multiset of states, never on the input order. Returns the number of such ties.
     /// </summary>
+    private static readonly List<CardModel> s_sliceBuf = new List<CardModel>(64);
+
+    private static int ResampleSlice(RunContext ctx, ObsEncoder keyEncoder, List<CardModel> cards, int start, int count, int seat, Rng r)
+    {
+        s_sliceBuf.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            s_sliceBuf.Add(cards[start + i]);
+        }
+        int ties = SortCanonical(ctx, keyEncoder, s_sliceBuf, seat);
+        s_sliceBuf.UnstableShuffle(new Rng(r.NextUnsignedLong()));
+        for (int i = 0; i < count; i++)
+        {
+            cards[start + i] = s_sliceBuf[i];
+        }
+        s_sliceBuf.Clear();
+        return ties;
+    }
+
+    private static void StableShuffleSlice(List<CardModel> cards, int start, int count, Rng r)
+    {
+        s_sliceBuf.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            s_sliceBuf.Add(cards[start + i]);
+        }
+        s_sliceBuf.StableShuffle(new Rng(r.NextUnsignedLong()));
+        for (int i = 0; i < count; i++)
+        {
+            cards[start + i] = s_sliceBuf[i];
+        }
+        s_sliceBuf.Clear();
+    }
+
     public static int SortCanonical(RunContext ctx, ObsEncoder keyEncoder, List<CardModel> cards, int seat)
     {
         int n = cards.Count;

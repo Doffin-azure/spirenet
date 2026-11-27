@@ -398,6 +398,9 @@ class ResetFlag(IntFlag):
     # notes/critic/contract.md 1.2: the HDRAW trailer (draw order). Training only: set by spire.critic.
     # training_reset_flags alone, accepted only by a host started with --training-hidden; never by reset_flags_for
     HIDDEN = 1 << 10
+    # Opt-in: encode publicly known Zone.DRAW top/bottom positions via CardCol.POS >= 0 (count = 1),
+    # keeping unknown/unordered draw-pile cards merged as pos = -1 multisets. Default OFF for checkpoint compat.
+    KNOWN_DRAW_POSITIONS = 1 << 11
 
 
 # Flags the Python side sends by default. DECISIONS-H1 F.2 overrides schema 7.1 here:
@@ -408,13 +411,17 @@ RESET_FLAGS_SCHEMA_DEFAULT: Final = RESET_FLAGS_DEFAULT | ResetFlag.MAP_IN_COMBA
 
 
 def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bool = False,
-                    map_in_combat: bool = False) -> int:
+                    map_in_combat: bool = False, known_draw_positions: bool = False) -> int:
     """RESET flags for a tokenizer config: ``base`` with the FORECAST bit iff ``forecast``, the CALC bit iff
-    ``calc`` (CALC needs TARGET_PREVIEWS: notes/calc/contract.md 2.1) and the MAP_IN_COMBAT bit iff
-    ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1)."""
+    ``calc`` (CALC needs TARGET_PREVIEWS: notes/calc/contract.md 2.1), the MAP_IN_COMBAT bit iff
+    ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1), and the
+    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``."""
     out = (int(base) & ~int(ResetFlag.FORECAST)) | (int(ResetFlag.FORECAST) if forecast else 0)
     out = (out & ~int(ResetFlag.CALC)) | (int(ResetFlag.CALC) if calc else 0)
     out = (out & ~int(ResetFlag.MAP_IN_COMBAT)) | (int(ResetFlag.MAP_IN_COMBAT) if map_in_combat else 0)
+    out = (out & ~int(ResetFlag.KNOWN_DRAW_POSITIONS)) | (
+        int(ResetFlag.KNOWN_DRAW_POSITIONS) if known_draw_positions else 0
+    )
     assert not calc or out & int(ResetFlag.TARGET_PREVIEWS), "ResetFlag.CALC needs TARGET_PREVIEWS (bit 16)"
     # the hidden trailer cannot come from here (notes/critic/contract.md 1.2): no parameter, and not via ``base``
     assert not out & int(ResetFlag.HIDDEN), "reset_flags_for: ResetFlag.HIDDEN (bit 1024) is training-only"

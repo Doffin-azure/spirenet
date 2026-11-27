@@ -124,6 +124,7 @@ public static class EncoderAudit
         "Decision", "DecisionKind", "LegalAction", "GameRef", "RefKind", "Verb", "ActionFlags", "RunContext", "HostSession", "EpisodeResult", "EpisodeOutcome", "EpisodeOptions", "EpisodeSpec",
         "EpisodeCounters", "AbortInfo", "AbortReason", "IPolicy", "IEpisodeObserver", "IDriverModule", "IModuleCounters", "DriverRegistry", "CanonicalCardClasses", "CardSelectEntry",
         "ChoiceContextKind", "NotReady", "PolicyStopException", "EpisodeAbortException", "StrictCounters", "IDecisionSource", "IPendingDecision", "RoomScreen",
+        "DrawPileKnowledge", "PlayerDrawKnowledge", "KnownDrawSlot",
     };
 
     private static readonly Dictionary<short, OperandType> Operands = BuildOperands();
