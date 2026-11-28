@@ -34,7 +34,7 @@ public sealed partial class ObsEncoder
     private int[] _order = new int[256];
     private int[] _newRel = new int[256];
     private int[] _permScratch = new int[256 * 25];
-    private readonly int[] _varIdx = new int[64];
+    private readonly int[] _varIdx = new int[256];
 
     // =====================================================================================================
     //  CARDS (schema 5.2): zones in ascending zone order, seats ascending inside a zone
@@ -363,7 +363,8 @@ public sealed partial class ObsEncoder
 
     private int WriteKey(int row, int pos)
     {
-        int need = pos + KeyCols.Length + 6 * 64;
+        int nv = _w.CollectVarsOf(T.Cards, row, _varIdx);
+        int need = pos + KeyCols.Length + 6 * nv;
         if (_keyBuf.Length < need)
         {
             Array.Resize(ref _keyBuf, Math.Max(need, _keyBuf.Length * 2));
@@ -373,7 +374,6 @@ public sealed partial class ObsEncoder
         {
             _keyBuf[pos++] = r[KeyCols[c]];
         }
-        int nv = _w.CollectVarsOf(T.Cards, row, _varIdx);
         // VARS of the instance sorted by (target_row, var_id), each contributing (var_id, target_row, shown, base, enchanted, flags)
         for (int i = 1; i < nv; i++)
         {
@@ -486,14 +486,30 @@ public sealed partial class ObsEncoder
         {
             CheckAscending(firstDedup, lastDedup);
         }
-        bool upgrade = sel.Kind is CardSelectKind.HandUpgrade or CardSelectKind.DeckUpgrade;
-        if (upgrade && Options.UpgradePreviews)
+        if (Options.UpgradePreviews)
         {
-            for (int i = 0; i < options.Count; i++)
+            if (sel.Kind is CardSelectKind.HandUpgrade or CardSelectKind.DeckUpgrade)
             {
-                if (options[i].IsUpgradable)
+                for (int i = 0; i < options.Count; i++)
                 {
-                    EncodeUpgradePreview(options[i], _choiceRow[i], seat);
+                    if (options[i].IsUpgradable)
+                    {
+                        EncodeUpgradePreview(options[i], _choiceRow[i], seat);
+                    }
+                }
+            }
+            else if (sel.Kind == CardSelectKind.DeckEnchant && sel.Enchantment != null)
+            {
+                for (int i = 0; i < options.Count; i++)
+                {
+                    EncodeEnchantPreview(options[i], sel.Enchantment, sel.EnchantmentAmount, _choiceRow[i], seat);
+                }
+            }
+            else if (sel.Kind == CardSelectKind.DeckTransform && sel.CardToTransformation != null)
+            {
+                for (int i = 0; i < options.Count; i++)
+                {
+                    EncodeTransformPreview(options[i], sel.CardToTransformation, _choiceRow[i], seat);
                 }
             }
         }
@@ -575,6 +591,80 @@ public sealed partial class ObsEncoder
         finally
         {
             scope.RemoveCard(clone);
+        }
+    }
+
+    /// <summary>
+    /// DECK_ENCHANT preview (Nodes.Cards/NEnchantPreview.cs): clones the candidate in its card scope, applies a mutable
+    /// enchantment copy (or stacks onto a matching stackable enchantment), encodes a Zone.Preview row linked to the CHOICE
+    /// row, and removes the clone before returning.
+    /// </summary>
+    private void EncodeEnchantPreview(CardModel card, EnchantmentModel enchantment, int amount, int linkRow, int seat)
+    {
+        ICardScope? scope = card.CardScope;
+        if (scope == null || !enchantment.CanEnchant(card))
+        {
+            return;
+        }
+        CardModel clone = scope.CloneCard(card);
+        try
+        {
+            if (clone.Enchantment != null && clone.Enchantment.Id == enchantment.Id && clone.Enchantment.IsStackable)
+            {
+                clone.Enchantment.Amount += amount;
+                clone.Enchantment.RecalculateValues();
+                clone.DynamicVars.RecalculateForUpgradeOrEnchant();
+                clone.IsEnchantmentPreview = true;
+            }
+            else if (clone.Enchantment == null)
+            {
+                EnchantmentModel em = enchantment.CanonicalInstance.ToMutable();
+                clone.EnchantInternal(em, amount);
+                clone.IsEnchantmentPreview = true;
+                em.ModifyCard();
+            }
+            else
+            {
+                return;
+            }
+            EncodeCardRow(clone, Zone.Preview, seat, -1, 1, CardPreviewMode.Normal, unpowered: false, linkRow, aux: -1, selCount: 0);
+            _hasUpgradePreview = true;
+            Stats.UpgradePreviews++;
+        }
+        finally
+        {
+            scope.RemoveCard(clone);
+        }
+    }
+
+    /// <summary>
+    /// Deterministic DECK_TRANSFORM preview (e.g. Claws -> Maul): invokes the caller-supplied CardTransformation factory
+    /// and emits a Zone.Preview row only when Replacement is deterministic (non-null; never draws RNG).
+    /// </summary>
+    private void EncodeTransformPreview(CardModel card, Func<CardModel, CardTransformation> factory, int linkRow, int seat)
+    {
+        if (!card.IsTransformable)
+        {
+            return;
+        }
+        CardTransformation tr = factory(card);
+        CardModel? rep = tr.Replacement;
+        if (rep == null)
+        {
+            return;
+        }
+        try
+        {
+            EncodeCardRow(rep, Zone.Preview, seat, -1, 1, CardPreviewMode.Normal, unpowered: false, linkRow, aux: -1, selCount: 0);
+            _hasUpgradePreview = true;
+            Stats.UpgradePreviews++;
+        }
+        finally
+        {
+            if (rep.CardScope != null && !ReferenceEquals(rep, card))
+            {
+                rep.CardScope.RemoveCard(rep);
+            }
         }
     }
 
@@ -663,7 +753,7 @@ public sealed partial class ObsEncoder
         if (en != null)
         {
             row[CardC.EnchantId] = _v.Model("enchantment", en);
-            row[CardC.EnchantAmount] = en.ShowAmount ? en.DisplayAmount : -1;
+            row[CardC.EnchantAmount] = (en.ShowAmount || en.Amount > 0) ? en.DisplayAmount : -1;
             row[CardC.EnchantStatus] = Enum(Ev.EnchantmentStatus, (int)en.Status);
         }
         else

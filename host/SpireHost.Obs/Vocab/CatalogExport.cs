@@ -195,7 +195,13 @@ public sealed class CatalogExport
         cats["affliction"] = ByModel("affliction", "AFFLICTION", m => Affliction((AfflictionModel)m));
         cats["act"] = ByModel("act", "ACT", m => Act((ActModel)m));
         cats["character"] = ByModel("character", "CHARACTER", m => Character((CharacterModel)m));
-        cats["orb"] = ByModel("orb", "ORB", m => new JObj { ["printed_vars"] = Names(_templates.PrintedVars(m)) });
+        cats["orb"] = ByModel("orb", "ORB", m => new JObj
+        {
+            ["printed_vars"] = Names(_templates.PrintedVars(m)),
+            ["text"] = Templates.Exists("orbs", m.Id.Entry + ".smartDescription")
+                ? Templates.Raw("orbs", m.Id.Entry + ".smartDescription")
+                : Templates.Raw("orbs", m.Id.Entry + ".description"),
+        });
         JObj varCat = new JObj();
         VocabSet.Category vn = _vocab["var_name"];
         for (int i = 2; i < vn.Count; i++)
@@ -306,6 +312,7 @@ public sealed class CatalogExport
             ["can_be_generated_in_combat"] = p.CanBeGeneratedInCombat,
             ["printed_vars"] = Names(printed),
             ["vars"] = VarsRecord(p.DynamicVars, printed),
+            ["text"] = Templates.Raw("potions", p.Id.Entry + ".description"),
         };
     }
 
@@ -321,6 +328,9 @@ public sealed class CatalogExport
             ["should_scale_in_multiplayer"] = w.ShouldScaleInMultiplayer,
             ["printed_vars"] = Names(printed),
             ["vars"] = VarsRecord(w.DynamicVars, printed),
+            ["text"] = Templates.Exists("powers", w.Id.Entry + ".smartDescription")
+                ? Templates.Raw("powers", w.Id.Entry + ".smartDescription")
+                : Templates.Raw("powers", w.Id.Entry + ".description"),
         };
     }
 
@@ -389,6 +399,7 @@ public sealed class CatalogExport
             ["has_extra_card_text"] = e.HasExtraCardText,
             ["printed_vars"] = Names(printed),
             ["vars"] = VarsRecord(e.DynamicVars, printed),
+            ["text"] = Templates.Raw("enchantments", e.Id.Entry + ".description"),
         };
     }
 
@@ -400,6 +411,7 @@ public sealed class CatalogExport
             ["is_stackable"] = a.IsStackable,
             ["has_extra_card_text"] = a.HasExtraCardText,
             ["printed_vars"] = Names(_templates.PrintedVars(a)),
+            ["text"] = Templates.Raw("afflictions", a.Id.Entry + ".description"),
         };
     }
 

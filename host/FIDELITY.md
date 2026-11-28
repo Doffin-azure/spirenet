@@ -10,6 +10,11 @@ because the host does nothing to it: the Sentry.Godot module initializer of `sts
 touched, before any patch exists, and returns at once because the process has no native Sentry export (the
 "Sentry GDExtension not loaded in this process; skipping" line on stderr of every start).
 
+Game modes: a run is a Standard run or, with `--dread` / `EpisodeSpec.Dread`, a Dread run (`GameMode.Dread`,
+ascension 10), both non-custom and both set up by the game's own `RunState.CreateForNewRun` + `SetUpNewSingleplayer`;
+`ForceDiscoveryOrderModifications` takes the value of the real client's predicate (true for Standard, false for Dread).
+Dread adds no patch: the patch set and its hash are the same in both modes.
+
 This file lists **every** intervention of the integrated host: every Harmony patch and every call of a game test hook
 or private / public setter that changes how the game behaves headlessly. It is ONE ledger for all modules; the six
 team fragments `host\FIDELITY.<team>.md` are kept for history and marked as merged.
@@ -459,6 +464,9 @@ every decision, and a byte-identical second encode).
 | call `CardModel.UpdateDynamicVarPreview(mode, target, set)` + `DynamicVarSet.ClearPreview()` (card + enchantment variable sets; untargeted, per target, upgrade preview) | `DynamicVar.PreviewValue`, `EnchantedValue` | values saved before (`ObsEncoder.Save`) and written back (`Restore`) in a `finally` | game logic never reads `PreviewValue` (only the two icon formatters do, schema 5.3.1) - restoring makes the encoder invisible even to the UI-state a later frame would read |
 | call `ICardScope.CloneCard(card)` + `UpgradeInternal()` + `UpgradePreviewType = Deck/Combat` (upgrade preview, `Nodes.Cards/NUpgradePreview.cs:93-99`) | adds the clone to `CombatState._allCards` / `RunState._allCards` | `scope.RemoveCard(clone)` in a `finally` | DeepSignature includes both `_allCards` counts |
 | call `LocalContext.NetId = Players[s].NetId` (per-seat `PowerModel.IsVisible`, `AttackIntent.GetSingleDamage`) | the process-wide "who am I" | saved and restored in a `finally` | DeepSignature includes `LocalContext.NetId` |
+| call `ICardScope.CloneCard(card)` + `EnchantInternal` / `Enchantment.Amount +=` on the clone (enchantment preview of a DeckEnchant prompt, the card as it would be after the pick) | adds the clone to `_allCards` | `scope.RemoveCard(clone)` in a `finally` | DeepSignature includes both `_allCards` counts |
+| call the prompt's own `CardTransformation` factory (transform preview of a `FromDeckForTransformation` prompt; only a fixed, non-null replacement is encoded) | the replacement card | `RemoveCard(replacement)` in a `finally` | DeepSignature; `obs --selftest` |
+| create detached `Shiv` models (CALC: the per-enemy damage of Shivs a card would create) | nothing: the models are never added to a run, combat or pile | - | DeepSignature; `obs --selftest` case `calc_shiv` (`deep_side_effect` false) |
 | call `CardModel.LocalKeywords` (private getter, `Models/CardModel.cs:484-495`) | lazily creates `_keywords` from `CanonicalKeywords` on first access | not undone: the game's own `Keywords` getter performs the identical, idempotent initialisation whenever the UI or the engine reads a card's keywords | DeepSignature unchanged (it does not observe the lazily created set's identity) |
 
 `Encoding\HookCache.cs` evaluates five read-only display values per card with the frame's hook listeners enumerated once

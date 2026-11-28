@@ -88,7 +88,7 @@ public sealed partial class ObsEncoder
                             break;
                         }
                     }
-                    if (s < 0 || !f.HappenedThisTurn(cs))
+                    if (s < 0 || !f.CardPlay.IsFirstInSeries || !f.HappenedThisTurn(cs))
                     {
                         break;
                     }
@@ -200,7 +200,7 @@ public sealed partial class ObsEncoder
         {
             Creature c = r < allies.Count ? allies[r] : enemies[r - allies.Count];
             EncodePowers(c, r);
-            if (showIntents && c.IsEnemy && c.IsAlive && c.Monster != null)
+            if (showIntents && c.IsEnemy && (c.IsAlive || IsRevivingEnemy(c)) && c.Monster != null)
             {
                 // DECISIONS-H1 F.6: during the enemy turn the intents of the enemies that have BEGUN their move are hidden
                 // (the UI hides an intent right before Creature.TakeTurn, CombatManager.cs:1142-1147 -> NCreature.PerformIntent,
@@ -329,6 +329,10 @@ public sealed partial class ObsEncoder
                 row[PowerC.VisibleMask] = mask;
                 row[PowerC.Order] = order++;
                 AddModelVars(T.Powers, r, pw, pw.DynamicVars, 0);
+                if (Options.StructuredRefs)
+                {
+                    EncodePowerStructRefs(pw, r);
+                }
             }
         }
         finally
@@ -341,6 +345,37 @@ public sealed partial class ObsEncoder
             _w.Set(T.Creatures, ownerRow, CreatureC.PowerOff, first);
             _w.Set(T.Creatures, ownerRow, CreatureC.PowerCnt, n);
         }
+    }
+
+    /// <summary>
+    /// Publicly visible card bound to a power instance (Role=4 PowerCard, host/README.md, "Observation options"):
+    ///   - SwipePower.StolenCard (shown via ExtraHoverTips -> HoverTipFactory.FromCard)
+    ///   - NightmarePower chosen card (shown in description StringVar "Card")
+    /// Never emits hidden cards.
+    /// </summary>
+    private void EncodePowerStructRefs(PowerModel pw, int powerRow)
+    {
+        CardModel? card = null;
+        if (pw is SwipePower swipe)
+        {
+            card = swipe.StolenCard;
+        }
+        else if (pw is NightmarePower nightmare)
+        {
+            card = nightmare.GetInternalData<NightmarePower.Data>()?.selectedCard;
+        }
+        if (card == null)
+        {
+            return;
+        }
+        int cardId = _v.Model("card", card);
+        if (cardId <= VocabSet.PadId)
+        {
+            return;
+        }
+        int upg = card.CurrentUpgradeLevel > 0 ? card.CurrentUpgradeLevel : 0;
+        int enchId = card.Enchantment != null ? _v.Model("enchantment", card.Enchantment) : 0;
+        _w.AddStructRef(T.Powers, powerRow, StructRefRole.PowerCard, cardId, upg, enchId, 1);
     }
 
     /// <summary>bit s = PowerModel.IsVisible as seen by seat s (LocalContext.NetId = seat s; Models/PowerModel.cs:141-151).</summary>
@@ -362,8 +397,16 @@ public sealed partial class ObsEncoder
         return mask;
     }
 
+    /// <summary>Dead enemies that remain in combat with an active reviving power still telegraph their revive move.</summary>
+    private static bool IsRevivingEnemy(Creature c) =>
+        !c.IsAlive && (c.HasPower<AdaptablePower>() || c.HasPower<ReattachPower>() || c.HasPower<IllusionPower>());
+
     private void EncodeIntents(Creature enemy, int ownerRow)
     {
+        if (enemy.Monster!.NextMove == null)
+        {
+            return;
+        }
         IReadOnlyList<AbstractIntent> intents = enemy.Monster!.NextMove.Intents;
         if (intents == null || intents.Count == 0)
         {

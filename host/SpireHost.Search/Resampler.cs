@@ -96,6 +96,48 @@ public static class Resampler
 
     internal static void SetPlayerRngSeed(PlayerRngSet rngSet, ulong seed) => s_playerRngSeedField.SetValue(rngSet, seed);
 
+    /// <summary>
+    /// Re-seeds all run and player RNG streams (plus RunRngSet.Seed and PlayerRngSet.Seed read when
+    /// EncounterModel.GenerateMonstersWithSlots and CombatState.CreateCreature spawn a restarted combat)
+    /// from <paramref name="seed"/>. Optionally also re-randomises future macro state when FlagGame is set.
+    /// </summary>
+    public static void ReseedForDeckRestart(RunContext ctx, ulong seed, bool resampleMacroState = false)
+    {
+        Rng r = new Rng(seed);
+        SetRunRngSeed(ctx.Run.Rng, r.NextUnsignedLong());
+        IReadOnlyList<Player> players = ctx.Run.Players;
+        for (int s = 0; s < players.Count; s++)
+        {
+            Player p = players[s];
+            SetPlayerRngSeed(p.PlayerRng, r.NextUnsignedLong());
+            foreach (PlayerRngType t in Enum.GetValues<PlayerRngType>())
+            {
+                ulong pSeed = r.NextUnsignedLong();
+                Rng target = p.PlayerRng._rngs[t];
+                ReseedInPlace(target, pSeed);
+                if (t == PlayerRngType.Rewards)
+                {
+                    s_cardRarityRngField.SetValue(p.PlayerOdds.CardRarity, target);
+                    s_potionRewardRngField.SetValue(p.PlayerOdds.PotionReward, target);
+                }
+            }
+        }
+        foreach (RunRngType t in Enum.GetValues<RunRngType>())
+        {
+            ulong rSeed = r.NextUnsignedLong();
+            Rng target = ctx.Run.Rng._rngs[t];
+            ReseedInPlace(target, rSeed);
+            if (t == RunRngType.UnknownMapPoint)
+            {
+                s_unknownMapPointRngField.SetValue(ctx.Run.Odds.UnknownMapPoint, target);
+            }
+        }
+        if (resampleMacroState)
+        {
+            RerandomiseMacroState(ctx, r);
+        }
+    }
+
     public static Info Rerandomise(
         RunContext ctx,
         ObsEncoder keyEncoder,

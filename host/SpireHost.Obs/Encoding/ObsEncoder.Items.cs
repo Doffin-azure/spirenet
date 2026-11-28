@@ -3,9 +3,12 @@ using System.Collections.Generic;
 using MegaCrit.Sts2.Core.Entities.FoolArrows;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves.Runs;
 using SpireHost.Driver;
 using SpireHost.Obs.Schema;
+using SpireHost.Obs.Vocab;
 
 namespace SpireHost.Obs.Encoding;
 
@@ -100,7 +103,65 @@ public sealed partial class ObsEncoder
         }
         row[RelicC.Flags] = f;
         AddModelVars(T.Relics, r, relic, relic.DynamicVars, 0);
+        if (Options.StructuredRefs)
+        {
+            EncodeRelicStructRefs(relic, r);
+        }
         return r;
+    }
+
+    private readonly Dictionary<(int CardId, int UpgradeLevel, int EnchantId), int> _toothMultiset =
+        new Dictionary<(int CardId, int UpgradeLevel, int EnchantId), int>(8);
+
+    /// <summary>
+    /// Publicly visible structured references owned by a RELICS row (host/README.md, "Observation options"):
+    ///   - SeaGlass: assigned character class (Role=3 RelicCharacter; omitted when null/unassigned).
+    ///   - PaelsTooth: stored cards shown in hover tip (Role=5 RelicStoredCard), merged into a canonical unordered
+    ///     multiset by (card_vocab_id, upgrade_level, enchant_vocab_id) so future random return order is NEVER exposed.
+    /// </summary>
+    private void EncodeRelicStructRefs(RelicModel relic, int relicRow)
+    {
+        if (relic is SeaGlass sg)
+        {
+            if (sg.CharacterId != null)
+            {
+                int charId = _v.Id("character", sg.CharacterId.Entry);
+                if (charId > VocabSet.PadId)
+                {
+                    _w.AddStructRef(T.Relics, relicRow, StructRefRole.RelicCharacter, charId, 0, 0, 1);
+                }
+            }
+        }
+        else if (relic is PaelsTooth tooth)
+        {
+            List<SerializableCard>? stored = tooth.SerializableCards;
+            if (stored == null || stored.Count == 0)
+            {
+                return;
+            }
+            _toothMultiset.Clear();
+            for (int i = 0; i < stored.Count; i++)
+            {
+                SerializableCard sc = stored[i];
+                if (sc == null || sc.Id == null)
+                {
+                    continue;
+                }
+                int cardId = _v.Id("card", sc.Id.Entry);
+                if (cardId <= VocabSet.PadId)
+                {
+                    continue;
+                }
+                int upg = sc.CurrentUpgradeLevel > 0 ? sc.CurrentUpgradeLevel : 0;
+                int enchId = sc.Enchantment?.Id != null ? _v.Id("enchantment", sc.Enchantment.Id.Entry) : 0;
+                (int, int, int) key = (cardId, upg, enchId);
+                _toothMultiset[key] = _toothMultiset.GetValueOrDefault(key) + 1;
+            }
+            foreach (KeyValuePair<(int CardId, int UpgradeLevel, int EnchantId), int> kv in _toothMultiset)
+            {
+                _w.AddStructRef(T.Relics, relicRow, StructRefRole.RelicStoredCard, kv.Key.CardId, kv.Key.UpgradeLevel, kv.Key.EnchantId, kv.Value);
+            }
+        }
     }
 
     private int AddPotionRow(PotionModel potion, int seat, int zone, int slot)

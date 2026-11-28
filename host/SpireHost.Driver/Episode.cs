@@ -23,6 +23,9 @@ public sealed class EpisodeSpec
     /// <summary>Requested ascension 0..10; clamped to the profile's MaxAscension exactly like the lobby does.</summary>
     public int Ascension;
 
+    /// <summary>True = GameMode.Dread (forces Ascension 10 + DreadRunModel Dominions &amp; Dread bosses); false = Standard.</summary>
+    public bool Dread;
+
     /// <summary>Optional test scenario (loadout + jump into a room); see <see cref="Scenario"/>.</summary>
     public Scenario? Scenario;
 
@@ -210,6 +213,24 @@ public sealed class PolicyStopException : Exception
 {
     public PolicyStopException(string message) : base(message)
     {
+    }
+}
+
+/// <summary>
+/// Thrown from inside a policy decision (e.g. search CmdForkDeck) to unwind cleanly back to RunDriver.MainLoop,
+/// execute a combat restart on the engine thread, settle Turn 1 of the fresh combat, run post-settle restoration,
+/// and let MainLoop present the new Turn-1 decision.
+/// </summary>
+public sealed class RestartCombatException : Exception
+{
+    public Func<RunContext, Task> Restart { get; }
+    public Func<RunContext, Task>? AfterSettled { get; }
+
+    public RestartCombatException(Func<RunContext, Task> restart, Func<RunContext, Task>? afterSettled = null)
+        : base("combat restart requested")
+    {
+        Restart = restart ?? throw new ArgumentNullException(nameof(restart));
+        AfterSettled = afterSettled;
     }
 }
 
@@ -444,7 +465,23 @@ public sealed class EpisodeResult
 
     /// <summary>Requested ascension before the profile clamp.</summary>
     public int RequestedAscension;
+
+    /// <summary>True if the episode ran in GameMode.Dread.</summary>
+    public bool Dread;
+
     public List<string> Acts = new List<string>();
+
+    /// <summary>
+    /// Active Dread Dominion model entry ids per entered act (index 0.. = Act 1..3), read directly from
+    /// <c>RunState.Dominion</c> as each act is entered (null if an act had no dominion). Empty for Standard runs.
+    /// </summary>
+    public List<string?> ActDomains = new List<string?>();
+
+    /// <summary>True if the run entered an Act 3 boss (or victory) room.</summary>
+    public bool Boss3Reached;
+
+    /// <summary>For Loss outcomes: encounter or event id of the room where the run ended, or null.</summary>
+    public string? Killer;
 
     /// <summary>0-based act index and floors at the end of the episode.</summary>
     public int ActIndex;

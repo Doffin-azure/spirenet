@@ -39,6 +39,11 @@ public sealed class FrameWriter
     };
     private readonly int[] _calcRows = new int[3];
 
+    // extension table STRUCT_REF (SchemaX1, host/README.md, "Observation options"): written only by Build(..., structuredRefs: true)
+    private int[] _structRefs = new int[SchemaX1.StructRefNCols * 32];
+    private int[] _structRefOrder = new int[32];
+    private int _structRefRows;
+
     // VARS staging: rows + sort keys
     private int[] _vars = new int[256 * 8];
     private long[] _varKeys = new long[256];
@@ -73,6 +78,7 @@ public sealed class FrameWriter
         Array.Clear(_rows);
         _forecastRows = 0;
         Array.Clear(_calcRows);
+        _structRefRows = 0;
         Array.Clear(Global);
         Array.Clear(Header);
         _varCount = 0;
@@ -141,6 +147,48 @@ public sealed class FrameWriter
         row.Clear();
         _calcRows[k] = r + 1;
         return row;
+    }
+
+    public int StructRefCount => _structRefRows;
+
+    /// <summary>Stages one STRUCT_REF row (sorted canonically at Build time; written only when structuredRefs is true).</summary>
+    public void AddStructRef(int ownerTable, int ownerRow, int role, int vocabId, int upgradeLevel, int enchantId, int count)
+    {
+        if (count < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count), "STRUCT_REF count must be >= 1");
+        }
+        int cols = SchemaX1.StructRefNCols;
+        int r = _structRefRows;
+        if ((r + 1) * cols > _structRefs.Length)
+        {
+            Array.Resize(ref _structRefs, _structRefs.Length * 2);
+            Array.Resize(ref _structRefOrder, _structRefOrder.Length * 2);
+        }
+        int o = r * cols;
+        _structRefs[o + StructRefC.OwnerTable] = ownerTable;
+        _structRefs[o + StructRefC.OwnerRow] = ownerRow;
+        _structRefs[o + StructRefC.Role] = role;
+        _structRefs[o + StructRefC.VocabId] = vocabId;
+        _structRefs[o + StructRefC.UpgradeLevel] = upgradeLevel;
+        _structRefs[o + StructRefC.EnchantId] = enchantId;
+        _structRefs[o + StructRefC.Count] = count;
+        _structRefRows = r + 1;
+    }
+
+    private int CompareStructRef(int a, int b)
+    {
+        int oa = a * SchemaX1.StructRefNCols;
+        int ob = b * SchemaX1.StructRefNCols;
+        for (int c = 0; c < StructRefC.Count; c++)
+        {
+            int cmp = _structRefs[oa + c].CompareTo(_structRefs[ob + c]);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+        }
+        return 0;
     }
 
     public Span<int> Row(int table, int row)
@@ -250,7 +298,10 @@ public sealed class FrameWriter
             int o = i * 8;
             if (_vars[o] == ownerTable && _vars[o + 1] == ownerRow)
             {
-                outIdx[k++] = i;
+                if (k < outIdx.Length)
+                {
+                    outIdx[k++] = i;
+                }
             }
         }
         return k;
@@ -280,7 +331,7 @@ public sealed class FrameWriter
     /// <paramref name="forecast"/> the FORECAST trailer follows the v1 data (SchemaX1): bytes [0, X0) are those of the same
     /// frame without it except header words FRAME_BYTES and N_TABLES.
     /// </summary>
-    public void Build(bool forecast, bool calc)
+    public void Build(bool forecast, bool calc, bool structuredRefs = false)
     {
         if (!forecast && _forecastRows != 0)
         {
@@ -289,6 +340,10 @@ public sealed class FrameWriter
         if (!calc && (_calcRows[0] | _calcRows[1] | _calcRows[2]) != 0)
         {
             throw new InvalidOperationException("calc rows in a frame without the calc trailer");
+        }
+        if (!structuredRefs && _structRefRows != 0)
+        {
+            throw new InvalidOperationException("STRUCT_REF rows in a frame without the structuredRefs trailer");
         }
         // ---- VARS: sort staged rows, write the table, fill owner slices ----
         int nv = _varCount;
@@ -328,6 +383,21 @@ public sealed class FrameWriter
         }
         CloseSlice(lastOwnerTable, lastOwnerRow, sliceStart, _rows[T.Vars]);
 
+        // ---- STRUCT_REF owner validation before v1 caps ----
+        if (structuredRefs)
+        {
+            for (int i = 0; i < _structRefRows; i++)
+            {
+                int o0 = i * SchemaX1.StructRefNCols;
+                int ot = _structRefs[o0 + StructRefC.OwnerTable];
+                int or = _structRefs[o0 + StructRefC.OwnerRow];
+                if ((uint)ot >= (uint)SchemaV1.NTables || (uint)or >= (uint)_rows[ot])
+                {
+                    throw new InvalidOperationException($"STRUCT_REF owner table={ot} row={or} does not exist");
+                }
+            }
+        }
+
         // ---- caps ----
         for (int t = 0; t < SchemaV1.NTables; t++)
         {
@@ -341,6 +411,45 @@ public sealed class FrameWriter
         {
             _forecastRows = SchemaX1.ForecastMaxRows;
             Overflowed = true;
+        }
+        int srCount = 0;
+        if (structuredRefs)
+        {
+            for (int i = 0; i < _structRefRows; i++)
+            {
+                int o0 = i * SchemaX1.StructRefNCols;
+                int ot = _structRefs[o0 + StructRefC.OwnerTable];
+                int or = _structRefs[o0 + StructRefC.OwnerRow];
+                if (or < _rows[ot])
+                {
+                    _structRefOrder[srCount++] = i;
+                }
+            }
+            for (int i = 1; i < srCount; i++)
+            {
+                int x = _structRefOrder[i];
+                int j = i - 1;
+                while (j >= 0 && CompareStructRef(_structRefOrder[j], x) > 0)
+                {
+                    _structRefOrder[j + 1] = _structRefOrder[j];
+                    j--;
+                }
+                _structRefOrder[j + 1] = x;
+            }
+            for (int i = 1; i < srCount; i++)
+            {
+                if (CompareStructRef(_structRefOrder[i - 1], _structRefOrder[i]) == 0)
+                {
+                    int s = _structRefOrder[i] * SchemaX1.StructRefNCols;
+                    throw new InvalidOperationException(
+                        $"duplicate STRUCT_REF row: owner {SchemaV1.TableNames[_structRefs[s]]}[{_structRefs[s + 1]}] role {_structRefs[s + 2]} vocab {_structRefs[s + 3]}");
+                }
+            }
+            if (srCount > SchemaX1.StructRefMaxRows)
+            {
+                srCount = SchemaX1.StructRefMaxRows;
+                Overflowed = true;
+            }
         }
         if (Overflowed)
         {
@@ -366,6 +475,11 @@ public sealed class FrameWriter
                 words += SchemaV1.DirStride + _calcRows[k] * CalcCols[k];
             }
         }
+        int x2 = words;
+        if (structuredRefs)
+        {
+            words += SchemaV1.DirStride + srCount * SchemaX1.StructRefNCols;
+        }
         int bytes = words * 4;
         if (_out.Length < bytes)
         {
@@ -375,7 +489,7 @@ public sealed class FrameWriter
         Header[Hd.Magic] = SchemaV1.FrameMagic;
         Header[Hd.SchemaVersion] = SchemaV1.Version;
         Header[Hd.FrameBytes] = bytes;
-        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0);
+        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0);
         Header[Hd.GlobalLen] = SchemaV1.GlobalLen;
         Header[Hd.NActions] = _rows[T.Actions];
         int pos = SchemaV1.DataOffsetWords;
@@ -419,6 +533,21 @@ public sealed class FrameWriter
                 o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
                 e += SchemaV1.DirStride + n;
             }
+        }
+        if (structuredRefs)
+        {
+            int cols = SchemaX1.StructRefNCols;
+            int n = srCount * cols;
+            Span<int> dst = o.Slice(x2 + SchemaV1.DirStride, n);
+            for (int i = 0; i < srCount; i++)
+            {
+                new ReadOnlySpan<int>(_structRefs, _structRefOrder[i] * cols, cols).CopyTo(dst.Slice(i * cols, cols));
+            }
+            o[x2] = SchemaX1.StructRefTable;
+            o[x2 + 1] = srCount;
+            o[x2 + 2] = cols;
+            o[x2 + 3] = (x2 + SchemaV1.DirStride) * 4;
+            o[x2 + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
         }
         Global.AsSpan().CopyTo(o.Slice(SchemaV1.GlobalOffsetWords, SchemaV1.GlobalLen));
         Header.AsSpan().CopyTo(o.Slice(0, SchemaV1.HeaderLen));

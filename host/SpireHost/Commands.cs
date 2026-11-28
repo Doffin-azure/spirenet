@@ -40,7 +40,7 @@ public static class Commands
     public const string Usage =
         "usage: SpireHost --<command> [options]            SpireHost <area> --<command> [options]\n" +
         "run:   --serve ... | --fuzz-runs ... | --determinism ... | --replay-run ...\n" +
-        "search (Linux): --serve --search ... (notes/search/protocol.md) | --search-fork-test --mode fidelity|bench ...\n" +
+        "search (Linux): --serve --search ... (notes/search/protocol.md) | --search-fork-test --mode fidelity|macro-leak|macro-fork-leak|deck-fork ...\n" +
         "tools: --export-vocab DIR --merge OLD | --replay-mcr ... | --compare-run-traces ... | --compare-run-traces-v2 ... | --selftest-driver | --driver-info\n" +
         "       --list-patches | --check-ledger | --boot | --list-encounters | --verify-dist | --write-dist-manifest --label L --stamp S\n" +
         "areas: combat | rooms | events | fidelity | obs | replay   (each: --selftest and its own tools; an area without a command prints its usage)\n" +

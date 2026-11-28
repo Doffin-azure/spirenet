@@ -55,7 +55,7 @@ public static class SelfTest
         l.Vocab.UnknownLog.Clear();
         List<Case> cases = new List<Case>();
         bool quick = a.Has("quick");
-        string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "leak" };
+        string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "leak" };
         // Phase H5: the multi-seat cases are opt-in (--cases frames_mp,protocol_mp,leak_team); the default list is the H1 list.
         string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team" };
         string[] only = (a.Get("cases") ?? string.Join(",", all)).Split(',', StringSplitOptions.RemoveEmptyEntries);
@@ -116,6 +116,26 @@ public static class SelfTest
         {
             object sc = IntegrationCases.MergedSelCount(session, l, out bool scOk);
             cases.Add(new Case { Name = "sel_count", Ok = scOk, Detail = sc });
+        }
+        if (Want("calc_fool"))
+        {
+            object cf = FoolCalcTests.Run(session, l, out bool cfOk);
+            cases.Add(new Case { Name = "calc_fool", Ok = cfOk, Detail = cf });
+        }
+        if (Want("structured_obs"))
+        {
+            object so = StructuredObsTests.Run(session, l, out bool soOk);
+            cases.Add(new Case { Name = "structured_obs", Ok = soOk, Detail = so });
+        }
+        if (Want("calc_shiv"))
+        {
+            object cs = ShivCalcTests.Run(session, l, out bool csOk);
+            cases.Add(new Case { Name = "calc_shiv", Ok = csOk, Detail = cs });
+        }
+        if (Want("calc_insatiable"))
+        {
+            object ci = InsatiableCalcTests.Run(session, l, out bool ciOk);
+            cases.Add(new Case { Name = "calc_insatiable", Ok = ciOk, Detail = ci });
         }
         if (Want("leak"))
         {
@@ -192,6 +212,10 @@ public static class SelfTest
         Row("--serve --hp 5", true, false);
         Row("--serve --hp 0", true, false);
         Row("--serve --verbose false", false, false);
+        Row("--serve --dread", false, false);
+        Row("--serve --dread false", false, false);
+        Row("--serve --dread maybe", true, false);
+        Row("--serve --dread --dread-telemetry telemetry.jsonl", false, false);
         Row("--serve --fuzz-runs", true, false);                         // not on the allow-list
         return new Case { Name = "serve_args", Ok = ok, Detail = rows };
     }

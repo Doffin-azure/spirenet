@@ -11,6 +11,7 @@ public static class Ev
     public const string RoomType = "enum:RoomType";
     public const string CombatSide = "enum:CombatSide";
     public const string PlayerTurnPhase = "enum:PlayerTurnPhase";
+    public const string CardType = "enum:CardType";
     public const string CardCostColor = "enum:CardCostColor";
     public const string EnchantmentStatus = "enum:EnchantmentStatus";
     public const string PileType = "enum:PileType";

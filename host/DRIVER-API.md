@@ -237,6 +237,7 @@ public sealed class EpisodeSpec {
     public string? Seed;                 // 12 chars; canonicalised; null = fresh random seed
     public string[] Characters;          // one id per seat: IRONCLAD SILENT REGENT NECROBINDER DEFECT FOOL (1 seat implemented)
     public int Ascension;                // 0..10, clamped to the profile's MaxAscension like the lobby does
+    public bool Dread;                   // true = GameMode.Dread (ascension 10, act dominions, Dread bosses); --dread
     public Scenario? Scenario;           // tests only (section 9)
 }
 
@@ -296,7 +297,8 @@ In `--serve` a debug option is honoured only when the process was started with `
 3. The real start chain (driver-spec-rooms.md section 1): canonical seed -> `UnlockState` from Progress with
    one `ToSerializable`/`FromSerializable` round trip -> `ActModel.GetRandomList(new Rng(hash(seed),
    "act_selection"), ...)` (real discovery branch on) -> ascension clamp -> `Player.CreateForNewRun(character,
-   unlock, 1)` -> `RunState.CreateForNewRun(players, acts.ToMutable(), [], Standard, false, ascension, seed)`
+   unlock, 1)` -> `RunState.CreateForNewRun(players, acts.ToMutable(), [], Standard | Dread, false, ascension, seed)`
+   (`Dread` and ascension 10 iff `EpisodeSpec.Dread`)
    -> `ForceDiscoveryOrderModifications = (GameMode == Standard && !IsCustomGame)` (what
    `ShouldApplyTutorialModifications` returns in the real client) -> `SetUpNewSingleplayer(run, shouldSave: false)` ->
    **`IRunLifecycle.OnRunSetUp`** -> `FinalizeStartingRelics` -> `Launch` -> `EnterAct(0, doTransition: false)`
@@ -354,7 +356,13 @@ public interface IEpisodeObserver {
 PUBLIC HISTORY the encoder writes into GLOBAL 44-48: `CombatsWon`, `ElitesWon`, `BossesWon`, `LastWonRoomType`,
 `LastWonTotalFloor`, maintained by the core from `CombatManager.CombatWon`), `Strict` (per-episode delta of
 `StrictCounters`), `ModuleCounters` (below), `NativeCalls` / `UnexpectedNativeCalls`, `TeardownFaults`, `TraceHash`,
-`Trace`, `ActionLog`, `WallMs`, `StartMs` (+ split).
+`Trace`, `ActionLog`, `WallMs`, `StartMs` (+ split). Read-only run facts for telemetry: `Dread`, `ActDomains` (the
+dominion of every entered act, Dread runs only), `Boss3Reached`, `Killer` (the encounter or event of the room a lost
+run ended in).
+
+`RestartCombatException(restart, afterSettled)`, thrown from inside a policy decision (the search extension's
+FORK_DECK), unwinds to the main loop, which runs `restart` on the engine thread, settles turn 1 of the new fight,
+runs `afterSettled` and asks the new turn-1 decision. Nothing else throws it.
 
 `Counters.PolicyDecisions` is incremented AFTER `IPolicy.Decide` returns: the value a policy reads inside `Decide` is
 the 0-based index of that decision (the protocol's STEP_ID, errata P-6); AUTO_STEPS = the growth of
@@ -567,7 +575,11 @@ keyed by decision or context objects, no reference from the encoder to a module)
 |---|---|
 | `MapContext` | `Map`, `Travelable` |
 | `CombatContext` (combat C1) | `State`; `Seats[seat]` = `CombatSeatInfo` (`State`: `NotReady` reason or `Ready`, `ReadyToEndTurn`, `CanUndoEndTurn`, per hand card `HandPlayable` / `HandReason` / `HandPreventer`, per potion slot `PotionUsable` / `PotionDiscardable`); `Creatures` (allies, then enemies: the Creature ordinal of `GameRef`); `Hittable` per creature; `AllyCount` |
-| `CardSelectContext` (combat C2) | `Kind`, `Player`, canonical `Options`, `OptionCounts` (instances per merged class), effective `MinSelect` / `MaxSelect`, `Cancelable`, `CanSkip`, `RequireManualConfirmation`, `Picked` (instances, pick order), `Prefs`, `SourceModel`, `Pile`, `InCombat`; `Entry` (which of the 15 `From*` overloads), `ContextKind` (game action / hook / blocking), `RawMin` / `RawMax`, `InstanceCount`, `Merged`, `PickedOrdinals`, `OptionPicked` (picks per option = CARDS.sel_count), `Enchantment` (+ `EnchantmentAmount`), `PromptTable` / `PromptKey` (the header the real screen shows: prefs prompt or the screen's fixed header), `SortedByComparison`, `OutsidePlayPhase`, `DuringEnemyTurn` |
+| `CardSelectContext` (combat C2) | `Kind`, `Player`, canonical `Options`, `OptionCounts` (instances per merged class), effective `MinSelect` / `MaxSelect`, `Cancelable`, `CanSkip`, `RequireManualConfirmation`, `Picked` (instances, pick order), `Prefs`, `SourceModel`, `Pile`, `InCombat`; `Entry` (which of the 15 `From*` overloads), `ContextKind` (game action / hook / blocking), `RawMin` / `RawMax`, `InstanceCount`, `Merged`, `PickedOrdinals`, `OptionPicked` (picks per option = CARDS.sel_count), `Enchantment` (+ `EnchantmentAmount`), `PromptTable` / `PromptKey` (the header the real screen shows: prefs prompt or the screen's fixed header), `SortedByComparison`, `OutsidePlayPhase`, `DuringEnemyTurn`, `CardToTransformation` (the transformation factory a
+`FromDeckForTransformation` caller hands the game, e.g. Claws -> Maul; the encoder previews a replacement only when it
+is fixed). `SourceModel` of the `FromDeck*` overloads, which take no source argument, is the relic / event / card /
+power / potion found on the call stack (none if a rest-site option, merchant entry or reward sits in between), else
+the event of the current event room |
 | `RewardContext` | `Set`, `Terminal` |
 | `CardRewardContext` | `Reward`, `Options`, `Alternatives` (a REROLL the screen would no longer show is absent) |
 | `ShopContext` | `Inventory`, `FakeMerchant` |
@@ -1187,9 +1199,9 @@ Every command runs on the production configuration (2.3). The complete reference
 
 | Command | Purpose |
 |---|---|
-| `--serve [--pipe NAME] [--max-decisions N] [--turn-cap N] [--decision-cap N] [--verbose] [--allow-debug-options [--hp N]]` | the binary protocol server (obs-schema-v1 section 7 + errata P) on stdio or a named pipe. Its command line is checked against an allow-list before anything boots: an option that is not listed (or a switch followed by a value that is not a boolean literal) is refused with exit code 1. A switch written with `false` / `0` / `off` / `no` is off. Debug options: below |
-| `--fuzz-runs [--runs N \| --seconds T] [--characters ..] [--ascensions 0,10] [--seed-base S \| --seed S] [--policy-seed P] [--start-index I] [--hp N] [--turn-cap N] [--max-decisions N] [--signatures] [--record-dir DIR] [--out FILE] [--seats N \| --lineup A+B+C] [--team-votes] [--undo false] [--wire] [--hp-seats a,b,c]` | N whole runs with `RandomLegalPolicy`; JSON: outcomes, per character x ascension, aborts grouped by signature with repro tuples, auto-advance counts, strict counters, module counters, the coverage table, time split, decisions per second (wall and CPU). Exit 4 if any run aborted |
-| `--determinism [--runs N] [--characters ..] [--ascensions ..] [--hp N] [--controls false] [--out FILE]` | each run twice (identical traces and module counters required) + negative controls; `trace_hashes` for the cross-process comparison. Exit 5 on mismatch or abort |
+| `--serve [--pipe NAME] [--max-decisions N] [--turn-cap N] [--decision-cap N] [--verbose] [--dread] [--dread-telemetry FILE] [--allow-debug-options [--hp N]]` | the binary protocol server (obs-schema-v1 section 7 + errata P) on stdio or a named pipe; `--dread`: every episode is a Dread run (`EpisodeSpec.Dread`), `--dread-telemetry`: one JSON line per finished episode (host\README.md). Its command line is checked against an allow-list before anything boots: an option that is not listed (or a switch followed by a value that is not a boolean literal) is refused with exit code 1. A switch written with `false` / `0` / `off` / `no` is off. Debug options: below |
+| `--fuzz-runs [--runs N \| --seconds T] [--characters ..] [--ascensions 0,10] [--seed-base S \| --seed S] [--policy-seed P] [--start-index I] [--hp N] [--turn-cap N] [--max-decisions N] [--signatures] [--record-dir DIR] [--out FILE] [--dread] [--dread-telemetry FILE] [--seats N \| --lineup A+B+C] [--team-votes] [--undo false] [--wire] [--hp-seats a,b,c]` | N whole runs with `RandomLegalPolicy`; JSON: outcomes, per character x ascension, aborts grouped by signature with repro tuples, auto-advance counts, strict counters, module counters, the coverage table, time split, decisions per second (wall and CPU). Exit 4 if any run aborted |
+| `--determinism [--runs N] [--characters ..] [--ascensions ..] [--hp N] [--dread] [--controls false] [--out FILE]` | each run twice (identical traces and module counters required) + negative controls; `trace_hashes` for the cross-process comparison. Exit 5 on mismatch or abort |
 | `--replay-run --record FILE --seed S --character C [--ascension A] [--policy-seed P] [--hp N]` \| `--log FILE` \| `--selfcheck N` | record one random run / replay a log with `ScriptedPolicy`: every per-decision signature, the outcome and the final floor must be reproduced; a log that does not name its vocabulary and game build, or names another one, is refused. Exit 5 on mismatch |
 | `--replay-mcr [--file F \| --dir D \| --run-traces \| --runs-v2 [sets] \| --runs-mp [corpus\|deep\|SESSION] [--mp-clients 0\|all]] [--stride S --offset K] [--coverage] ...` | real-client `.mcr` combat replays re-executed, the game's own post-action checksums compared. Exit 5 unless every replay passes. Empty recordings and fights started by an event option are listed, never counted. `--runs-mp` (phase H5): the fights of the real 2-4 player sessions in `oracle\runs-mp`, re-executed with the game's own multi-player replay sequence (checks the engine under the headless patch set with several players; it does not go through the Host-type service of section 12) |
 | `--compare-run-traces [--dir D] [--traces a,b] ...` | run start and room-boundary parity against the golden run traces (format v1). Exit 5 unless every trace matches to its end |

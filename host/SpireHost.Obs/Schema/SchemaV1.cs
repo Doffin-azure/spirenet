@@ -103,6 +103,11 @@ public static class Gl
     /// </summary>
     public const int SeatScreen0 = 52, SeatStatus0 = 56;
 
+    /// <summary>
+    /// DeckEnchant CARD_SELECT prompts only (0 in all other frames): enchantment vocab id and amount (formerly reserved).
+    /// </summary>
+    public const int SelEnchantId = 60, SelEnchantAmount = 61;
+
     /// <summary>ERROR frames only: the error code (also in global[0] per schema 7.3).</summary>
     public const int ErrorCode = 0;
 }
@@ -201,6 +206,9 @@ public static class ResetFlag
     /// Off by default so pre-existing checkpoints (e.g. reset_flags = 795) receive 100% bit-identical frames.
     /// </summary>
     public const int KnownDrawPositions = 1 << 11;
+
+    /// <summary>Structured public entity references (host/README.md, "Observation options"; 1 to 4 seats): trailer table 20 (STRUCT_REF).</summary>
+    public const int StructuredRefs = 1 << 12;
 
     /// <summary>Errata-v1: the default Python sends (DECISIONS-H1 F.2: combat frames carry neither map nor deck).</summary>
     public const int Default = AutoSingle | UpgradePreviews | TargetPreviews;
@@ -326,6 +334,23 @@ public static class SchemaX1
     public const int TurnNCols = 11, FoeNCols = 5, RouteNCols = 12;
     public const int TurnMaxRows = 4, FoeMaxRows = 32, RouteMaxRows = 96;
     public const int CalcMaxItems = 12;
+
+    // structured reference trailer table (host/README.md, "Observation options"): after FORECAST and TURN/FOE/ROUTE, iff ResetFlag.StructuredRefs
+    public const int StructRefTable = 20;
+    public const int StructRefNCols = 7;
+    public const int StructRefMaxRows = 128;
+}
+
+/// <summary>STRUCT_REF (trailer table 20, host/README.md, "Observation options"): structured public entity references.</summary>
+public static class StructRefC
+{
+    public const int OwnerTable = 0, OwnerRow = 1, Role = 2, VocabId = 3, UpgradeLevel = 4, EnchantId = 5, Count = 6;
+}
+
+/// <summary>STRUCT_REF.Role values (host/README.md, "Observation options").</summary>
+public static class StructRefRole
+{
+    public const int OptionRewardCardType = 1, OptionCharacter = 2, RelicCharacter = 3, PowerCard = 4, RelicStoredCard = 5;
 }
 
 /// <summary>TURN (trailer table 17, notes/calc/contract.md 2.3): one row for the acting seat's player.</summary>

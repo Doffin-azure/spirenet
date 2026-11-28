@@ -96,7 +96,10 @@ internal sealed class RunDriver
     private readonly List<TaskCompletionSource> _quiescenceWaiters = new List<TaskCompletionSource>(4);
     private readonly List<TaskCompletionSource> _quiescenceBatch = new List<TaskCompletionSource>(4);
     private readonly Action _roomEntered;
+    private readonly Action _actEntered;
     private readonly Action<CombatRoom> _combatWon;
+    private readonly List<string?> _actDomains = new List<string?>();
+    private bool _boss3Reached;
 
     private RunContext? _ctx;
     private IPolicy _policy = null!;
@@ -133,6 +136,7 @@ internal sealed class RunDriver
         _session = session;
         _pump = session.Pump;
         _roomEntered = OnRoomEntered;
+        _actEntered = OnActEntered;
         _combatWon = OnCombatWon;
     }
 
@@ -164,6 +168,8 @@ internal sealed class RunDriver
         _ops.Clear();
         _quiescenceWaiters.Clear();
         _pendingTravel.Clear();
+        _actDomains.Clear();
+        _boss3Reached = false;
         _handlerSpin = 0;
         _autoRun = 0;
         _observerStarted = false;
@@ -378,12 +384,14 @@ internal sealed class RunDriver
             Rng actRng = new Rng(StringHelper.GetDeterministicHashCode(seed), "act_selection");
             List<ActModel> acts = ActModel.GetRandomList(actRng, lobbyUnlock, isMultiplayer: false).ToList();
             // list[0] = GetAct(Act1) ?? list[0]: the lobby's Act1 is "random" by default, so there is no override.
-            int ascension = Math.Min(spec.Ascension, SaveManager.Instance.Progress.GetOrCreateCharacterStats(character.Id).MaxAscension);
+            int requestedAsc = spec.Dread ? 10 : spec.Ascension;
+            int ascension = Math.Min(requestedAsc, SaveManager.Instance.Progress.GetOrCreateCharacterStats(character.Id).MaxAscension);
             if (ascension < 0)
             {
                 ascension = 0;
             }
             result.Ascension = ascension;
+            result.Dread = spec.Dread;
             result.Character = character.Id.Entry;
 
             result.ActSelectionMs = (Stopwatch.GetTimestamp() - tActs) * 1000.0 / Stopwatch.Frequency;
@@ -396,7 +404,8 @@ internal sealed class RunDriver
                 player.Creature.SetCurrentHpInternal(_opt.DebugForcedHp);
             }
             long tSetup = Stopwatch.GetTimestamp();
-            run = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), GameMode.Standard, false, ascension, seed);
+            GameMode gameMode = spec.Dread ? GameMode.Dread : GameMode.Standard;
+            run = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), gameMode, false, ascension, seed);
             // D.5 / fidelity R3: the value of the real predicate (RunManager.ShouldApplyTutorialModifications :644-663: Standard and not
             // custom), so that the real discovery-order branch runs exactly when the real client runs it (a no-op for the veteran profile).
             rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard && !run.IsCustomGame;
@@ -427,6 +436,7 @@ internal sealed class RunDriver
         DriverPatches.ResetIntentTracker();
         DrawPileKnowledgePatches.ResetTransientState();
         rm.RoomEntered += _roomEntered;
+        rm.ActEntered += _actEntered;
         CombatManager.Instance.CombatWon += _combatWon;
         _combatWonSubscribed = true;
         foreach (IRunLifecycle l in _session.Registry.Lifecycles)
@@ -522,6 +532,7 @@ internal sealed class RunDriver
             throw new EpisodeAbortException(AbortReason.StartFailed, "bad_save", $"Shadow save expects 1 player, got {run.Players.Count}.");
         }
         result.Ascension = run.AscensionLevel;
+        result.Dread = run.GameMode == GameMode.Dread;
         result.Character = run.Players[0].Character.Id.Entry;
         rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard && !run.IsCustomGame;
         DriveStartTask(rm.SetUpSavedSingleplayer(run, save), "SetUpSavedSingleplayer");
@@ -542,6 +553,7 @@ internal sealed class RunDriver
         DriverPatches.ResetIntentTracker();
         DrawPileKnowledgePatches.ResetTransientState();
         rm.RoomEntered += _roomEntered;
+        rm.ActEntered += _actEntered;
         CombatManager.Instance.CombatWon += _combatWon;
         _combatWonSubscribed = true;
         foreach (IRunLifecycle l in _session.Registry.Lifecycles)
@@ -661,12 +673,14 @@ internal sealed class RunDriver
         // (:497-510); the host only accepts concrete characters, so nothing is drawn.
         // Ascension: the lobby's MaxAscension is the minimum of the members' maxStandardAscension (:299-312), each member's being its
         // Progress.MaxMultiplayerAscension (NCharacterSelectScreen.cs:273, JoinFlow.cs:174). No per-character clamp in multiplayer (:511).
-        int ascension = Math.Min(spec.Ascension, SaveManager.Instance.Progress.MaxMultiplayerAscension);
+        int requestedAsc = spec.Dread ? 10 : spec.Ascension;
+        int ascension = Math.Min(requestedAsc, SaveManager.Instance.Progress.MaxMultiplayerAscension);
         if (ascension < 0)
         {
             ascension = 0;
         }
         result.Ascension = ascension;
+        result.Dread = spec.Dread;
         result.Character = characters[0].Id.Entry;
         result.ActSelectionMs = (Stopwatch.GetTimestamp() - tActs) * 1000.0 / Stopwatch.Frequency;
 
@@ -687,7 +701,8 @@ internal sealed class RunDriver
             players[s] = player;
         }
         long tSetup = Stopwatch.GetTimestamp();
-        RunState run = RunState.CreateForNewRun(players, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), GameMode.Standard, false, ascension, seed);
+        GameMode gameMode = spec.Dread ? GameMode.Dread : GameMode.Standard;
+        RunState run = RunState.CreateForNewRun(players, acts.Select(a => a.ToMutable()).ToList(), Array.Empty<ModifierModel>(), gameMode, false, ascension, seed);
         rm.ForceDiscoveryOrderModifications = run.GameMode == GameMode.Standard && !run.IsCustomGame;
         hostService = new HeadlessHostNetService(players[0].NetId);                     // a fresh service per run: RunManager.CleanUp does not dispose every synchronizer
         hostService.WireRoundTrip = _opt.WireRoundTrip;
@@ -897,7 +912,56 @@ internal sealed class RunDriver
                 }
             }
             _handlerSpin = 0;
-            AskAndApply(decision);
+            try
+            {
+                AskAndApply(decision);
+            }
+            catch (RestartCombatException restart)
+            {
+                HandleCombatRestart(ctx, restart);
+            }
+        }
+    }
+
+    private void HandleCombatRestart(RunContext ctx, RestartCombatException restart)
+    {
+        _stack.Clear();
+        _ops.Clear();
+        _quiescenceWaiters.Clear();
+        _pendingTravel.Clear();
+        _handlerSpin = 0;
+        _autoRun = 0;
+        _roomBoundaryPending = false;
+        DriverPatches.ResetIntentTracker();
+        DrawPileKnowledgePatches.ResetTransientState();
+        ctx.DrawKnowledge.Clear();
+        DrawPileKnowledgePatches.ResetTransientState();
+        ctx.DrawKnowledge.Clear();
+        SpireHost.Patches.LivelockGuard.Reset();
+        foreach (IRunLifecycle l in _session.Registry.Lifecycles)
+        {
+            l.OnRoomEntered(ctx);
+        }
+
+        Task t = restart.Restart(ctx);
+        Track(t, "combat_restart", blocking: true, seat: -1);
+        Settle();
+        if (!t.IsCompleted)
+        {
+            throw new EpisodeAbortException(AbortReason.Stall, "combat_restart_incomplete",
+                "Combat restart task did not complete before settling. " + Diagnose());
+        }
+
+        if (restart.AfterSettled != null)
+        {
+            Task post = restart.AfterSettled(ctx);
+            Track(post, "combat_restart_post", blocking: true, seat: -1);
+            Settle();
+            if (!post.IsCompleted)
+            {
+                throw new EpisodeAbortException(AbortReason.Stall, "combat_restart_post_incomplete",
+                    "Combat restart post-settle task did not complete. " + Diagnose());
+            }
         }
     }
 
@@ -1766,6 +1830,10 @@ internal sealed class RunDriver
         {
             throw new EpisodeTruncatedException(truncated.Message); // an episode limit was reached at a nested decision (R-1)
         }
+        if (root is RestartCombatException restart)
+        {
+            throw restart;
+        }
     }
 
     private string DescribeOps()
@@ -1808,12 +1876,51 @@ internal sealed class RunDriver
         }
     }
 
+    private void OnActEntered()
+    {
+        RunContext? ctx = _ctx;
+        if (ctx == null)
+        {
+            return;
+        }
+        RecordActDomain(ctx.Run);
+    }
+
+    private void RecordActDomain(RunState run)
+    {
+        if (run.GameMode != GameMode.Dread)
+        {
+            return;
+        }
+        int actIdx = run.CurrentActIndex;
+        if (actIdx < 0)
+        {
+            return;
+        }
+        while (_actDomains.Count <= actIdx)
+        {
+            _actDomains.Add(null);
+        }
+        if (_actDomains[actIdx] == null && run.Dominion != null)
+        {
+            _actDomains[actIdx] = run.Dominion.Id.Entry;
+        }
+    }
+
     private void OnRoomEntered()
     {
         RunContext? ctx = _ctx;
         if (ctx == null)
         {
             return;
+        }
+        RunState run = ctx.Run;
+        RecordActDomain(run);
+        AbstractRoom? room = run.CurrentRoom;
+        if (room != null && run.Acts.Count > 0 && run.CurrentActIndex == run.Acts.Count - 1
+            && (room.RoomType == RoomType.Boss || room.IsVictoryRoom))
+        {
+            _boss3Reached = true;
         }
         ctx.OnRoomEntered();
         _roomBoundaryPending = true;
@@ -1864,10 +1971,14 @@ internal sealed class RunDriver
             if (ctx != null)
             {
                 RunState run = ctx.Run;
+                result.Dread = run.GameMode == GameMode.Dread;
                 result.ActIndex = run.CurrentActIndex;
                 result.ActFloor = run.ActFloor;
                 result.TotalFloor = run.TotalFloor;
                 result.FinalRoom = DescribeRoom(run.CurrentRoom);
+                result.ActDomains = new List<string?>(_actDomains);
+                result.Boss3Reached = _boss3Reached;
+                result.Killer = result.Outcome == EpisodeOutcome.Loss ? DescribeKiller(run.CurrentRoom) : null;
                 result.FinalHp = run.Players.Count > 0 ? run.Players[0].Creature.CurrentHp : 0;
                 result.FinalHps.Clear();
                 for (int s = 0; s < run.Players.Count; s++)
@@ -1898,6 +2009,7 @@ internal sealed class RunDriver
             }
         }
         rm.RoomEntered -= _roomEntered;
+        rm.ActEntered -= _actEntered;
         if (_combatWonSubscribed)
         {
             CombatManager.Instance.CombatWon -= _combatWon;
@@ -1906,10 +2018,14 @@ internal sealed class RunDriver
         DriverPatches.ResetIntentTracker();
         DrawPileKnowledgePatches.ResetTransientState();
         ctx?.DrawKnowledge.Clear();
+        DrawPileKnowledgePatches.ResetTransientState();
+        ctx?.DrawKnowledge.Clear();
         _stack.Clear();
         _ops.Clear();
         _quiescenceWaiters.Clear();
         _pendingTravel.Clear();
+        _actDomains.Clear();
+        _boss3Reached = false;
         ctx?.Mp?.Detach();
         _ctx = null;
 
@@ -2108,6 +2224,23 @@ internal sealed class RunDriver
             return "null";
         }
         return room.GetType().Name + ":" + room.RoomType + ":" + (room.ModelId?.Entry ?? "-");
+    }
+
+    internal static string? DescribeKiller(AbstractRoom? room)
+    {
+        if (room == null)
+        {
+            return null;
+        }
+        if (room is CombatRoom cr && cr.Encounter != null)
+        {
+            return cr.Encounter.Id.Entry;
+        }
+        if (room is EventRoom er && er.CanonicalEvent != null)
+        {
+            return er.CanonicalEvent.Id.Entry;
+        }
+        return room.ModelId?.Entry ?? DescribeRoom(room);
     }
 
     internal string Diagnose()

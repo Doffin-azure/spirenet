@@ -160,6 +160,14 @@ public sealed class CombatLifecycle : IRunLifecycle
         // A new room = a new combat at most: the "last submitted action" of the previous combat is not checked
         // against the next combat's first decision.
         Audit.Reset();
+        if (ctx.PendingCount == 0)
+        {
+            for (int i = 0; i < Selectors.Length; i++)
+            {
+                Selectors[i]?.Reset();
+            }
+            SelectionCapture.ResetForRun();
+        }
     }
 
     public void OnEpisodeEnd(RunContext ctx)

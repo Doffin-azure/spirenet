@@ -22,7 +22,7 @@ namespace SpireHost.Obs;
 public static class ObsCommands
 {
     public const string Usage =
-        "       --serve [--pipe NAME] [--max-decisions N] [--turn-cap N] [--decision-cap N] [--verbose]\n" +
+        "       --serve [--pipe NAME] [--max-decisions N] [--turn-cap N] [--decision-cap N] [--verbose] [--dread] [--dread-telemetry FILE]\n" +
         "               [--allow-debug-options [--hp N]]            (debug options: see host/README.md, test-only switches)\n" +
         "       --export-vocab DIR --merge OLD_VOCAB_JSON            (append-only; DIR must not be the shipped vocabulary directory)\n" +
         "obs:   --selftest [--runs N] [--quick] [--cases a,b]\n" +
@@ -65,7 +65,7 @@ public static class ObsCommands
     /// </summary>
     public static readonly string[] ServeOptionNames =
     {
-        "serve", "pipe", "max-decisions", "turn-cap", "decision-cap", "verbose", "allow-debug-options", "hp",
+        "serve", "pipe", "max-decisions", "turn-cap", "decision-cap", "verbose", "dread", "dread-telemetry", "allow-debug-options", "hp",
         // process-level options of the executable
         "game-dir", "vocab-dir", "game-log", "patch-report",
     };
@@ -84,12 +84,16 @@ public static class ObsCommands
         {
             return "--serve does not accept: --" + string.Join(", --", unknown);
         }
-        // R-3: the two switches of a server take no value; a stray token after one is refused, a boolean literal is honoured
+        // R-3: the switches of a server take no value; a stray token after one is refused, a boolean literal is honoured
         // ("--allow-debug-options false" = debug options off).
-        string? stray = a.SwitchValueError("allow-debug-options") ?? a.SwitchValueError("verbose");
+        string? stray = a.SwitchValueError("allow-debug-options") ?? a.SwitchValueError("verbose") ?? a.SwitchValueError("dread");
         if (stray != null)
         {
             return stray;
+        }
+        if (a.Keys.Contains("dread-telemetry") && string.IsNullOrWhiteSpace(a.Get("dread-telemetry")))
+        {
+            return "--dread-telemetry requires a file path";
         }
         if (a.Get("hp") != null && !a.Has("allow-debug-options"))
         {
@@ -123,6 +127,8 @@ public static class ObsCommands
             AllowDebugOptions = allowDebug,
             DebugForcedHp = allowDebug ? a.GetInt("hp", 0) : 0,
             Verbose = a.Has("verbose"),
+            Dread = a.Has("dread"),
+            DreadTelemetryPath = a.Get("dread-telemetry"),
         };
         IMessageTransport t;
         string? pipe = a.Get("pipe");
@@ -136,6 +142,8 @@ public static class ObsCommands
             return 3;
         }
         Console.Error.WriteLine($"[obs] serving on {t.Name}; vocab {l.Source} hash 0x{l.Vocab.Hash:X8}, catalog hash 0x{l.CatalogHash:X8}" +
+                                (opt.Dread ? "; DREAD MODE (--dread)" : "") +
+                                (!string.IsNullOrEmpty(opt.DreadTelemetryPath) ? "; telemetry -> " + opt.DreadTelemetryPath : "") +
                                 (allowDebug ? "; DEBUG OPTIONS ALLOWED (--allow-debug-options" + (opt.DebugForcedHp != 0 ? ", forced HP " + opt.DebugForcedHp : "") + ")" : ""));
         ProtocolServer server = new ProtocolServer(session, t, enc, opt);
         if (extension != null)

@@ -31,8 +31,8 @@ public sealed class TransportBroken : Exception
 /// <summary>Length-prefixed messages over a pair of streams (stdin/stdout, or one duplex named pipe).</summary>
 public sealed class StreamTransport : IMessageTransport
 {
-    /// <summary>Commands are tiny (RESET = 64 bytes); anything above this is garbage on the wire.</summary>
-    public const int MaxCommandBytes = 1 << 16;
+    /// <summary>Upper bound on a single client->host command (CmdForkDeck can carry up to 64 KiB JSON spec + seeds + path).</summary>
+    public const int MaxCommandBytes = 1 << 17;
 
     private readonly Stream _in;
     private readonly Stream _out;

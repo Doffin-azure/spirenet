@@ -158,11 +158,16 @@ public static class MultiSeatFrames
                 }
             }
         }
-        for (int i = 60; i < 64; i++)
+        bool deckEnchant = kind == (int)DecisionKind.CardSelect && v.G(Gl.KindSub) == (int)CardSelectKind.DeckEnchant;
+        if (!deckEnchant && (v.G(Gl.SelEnchantId) != 0 || v.G(Gl.SelEnchantAmount) != 0))
+        {
+            rules.Problem("GLOBAL 60-61 not zero outside DeckEnchant", label);
+        }
+        for (int i = 62; i < 64; i++)
         {
             if (v.G(i) != 0)
             {
-                rules.Problem("GLOBAL 60-63 not zero", label);
+                rules.Problem("GLOBAL 62-63 not zero", label);
             }
         }
         // ---- vote bits ----

@@ -66,9 +66,12 @@ public sealed class FidelityInvariants : IRunLifecycle, IEpisodeCheck
             FidelityAssert.Fail(hook.Value.id, AbortReason.StartFailed, hook.Value.message);
         }
         RunState run = ctx.Run;
-        Require(run.GameMode == GameMode.Standard && !run.IsCustomGame, "standard_run",
-            "The host starts Standard, non-custom runs only (the lobby path it reproduces); anything else needs its own review of RunManager.ShouldApplyTutorialModifications (RunManager.cs:644-663).");
-        Require(ctx.RunManager.ForceDiscoveryOrderModifications, "discovery_order_real_branch", "ForceDiscoveryOrderModifications must be true at OnRunSetUp for a Standard, non-custom run (DECISIONS-H1 D.5).");
+        bool isStandard = run.GameMode == GameMode.Standard && !run.IsCustomGame;
+        bool isDread = run.GameMode == GameMode.Dread && !run.IsCustomGame;
+        Require(isStandard || isDread, "standard_run",
+            "The host starts Standard or Dread, non-custom runs only (the lobby path it reproduces); anything else needs its own review of RunManager.ShouldApplyTutorialModifications (RunManager.cs:644-663).");
+        Require(ctx.RunManager.ForceDiscoveryOrderModifications == isStandard, "discovery_order_real_branch",
+            "ForceDiscoveryOrderModifications must equal (GameMode == Standard && !IsCustomGame) at OnRunSetUp (DECISIONS-H1 D.5).");
         foreach (Player p in run.Players)
         {
             Require(p.Character is not MegaCrit.Sts2.Core.Models.Characters.Deprived, "no_test_character", "Seat plays the test character Deprived.");

@@ -245,6 +245,9 @@ public sealed class CardSelectContext
     public EnchantmentModel? Enchantment;
     public int EnchantmentAmount;
 
+    /// <summary>FromDeckForTransformation: optional deterministic transform preview mapper (e.g. Claws -> Maul).</summary>
+    public Func<CardModel, CardTransformation>? CardToTransformation;
+
     /// <summary>
     /// The header the real screen shows, as localisation table + key (never the text): CardSelectorPrefs.Prompt when
     /// the entry point has prefs, else the fixed header of the screen: "gameplay_ui" / "CHOOSE_CARD_HEADER"

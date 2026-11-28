@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Random;
@@ -324,6 +325,27 @@ public sealed class LeakProbe : IEpisodeObserver
                     }
                     string where = t == T.Cards ? $" (zone {va.Get(t, r, CardC.Zone)} seat {va.Get(t, r, CardC.Seat)} card {va.Get(t, r, CardC.CardId)})" : "";
                     o.Add($"{SchemaV1.TableNames[t]}[{r}].col{c}: {x} -> {y}{where}");
+                }
+            }
+        }
+        if (va.HasStructRef && vb.HasStructRef && o.Count < 8)
+        {
+            if (va.StructRefRows != vb.StructRefRows)
+            {
+                o.Add($"STRUCT_REF rows {va.StructRefRows} -> {vb.StructRefRows}");
+            }
+            else
+            {
+                for (int r = 0; r < va.StructRefRows && o.Count < 8; r++)
+                {
+                    for (int c = 0; c < SchemaX1.StructRefNCols && o.Count < 8; c++)
+                    {
+                        int x = va.GetStructRef(r, c), y = vb.GetStructRef(r, c);
+                        if (x != y)
+                        {
+                            o.Add($"STRUCT_REF[{r}].col{c}: {x} -> {y}");
+                        }
+                    }
                 }
             }
         }
@@ -910,7 +932,7 @@ public sealed class LeakProbe : IEpisodeObserver
                     _items.Add((pw.Id.Entry + "._amount", () => pw._amount = old + 7, () => pw._amount = old));
                 }
                 object? data = pw._internalData;
-                if (data != null)
+                if (data != null && !(pw is NightmarePower np && np.GetInternalData<NightmarePower.Data>()?.selectedCard != null))
                 {
                     object? fresh = pw.InitInternalData();
                     pw._internalData = fresh;
@@ -1378,9 +1400,10 @@ public static class LeakTests
     public static int Run(HostSession session, Args a)
     {
         bool ok;
+        bool structuredRefs = a.Has("structured-refs") || (a.GetInt("reset-flags", 0) & ResetFlag.StructuredRefs) != 0;
         object result = a.GetInt("seats", 1) > 1
-            ? ExecuteTeam(session, ObsModule.Current, a.GetInt("seats", 4), a.GetInt("runs", 6), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK-TEAM"), a.GetULong("policy-seed", 7900))
-            : Execute(session, ObsModule.Current, a.GetInt("runs", 12), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK"), a.GetULong("policy-seed", 7700));
+            ? ExecuteTeam(session, ObsModule.Current, a.GetInt("seats", 4), a.GetInt("runs", 6), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK-TEAM"), a.GetULong("policy-seed", 7900), structuredRefs)
+            : Execute(session, ObsModule.Current, a.GetInt("runs", 12), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK"), a.GetULong("policy-seed", 7700), structuredRefs);
         HostJson.Emit(result, a.Get("out"));
         return ok ? 0 : 4;
     }
@@ -1401,11 +1424,11 @@ public static class LeakTests
     /// --leak-test --seats N (2-4): the leak probe in TEAM view on multi-seat scenario states and whole runs (phase H5).
     /// Every seat is asked for its own votes (TeamVotes off), so that MAP frames with earlier votes occur.
     /// </summary>
-    public static object ExecuteTeam(HostSession session, ObsRuntime.Loaded l, int seats, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK-TEAM", ulong policySeedBase = 7900)
+    public static object ExecuteTeam(HostSession session, ObsRuntime.Loaded l, int seats, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK-TEAM", ulong policySeedBase = 7900, bool structuredRefs = false)
     {
         Stopwatch wall = Stopwatch.StartNew();
         ObsEncoder enc = ObsRuntime.NewEncoder(l);
-        enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true };
+        enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true, StructuredRefs = structuredRefs };
         LeakProbe probe = new LeakProbe(enc, l.Templates, 4343, team: true) { Every = every };
         List<object> episodes = new List<object>();
         string[] Lineup(int index)
@@ -1520,11 +1543,11 @@ public static class LeakTests
         };
     }
 
-    public static object Execute(HostSession session, ObsRuntime.Loaded l, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK", ulong policySeedBase = 7700)
+    public static object Execute(HostSession session, ObsRuntime.Loaded l, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK", ulong policySeedBase = 7700, bool structuredRefs = false)
     {
         Stopwatch wall = Stopwatch.StartNew();
         ObsEncoder enc = ObsRuntime.NewEncoder(l);
-        enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true };
+        enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true, StructuredRefs = structuredRefs };
         LeakProbe probe = new LeakProbe(enc, l.Templates, 4242) { Every = every };
         List<object> episodes = new List<object>();
         // scenario states with relics, potions, powers and many enemies (the temporary handlers fill only part of the contexts)

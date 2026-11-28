@@ -74,19 +74,55 @@ public static class SearchCommands
         ForkPrimitive.RegisterWarmUp(() =>
         {
             Prepare(typeof(RunRngSet).GetMethod(nameof(RunRngSet.MockRng))!);
+            Prepare(typeof(Rng).GetMethod(nameof(Rng.LoadFromSerializable))!);
+            Prepare(typeof(Rng).GetMethod(nameof(Rng.ToSerializable))!);
             Prepare(typeof(NetFullCombatState.CardState).GetMethod(nameof(NetFullCombatState.CardState.From))!);
             Prepare(typeof(NetFullCombatState.CardState).GetMethod(nameof(NetFullCombatState.CardState.Serialize))!);
             Prepare(typeof(PacketWriter).GetMethod(nameof(PacketWriter.ZeroByteRemainder))!);
+            Prepare(typeof(RelicModel).GetMethod(nameof(RelicModel.ToSerializable))!);
+            Prepare(typeof(RelicModel).GetMethod(nameof(RelicModel.FromSerializable))!);
+            Prepare(typeof(PotionModel).GetMethod(nameof(PotionModel.ToSerializable), new[] { typeof(int) })!);
+            Prepare(typeof(PotionModel).GetMethod(nameof(PotionModel.FromSerializable))!);
+            Prepare(typeof(CardModel).GetMethod(nameof(CardModel.UpgradeInternal))!);
+            Prepare(typeof(CardModel).GetMethod(nameof(CardModel.FinalizeUpgradeInternal))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Players.Player).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Players.Player.AfterCombatEnd))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Players.Player).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Players.Player.RemoveRelicInternal))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Players.Player).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Players.Player.AddRelicInternal))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Players.Player).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Players.Player.DiscardPotionInternal))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Players.Player).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Players.Player.AddPotionInternal))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Cards.CardPile).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Cards.CardPile.Clear))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Entities.Cards.CardPile).GetMethod(nameof(MegaCrit.Sts2.Core.Entities.Cards.CardPile.AddInternal))!);
+            Prepare(typeof(RunState).GetMethod(nameof(RunState.CreateCard), new[] { typeof(CardModel), typeof(MegaCrit.Sts2.Core.Entities.Players.Player) })!);
+            Prepare(typeof(RunState).GetMethod(nameof(RunState.RemoveCard))!);
+            Prepare(typeof(RunState).GetMethod(nameof(RunState.PopCurrentRoom))!);
+            Prepare(typeof(RunState).GetMethod(nameof(RunState.PushRoom))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Rooms.CombatRoom).GetMethod(nameof(MegaCrit.Sts2.Core.Rooms.CombatRoom.Exit))!);
+            Prepare(typeof(MegaCrit.Sts2.Core.Rooms.CombatRoom).GetMethod(nameof(MegaCrit.Sts2.Core.Rooms.CombatRoom.EnterInternal))!);
+            MethodInfo? restartHandler = typeof(RunContext).Assembly.GetType("SpireHost.Driver.RunDriver")?.GetMethod("HandleCombatRestart", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (restartHandler != null)
+            {
+                Prepare(restartHandler);
+            }
+            DeckSpec.CardsByEntry();
             MethodInfo write = typeof(PacketWriter).GetMethods().Single(m => m.Name == nameof(PacketWriter.Write) && m.IsGenericMethodDefinition && m.GetParameters().Length == 1);
             RuntimeHelpers.PrepareMethod(write.MethodHandle, new[] { typeof(NetFullCombatState.CardState).TypeHandle });
             foreach (string name in new[] { nameof(ListExtensions.UnstableShuffle), nameof(ListExtensions.StableShuffle) })
             {
                 MethodInfo g = typeof(ListExtensions).GetMethod(name)!;
                 RuntimeHelpers.PrepareMethod(g.MethodHandle, new[] { typeof(CardModel).TypeHandle });
+                RuntimeHelpers.PrepareMethod(g.MethodHandle, new[] { typeof(RelicModel).TypeHandle });
+                RuntimeHelpers.PrepareMethod(g.MethodHandle, new[] { typeof(EventModel).TypeHandle });
+                RuntimeHelpers.PrepareMethod(g.MethodHandle, new[] { typeof(EncounterModel).TypeHandle });
+                RuntimeHelpers.PrepareMethod(g.MethodHandle, new[] { typeof(AncientEventModel).TypeHandle });
             }
             Rng r = new Rng(1UL);
             r.NextUnsignedLong();
+            r.LoadFromSerializable(new Rng(2UL).ToSerializable());
             new List<CardModel>().UnstableShuffle(r);
+            new List<RelicModel>().UnstableShuffle(r);
+            new List<EventModel>().UnstableShuffle(r);
+            new List<EncounterModel>().UnstableShuffle(r);
+            new List<AncientEventModel>().UnstableShuffle(r);
         });
     }
 

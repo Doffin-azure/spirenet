@@ -118,15 +118,28 @@ public static class ForkTests
 
     public static int Run(HostSession session, Args a)
     {
+        string mode = a.Get("mode", "fidelity");
+        if (mode == "macro-leak")
+        {
+            return MacroLeakTests.Run(session, a, useOsFork: false);
+        }
+        if (mode == "macro-fork-leak")
+        {
+            return MacroLeakTests.Run(session, a, useOsFork: true);
+        }
+        if (mode == "deck-fork")
+        {
+            return DeckForkTests.Run(session, a);
+        }
         string? err = ForkPrimitive.RuntimeError();
         if (err != null)
         {
             Console.Error.WriteLine("search-fork-test: " + err);
             return 1;
         }
-        if (a.Get("mode", "fidelity") != "fidelity")
+        if (mode != "fidelity")
         {
-            Console.Error.WriteLine("search-fork-test: --mode fidelity is the only mode");
+            Console.Error.WriteLine("search-fork-test: --mode fidelity|macro-leak|macro-fork-leak|deck-fork");
             return 1;
         }
         S = new State

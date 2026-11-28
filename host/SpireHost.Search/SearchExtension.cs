@@ -17,6 +17,7 @@ namespace SpireHost.Search;
 public static class SearchWire
 {
     public const int CmdFork = 4;
+    public const int CmdForkDeck = 5;
     public const int MsgForked = 4, MsgFightEnd = 5;
     public const int ModeResample = 0, ModeExact = 1;
 
@@ -172,58 +173,112 @@ public sealed class SearchExtension : IServeExtension
 
     public int OnPendingCommand(ProtocolServer server, ReadOnlySpan<byte> message, Decision decision)
     {
-        ForkPrimitive.ReapNonBlocking();
+        if (OperatingSystem.IsLinux())
+        {
+            ForkPrimitive.ReapNonBlocking();
+        }
         ForkCommand? c = ForkCommand.Parse(message, out string? error);
-        if (c == null)
+        if (c != null)
+        {
+            if (error != null)
+            {
+                Console.Error.WriteLine("[search] FORK refused: " + error);
+                return ErrorCode.BadMessage;
+            }
+            if (c.StepId != server.StepId)
+            {
+                return ErrorCode.StaleStep;
+            }
+            if (c.Mode == SearchWire.ModeExact && !_allowExact)
+            {
+                Console.Error.WriteLine("[search] FORK refused: mode EXACT needs --allow-debug-options");
+                return ErrorCode.BadMessage;
+            }
+            if (!CanForkAt(decision, c.Flags, _isChild, _game, _forkRoom, out CombatRoom? room))
+            {
+                if (_verbose)
+                {
+                    Console.Error.WriteLine("[search] FORK refused: kind=" + decision.Kind + " flags=" + c.Flags);
+                }
+                return SearchWire.ErrForkRefused;
+            }
+            ForkCommands++;
+            byte[] parentObs = server.PendingObs.ToArray();
+            int forkerPid = Libc.getpid();
+            int[] pids = new int[c.N];
+            long t0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < c.N; i++)
+            {
+                int pid = ForkPrimitive.ForkOrExit(-1);
+                if (pid == 0)
+                {
+                    ChildStart(server, decision, room, c, i, forkerPid, parentObs);
+                    return 0;
+                }
+                pids[i] = pid;
+                Forks++;
+            }
+            long us = (Stopwatch.GetTimestamp() - t0) * 1_000_000 / Stopwatch.Frequency;
+            int[] body = new int[4 + c.N];
+            body[0] = c.Tag;
+            body[1] = c.N;
+            body[2] = c.Mode;
+            body[3] = (int)ForkPrimitive.AbnormalExits;
+            Array.Copy(pids, 0, body, 4, c.N);
+            server.SendMessage(Message(server, SearchWire.MsgForked, server.StepId, (int)Math.Min(int.MaxValue, us), body));
+            return 0;
+        }
+
+        ForkDeckCommand? dc = ForkDeckCommand.Parse(message, out string? deckError);
+        if (dc == null)
         {
             return -1;
         }
-        if (error != null)
+        if (deckError != null)
         {
-            Console.Error.WriteLine("[search] FORK refused: " + error);
+            Console.Error.WriteLine("[search] FORK_DECK refused: " + deckError);
             return ErrorCode.BadMessage;
         }
-        if (c.StepId != server.StepId)
+        if (dc.StepId != server.StepId)
         {
             return ErrorCode.StaleStep;
         }
-        if (c.Mode == SearchWire.ModeExact && !_allowExact)
+        if (!DeckSpec.TryParse(dc.SpecUtf8, decision.Episode, out DeckSpec? deckSpec, out string? specError) || deckSpec == null)
         {
-            Console.Error.WriteLine("[search] FORK refused: mode EXACT needs --allow-debug-options");
+            Console.Error.WriteLine("[search] FORK_DECK refused: " + specError);
             return ErrorCode.BadMessage;
         }
-        if (!CanForkAt(decision, c.Flags, _isChild, _game, _forkRoom, out CombatRoom? room))
+        if (!InFight(decision.Episode, out CombatRoom? combatRoom) || (_isChild && !_game && !ReferenceEquals(combatRoom, _forkRoom)))
         {
             if (_verbose)
             {
-                Console.Error.WriteLine("[search] FORK refused: kind=" + decision.Kind + " flags=" + c.Flags);
+                Console.Error.WriteLine("[search] FORK_DECK refused: kind=" + decision.Kind + " flags=" + dc.Flags);
             }
             return SearchWire.ErrForkRefused;
         }
         ForkCommands++;
-        byte[] parentObs = server.PendingObs.ToArray();
-        int forkerPid = Libc.getpid();
-        int[] pids = new int[c.N];
-        long t0 = Stopwatch.GetTimestamp();
-        for (int i = 0; i < c.N; i++)
+        int deckForkerPid = Libc.getpid();
+        int[] deckPids = new int[dc.N];
+        long dt0 = Stopwatch.GetTimestamp();
+        for (int i = 0; i < dc.N; i++)
         {
             int pid = ForkPrimitive.ForkOrExit(-1);
             if (pid == 0)
             {
-                ChildStart(server, decision, room, c, i, forkerPid, parentObs);
+                ChildStartDeck(server, dc, deckSpec, i, deckForkerPid);
                 return 0;
             }
-            pids[i] = pid;
+            deckPids[i] = pid;
             Forks++;
         }
-        long us = (Stopwatch.GetTimestamp() - t0) * 1_000_000 / Stopwatch.Frequency;
-        int[] body = new int[4 + c.N];
-        body[0] = c.Tag;
-        body[1] = c.N;
-        body[2] = c.Mode;
-        body[3] = (int)ForkPrimitive.AbnormalExits;
-        Array.Copy(pids, 0, body, 4, c.N);
-        server.SendMessage(Message(server, SearchWire.MsgForked, server.StepId, (int)Math.Min(int.MaxValue, us), body));
+        long dus = (Stopwatch.GetTimestamp() - dt0) * 1_000_000 / Stopwatch.Frequency;
+        int[] dbody = new int[4 + dc.N];
+        dbody[0] = dc.Tag;
+        dbody[1] = dc.N;
+        dbody[2] = SearchWire.ModeResample;
+        dbody[3] = (int)ForkPrimitive.AbnormalExits;
+        Array.Copy(deckPids, 0, dbody, 4, dc.N);
+        server.SendMessage(Message(server, SearchWire.MsgForked, server.StepId, (int)Math.Min(int.MaxValue, dus), dbody));
         return 0;
     }
 
@@ -325,6 +380,102 @@ public sealed class SearchExtension : IServeExtension
         server.SendMessage(server.PendingObs);
     }
 
+    private void ChildStartDeck(ProtocolServer server, ForkDeckCommand c, DeckSpec deckSpec, int index, int forkerPid)
+    {
+        if ((c.Flags & SearchWire.FlagDieWithParent) != 0)
+        {
+            if (Libc.prctl(Libc.PR_SET_PDEATHSIG, Libc.SIGKILL, 0, 0, 0) != 0)
+            {
+                ForkPrimitive.ChildFatal(SearchWire.ExitHygiene, "prctl(PR_SET_PDEATHSIG) failed: errno " + Libc.Errno);
+            }
+            if (Libc.getppid() != forkerPid)
+            {
+                Libc._exit(0);
+            }
+        }
+        bool game = (c.Flags & SearchWire.FlagGame) != 0;
+        _isChild = true;
+        _tag = c.Tag;
+        _index = index;
+        _mode = SearchWire.ModeResample;
+        _game = game;
+
+        SocketTransport? t = SocketTransport.Connect(c.Path, out int errno);
+        if (t == null)
+        {
+            ForkPrimitive.ChildFatal(SearchWire.ExitConnect, "cannot connect to " + System.Text.Encoding.UTF8.GetString(c.Path) + ": errno " + errno);
+        }
+        server.SwitchTransport(t!);
+        ulong seed = c.Seeds[index];
+        byte[] hello = new byte[64];
+        Span<byte> h = hello;
+        BinaryPrimitives.WriteUInt32LittleEndian(h, SearchWire.HelloMagic);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(4), SearchWire.Version);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(8), Libc.getpid());
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(12), forkerPid);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(16), c.Tag);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(20), index);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(24), SearchWire.ModeResample);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(28), ForkPrimitive.Depth);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(32), server.EpisodeId);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(36), server.StepId);
+        BinaryPrimitives.WriteUInt64LittleEndian(h.Slice(40), seed);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(48), ForkPrimitive.RootPid);
+        BinaryPrimitives.WriteInt32LittleEndian(h.Slice(52), c.Flags);
+        server.SendMessage(hello);
+
+        throw DeckFork.CreateRestartException(deckSpec, seed, resampleMacroState: game, onRestarted: (ctx, newRoom) =>
+        {
+            InitChildForkRoom(ctx, newRoom, c.Tag, index, SearchWire.ModeResample, game);
+        });
+    }
+
+    /// <summary>Records child fork-room bookkeeping after a combat restart (shared by ChildStartDeck and in-process tests).</summary>
+    internal void InitChildForkRoom(RunContext ctx, CombatRoom? room, int tag, int index, int mode, bool game)
+    {
+        _isChild = true;
+        _tag = tag;
+        _index = index;
+        _mode = mode;
+        _game = game;
+        _forkRoom = room;
+        _roundAtFork = room != null ? room.CombatState.RoundNumber : 0;
+        _policyAtFork = ctx.Counters.PolicyDecisions;
+        _dpAtFork = ctx.Counters.DecisionPoints;
+        IReadOnlyList<Player> players = ctx.Run.Players;
+        int n = players.Count;
+        _hpFork = new int[n];
+        _maxHpFork = new int[n];
+        _potionsFork = new int[n];
+        _goldFork = new int[n];
+        _potionsUsed = new int[n];
+        for (int s = 0; s < n; s++)
+        {
+            Player p = players[s];
+            _hpFork[s] = p.Creature.CurrentHp;
+            _maxHpFork[s] = p.Creature.MaxHp;
+            _potionsFork[s] = p.Potions.Count();
+            _goldFork[s] = p.Gold;
+        }
+    }
+
+    /// <summary>Optional test-only hook replacing Libc._exit(0) when exercising SearchExtension in-process without fork().</summary>
+    internal Action<int>? OnChildExitForTest;
+
+    private void ChildExit(int code)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            ForkPrimitive.ReapNonBlocking();
+        }
+        if (OnChildExitForTest != null)
+        {
+            OnChildExitForTest(code);
+            return;
+        }
+        Libc._exit(code);
+    }
+
     /// <summary>Byte-identical, HOST_US (header word 14) aside.</summary>
     public static bool SameFrame(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
@@ -338,6 +489,10 @@ public sealed class SearchExtension : IServeExtension
 
     public void BeforeObs(ProtocolServer server, Decision decision)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            ForkPrimitive.ReapNonBlocking();
+        }
         if (!_isChild || _game)
         {
             return;
@@ -351,7 +506,7 @@ public sealed class SearchExtension : IServeExtension
         int[] words = FightEndWords(ctx, SearchWire.OutcomeWon, terminal: false, ctx.Counters.PolicyDecisions, ctx.Counters.DecisionPoints);
         server.SendMessage(Message(server, SearchWire.MsgFightEnd, server.StepId, 0, words));
         server.SendMessage(server.PendingObs);
-        Libc._exit(0);
+        ChildExit(0);
     }
 
     private int[] FightEndWords(RunContext ctx, int outcome, bool terminal, long policyNow, long dpNow)
@@ -401,6 +556,10 @@ public sealed class SearchExtension : IServeExtension
 
     public void OnDecision(RunContext ctx, Decision decision, int chosen, bool auto)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            ForkPrimitive.ReapNonBlocking();
+        }
         if (_isChild && decision.Actions[chosen].Verb == Verb.UsePotion)
         {
             _potionsUsed[decision.Actions[chosen].Seat]++;
@@ -443,12 +602,16 @@ public sealed class SearchExtension : IServeExtension
     {
         if (_isChild)
         {
-            Libc._exit(0);
+            ChildExit(0);
         }
     }
 
     public void OnStreamEnd(ProtocolServer server, bool broken, string why)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            ForkPrimitive.ReapNonBlocking();
+        }
         if (!_isChild)
         {
             return;
@@ -457,6 +620,6 @@ public sealed class SearchExtension : IServeExtension
         {
             ForkPrimitive.ChildFatal(SearchWire.ExitBrokenSocket, "socket broken: " + why);
         }
-        Libc._exit(0);
+        ChildExit(0);
     }
 }

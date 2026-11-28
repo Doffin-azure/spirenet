@@ -25,8 +25,13 @@ public static class FrameCheck
         public int[] W = Array.Empty<int>();
         public int[] Rows = new int[16];
         public int[] Off = new int[16];
+        public bool HasStructRef;
+        public int StructRefRows;
+        public int StructRefOff;
 
         public int Get(int t, int r, int c) => W[Off[t] + r * SchemaV1.NCols[t] + c];
+
+        public int GetStructRef(int r, int c) => W[StructRefOff + r * SchemaX1.StructRefNCols + c];
 
         public int H(int i) => W[i];
 
@@ -44,7 +49,8 @@ public static class FrameCheck
         }
         v.W = MemoryMarshal.Cast<byte, int>(payload).ToArray();
         int[] w = v.W;
-        if (w[Hd.Magic] != SchemaV1.FrameMagic || w[Hd.SchemaVersion] != 1 || w[Hd.NTables] != 16 || w[Hd.GlobalLen] != 64)
+        int nTables = w[Hd.NTables];
+        if (w[Hd.Magic] != SchemaV1.FrameMagic || w[Hd.SchemaVersion] != 1 || nTables < SchemaV1.NTables || nTables > SchemaV1.NTables + 5 || w[Hd.GlobalLen] != 64)
         {
             p.Add("bad header");
         }
@@ -83,6 +89,69 @@ public static class FrameCheck
             }
             expect += bytes;
         }
+        int trailerCount = Math.Max(0, nTables - SchemaV1.NTables);
+        int prevTid = SchemaV1.NTables - 1;
+        for (int ti = 0; ti < trailerCount; ti++)
+        {
+            if (expect + SchemaV1.DirStride * 4 > payload.Length)
+            {
+                p.Add($"trailer directory entry {ti} truncated");
+                return p;
+            }
+            int d = expect / 4;
+            int tid = w[d];
+            int n = w[d + 1];
+            int nc = w[d + 2];
+            int offBytes = w[d + 3];
+            int hash = w[d + 4];
+            if (tid <= prevTid)
+            {
+                p.Add($"trailer table id {tid} not strictly ascending after {prevTid}");
+            }
+            prevTid = tid;
+            (int wantCols, int maxRows, string tname) = tid switch
+            {
+                SchemaX1.ForecastTable => (SchemaX1.ForecastNCols, SchemaX1.ForecastMaxRows, "FORECAST"),
+                SchemaX1.TurnTable => (SchemaX1.TurnNCols, SchemaX1.TurnMaxRows, "TURN"),
+                SchemaX1.FoeTable => (SchemaX1.FoeNCols, SchemaX1.FoeMaxRows, "FOE"),
+                SchemaX1.RouteTable => (SchemaX1.RouteNCols, SchemaX1.RouteMaxRows, "ROUTE"),
+                SchemaX1.StructRefTable => (SchemaX1.StructRefNCols, SchemaX1.StructRefMaxRows, "STRUCT_REF"),
+                _ => (-1, -1, $"TRAILER_{tid}"),
+            };
+            if (wantCols < 0 || nc != wantCols)
+            {
+                p.Add($"{tname}: malformed trailer directory (tid={tid}, ncols={nc})");
+                return p;
+            }
+            if (n < 0 || n > maxRows)
+            {
+                p.Add($"{tname}: n_rows {n}");
+                n = Math.Max(0, Math.Min(n, maxRows));
+            }
+            int wantOff = expect + SchemaV1.DirStride * 4;
+            if (offBytes != wantOff)
+            {
+                p.Add($"{tname}: offset {offBytes} != {wantOff}");
+            }
+            int bytes = n * nc * 4;
+            if (offBytes + bytes > payload.Length)
+            {
+                p.Add($"{tname}: data extends past frame end");
+                return p;
+            }
+            uint h = FrameWriter.Fnv1a(payload.Slice(offBytes, bytes));
+            if (unchecked((int)h) != hash)
+            {
+                p.Add($"{tname}: hash mismatch");
+            }
+            if (tid == SchemaX1.StructRefTable)
+            {
+                v.HasStructRef = true;
+                v.StructRefRows = n;
+                v.StructRefOff = offBytes / 4;
+            }
+            expect = offBytes + bytes;
+        }
         if (expect != payload.Length)
         {
             p.Add("table data does not end at frame end");
@@ -104,7 +173,80 @@ public static class FrameCheck
         Pointers(v, p);
         Slices(v, p);
         Orders(v, p);
+        if (v.HasStructRef)
+        {
+            CheckStructRefs(v, p);
+        }
         return p;
+    }
+
+    private static void CheckStructRefs(View v, List<string> p)
+    {
+        for (int r = 0; r < v.StructRefRows; r++)
+        {
+            int ot = v.GetStructRef(r, StructRefC.OwnerTable);
+            int or = v.GetStructRef(r, StructRefC.OwnerRow);
+            int role = v.GetStructRef(r, StructRefC.Role);
+            int vid = v.GetStructRef(r, StructRefC.VocabId);
+            int upg = v.GetStructRef(r, StructRefC.UpgradeLevel);
+            int ench = v.GetStructRef(r, StructRefC.EnchantId);
+            int cnt = v.GetStructRef(r, StructRefC.Count);
+            if (ot < 0 || ot >= SchemaV1.NTables || or < 0 || or >= v.Rows[ot])
+            {
+                p.Add($"STRUCT_REF[{r}] owner ({ot},{or}) out of range");
+                return;
+            }
+            int expectedTable = role switch
+            {
+                StructRefRole.OptionRewardCardType or StructRefRole.OptionCharacter => T.Options,
+                StructRefRole.RelicCharacter or StructRefRole.RelicStoredCard => T.Relics,
+                StructRefRole.PowerCard => T.Powers,
+                _ => -1,
+            };
+            if (expectedTable < 0)
+            {
+                p.Add($"STRUCT_REF[{r}] unknown role {role}");
+                return;
+            }
+            if (ot != expectedTable)
+            {
+                p.Add($"STRUCT_REF[{r}] role {role} owner table {ot} != {expectedTable}");
+                return;
+            }
+            if (vid <= 0)
+            {
+                p.Add($"STRUCT_REF[{r}] invalid vocab_id {vid}");
+                return;
+            }
+            bool cardRole = role == StructRefRole.PowerCard || role == StructRefRole.RelicStoredCard;
+            if (upg < 0 || ench < 0 || (!cardRole && (upg != 0 || ench != 0)))
+            {
+                p.Add($"STRUCT_REF[{r}] invalid upgrade/enchant ({upg},{ench}) for role {role}");
+                return;
+            }
+            if (cnt < 1 || (role != StructRefRole.RelicStoredCard && cnt != 1))
+            {
+                p.Add($"STRUCT_REF[{r}] invalid count {cnt} for role {role}");
+                return;
+            }
+            if (r > 0)
+            {
+                int cmp = 0;
+                for (int c = 0; c < StructRefC.Count; c++)
+                {
+                    cmp = v.GetStructRef(r - 1, c).CompareTo(v.GetStructRef(r, c));
+                    if (cmp != 0)
+                    {
+                        break;
+                    }
+                }
+                if (cmp >= 0)
+                {
+                    p.Add("STRUCT_REF not strictly ascending");
+                    return;
+                }
+            }
+        }
     }
 
     private static void Ptr(View v, List<string> p, int t, int col, int target, bool allowNull = true)

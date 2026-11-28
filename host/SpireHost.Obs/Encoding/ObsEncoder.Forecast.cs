@@ -54,7 +54,14 @@ public sealed partial class ObsEncoder
             ForecastUnknownRow(ownerRow, 2, -1);
             return;
         }
-        MoveState s0 = monster.NextMove;
+        MoveState? s0 = monster.NextMove;
+        if (s0 == null)
+        {
+            Stats.ForecastUnknownNoMachine++;
+            ForecastUnknownRow(ownerRow, 1, -1);
+            ForecastUnknownRow(ownerRow, 2, -1);
+            return;
+        }
         if (!ReferenceEquals(m._currentState, s0))
         {
             throw new InvalidOperationException($"forecast: {monster.Id.Entry} NextMove {s0.Id} is not the machine's current state {m._currentState.Id}");

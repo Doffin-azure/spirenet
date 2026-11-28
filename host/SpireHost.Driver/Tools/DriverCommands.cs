@@ -235,11 +235,14 @@ public static class DriverCommands
         string? fixedSeed = a.Get("seed");
         string? recordDir = a.Get("record-dir");
         bool verbose = a.Has("verbose");
+        bool dread = a.Has("dread");
+        string? telemetryPath = a.Get("dread-telemetry");
         EpisodeOptions options = EpisodeOptionsFrom(a);
         LogBootstrap.ShowErrors = verbose || a.Get("game-log", "off") != "off";
 
         Dictionary<string, int> outcomes = new Dictionary<string, int> { ["Win"] = 0, ["Loss"] = 0, ["Aborted"] = 0, ["Truncated"] = 0 };
         SortedDictionary<string, int[]> byCell = new SortedDictionary<string, int[]>(StringComparer.Ordinal);
+        SortedDictionary<string, int> domainsSeen = new SortedDictionary<string, int>(StringComparer.Ordinal);
         SortedDictionary<int, int> floorHistogram = new SortedDictionary<int, int>();
         SortedDictionary<int, int> actHistogram = new SortedDictionary<int, int>();
         Dictionary<string, AbortGroup> aborts = new Dictionary<string, AbortGroup>(StringComparer.Ordinal);
@@ -270,10 +273,21 @@ public static class DriverCommands
             string seed = fixedSeed ?? HostSession.SeedFromLabel(seedBase + ":" + i.ToString(CultureInfo.InvariantCulture));
             ulong policySeed = policyBase * 7919UL + (ulong)i;
             policy.Reseed(policySeed);
-            EpisodeSpec spec = new EpisodeSpec { Seed = seed, Characters = LineupFor(a, characters, i), Ascension = ascension };
+            EpisodeSpec spec = new EpisodeSpec { Seed = seed, Characters = LineupFor(a, characters, i), Ascension = dread ? 10 : ascension, Dread = dread };
             EpisodeResult r = session.RunEpisode(spec, policy, options);
             done++;
             seatsPlayed += Math.Max(1, r.Characters.Count);
+            if (!string.IsNullOrEmpty(telemetryPath))
+            {
+                DreadTelemetry.Append(telemetryPath, done, r);
+            }
+            foreach (string? dom in r.ActDomains)
+            {
+                if (!string.IsNullOrEmpty(dom))
+                {
+                    domainsSeen[dom] = domainsSeen.GetValueOrDefault(dom) + 1;
+                }
+            }
 
             outcomes[r.Outcome.ToString()]++;
             string cell = LineupLabel(r) + "/A" + r.Ascension;
@@ -421,6 +435,8 @@ public static class DriverCommands
             policy_seed_base = policyBase,
             characters,
             ascensions,
+            dread,
+            domains_seen = dread ? domainsSeen : null,
             options = new { options.AutoSingle, options.AutoGold, options.AllowAbandon, options.DebugForcedHp, options.MaxPolicyDecisions, options.MaxCombatTurns, options.DecisionCap, options.ComputeSignatures },
             strict_mode = session.Options.Strict,
             registry = session.Registry.Describe(),
@@ -870,6 +886,7 @@ public static class DriverCommands
         string seedBase = a.Get("seed-base", "DETRUN");
         ulong policyBase = a.GetULong("policy-seed", 7);
         bool controls = a.GetBool("controls", true);
+        bool dread = a.Has("dread");
         EpisodeOptions options = EpisodeOptionsFrom(a);
         options.ComputeSignatures = true;
         options.RecordTrace = true;
@@ -889,7 +906,7 @@ public static class DriverCommands
             int ascension = ascensions[(i / characters.Length) % ascensions.Length];
             string seed = HostSession.SeedFromLabel(seedBase + ":" + i);
             ulong policySeed = policyBase * 7919UL + (ulong)i;
-            EpisodeSpec spec = new EpisodeSpec { Seed = seed, Characters = lineup, Ascension = ascension };
+            EpisodeSpec spec = new EpisodeSpec { Seed = seed, Characters = lineup, Ascension = dread ? 10 : ascension, Dread = dread };
 
             EpisodeResult ra = session.RunEpisode(spec, new RandomLegalPolicy(policySeed), options);
             EpisodeResult rb = session.RunEpisode(spec, new RandomLegalPolicy(policySeed), options);
@@ -960,7 +977,7 @@ public static class DriverCommands
             }
             if (controls)
             {
-                EpisodeSpec other = new EpisodeSpec { Seed = HostSession.SeedFromLabel(seedBase + ":" + i + ":X"), Characters = lineup, Ascension = ascension };
+                EpisodeSpec other = new EpisodeSpec { Seed = HostSession.SeedFromLabel(seedBase + ":" + i + ":X"), Characters = lineup, Ascension = dread ? 10 : ascension, Dread = dread };
                 EpisodeResult rc = session.RunEpisode(other, new RandomLegalPolicy(policySeed), options);
                 if (rc.Trace != null && FirstDifference(ra.Trace!, rc.Trace) >= 0)
                 {

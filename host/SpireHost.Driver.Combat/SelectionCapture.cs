@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,9 +8,14 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Patches;
 
 namespace SpireHost.Driver.Combat;
@@ -76,6 +82,9 @@ public sealed class SelectionPrompt
 
     public EnchantmentModel? Enchantment;
     public int EnchantmentAmount;
+
+    /// <summary>FromDeckForTransformation: caller-supplied deterministic transformation factory (e.g. Claws -> Maul), or null.</summary>
+    public Func<CardModel, CardTransformation>? CardToTransformation;
 
     /// <summary>What the game will pass to ICardSelector.GetSelectedCards for this entry point.</summary>
     public int ExpectMin;
@@ -416,20 +425,99 @@ public static class SelectionCapture
         SetContext(p, context, null);
     }
 
+    private static Dictionary<Type, AbstractModel>? _modelsByType;
+
+    private static Dictionary<Type, AbstractModel> ModelsByType()
+    {
+        if (_modelsByType != null)
+        {
+            return _modelsByType;
+        }
+        Dictionary<Type, AbstractModel> map = new Dictionary<Type, AbstractModel>();
+        foreach (AbstractModel m in ModelDb.All)
+        {
+            if (m is RelicModel or EventModel or CardModel or PowerModel or PotionModel)
+            {
+                map.TryAdd(m.GetType(), m);
+            }
+        }
+        _modelsByType = map;
+        return map;
+    }
+
+    /// <summary>
+    /// Best-effort source model attribution for FromDeck* overloads (which take no PlayerChoiceContext / source argument):
+    /// walks the live call stack unwrapping async/closure compiler types to find the calling Relic/Event/Card/Power/Potion,
+    /// stopping early if a RestSiteOption / MerchantEntry / Reward frame sits between it and CardSelectCmd, with a final
+    /// fallback to the active EventRoom's EventModel.
+    /// </summary>
+    private static AbstractModel? InferDeckSourceModel(Player? player, AbstractModel? hint = null)
+    {
+        if (hint != null)
+        {
+            return hint;
+        }
+        try
+        {
+            Dictionary<Type, AbstractModel> models = ModelsByType();
+            StackFrame[] frames = new StackTrace(false).GetFrames();
+            for (int i = 0; i < frames.Length; i++)
+            {
+                Type? t = frames[i].GetMethod()?.DeclaringType;
+                if (t == null)
+                {
+                    continue;
+                }
+                while (t.DeclaringType != null)
+                {
+                    t = t.DeclaringType;
+                }
+                if (t == typeof(SelectionCapture) || t == typeof(CardSelectCmd))
+                {
+                    continue;
+                }
+                if (typeof(RestSiteOption).IsAssignableFrom(t) || typeof(MerchantEntry).IsAssignableFrom(t) || typeof(Reward).IsAssignableFrom(t))
+                {
+                    return null;
+                }
+                if (models.TryGetValue(t, out AbstractModel? found))
+                {
+                    return found;
+                }
+            }
+            if (player?.RunState?.CurrentRoom is EventRoom)
+            {
+                EventModel? ev = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(player);
+                if (ev != null)
+                {
+                    return ev;
+                }
+            }
+        }
+        catch
+        {
+            // Never disrupt a selection prompt if stack/event inspection fails.
+        }
+        return null;
+    }
+
     private static void PreDeckForUpgrade(Player player, CardSelectorPrefs prefs, out SelectionScope __state)
     {
         SelectionPrompt p = Enter(CardSelectEntry.DeckForUpgrade, player, out __state);
         p.Kind = CardSelectKind.DeckUpgrade;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
     }
 
-    private static void PreDeckForTransformation(Player player, CardSelectorPrefs prefs, out SelectionScope __state)
+    private static void PreDeckForTransformation(Player player, CardSelectorPrefs prefs, Func<CardModel, CardTransformation>? cardToTransformation, out SelectionScope __state)
     {
         SelectionPrompt p = Enter(CardSelectEntry.DeckForTransformation, player, out __state);
         p.Kind = CardSelectKind.DeckTransform;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
+        p.CardToTransformation = cardToTransformation;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player, cardToTransformation?.Target as AbstractModel);
     }
 
     private static void PreDeckForEnchantment(Player player, EnchantmentModel enchantment, int amount, CardSelectorPrefs prefs, out SelectionScope __state)
@@ -440,6 +528,7 @@ public static class SelectionCapture
         p.Enchantment = enchantment;
         p.EnchantmentAmount = amount;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player) ?? enchantment;
         p.AwaitingInner = CardSelectEntry.DeckForEnchantmentFiltered;
     }
 
@@ -452,6 +541,7 @@ public static class SelectionCapture
         p.EnchantmentAmount = amount;
         p.HasFilter = additionalFilter != null;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player) ?? enchantment;
         p.AwaitingInner = CardSelectEntry.DeckForEnchantmentCards;
     }
 
@@ -466,6 +556,7 @@ public static class SelectionCapture
         p.EnchantmentAmount = amount;
         p.GivenCards = cards;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(owner) ?? enchantment;
     }
 
     private static void PreDeckForRemoval(Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, out SelectionScope __state)
@@ -475,6 +566,7 @@ public static class SelectionCapture
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         p.HasFilter = filter != null;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
         p.AwaitingInner = CardSelectEntry.DeckGeneric;
     }
 
@@ -490,6 +582,7 @@ public static class SelectionCapture
         p.SortingOrder = sortingOrder;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
     }
 
     private static void PreHand(PlayerChoiceContext context, Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, AbstractModel source, out SelectionScope __state)

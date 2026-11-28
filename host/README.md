@@ -95,11 +95,11 @@ What each step checks:
   anything, and refuses a non-empty `host\game`. The bundle is strictly pinned in `SpireHost.Core\Boot\Bootstraps.cs`
   (`LocalizationBootstrap.ExpectedBundleSha256 = 930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb`,
   v0.114.0 / eng, 46 tables, 7,768 entries).
-* `--export-vocab` must print `"vocab_hash_hex": "0x82D83FD5"`, `"catalog_hash_hex": "0x664D4DF9"` and an empty
+* `--export-vocab` must print `"vocab_hash_hex": "0x82D83FD5"`, `"catalog_hash_hex": "0x94BE17D6"` and an empty
   `merge_report`: the exported `vocab.json` is then byte-identical to `host\vocab\vocab.json`, and the catalog matches
   the v0.114.0 vocabulary (`vocab_version` 4). Other values mean other game files.
 * `make-dist` builds again (now with the catalog), checks `registry == ledger` and verifies the new dist; the dist
-  must report patch hash `c8900d9c212d7ba768e3080d5dd06b72be23b28af51b1e79b56e20a42707661c`.
+  must report patch hash `86dfbcd76331e985ec747907aa6bfe83c5523e79e153dce2467bbe95f6d25f0a`.
 
 Tested from a fresh clone with the Steam build on Windows 10 and on Ubuntu 22.04 (WSL2, .NET SDK 9.0.321): both
 produce the hashes above and a dist that verifies.
@@ -163,6 +163,8 @@ SpireHost --serve --pipe NAME             connects as a client to the named pipe
           [--max-decisions N]             per-episode policy-decision cap -> TERMINAL(LOSS, DECISION_CAP); default 100000; RESET word 14 overrides
           [--turn-cap N]                  combat turn cap -> TERMINAL(LOSS, COMBAT_TURN_CAP); default 500
           [--decision-cap N]              livelock bound on decision points; default 400000
+          [--dread]                       every episode is a Dread run (GameMode.Dread, ascension 10; see below)
+          [--dread-telemetry FILE]        append one JSON line per finished episode (outcome, floor, act dominions)
           [--verbose]
 ```
 
@@ -172,9 +174,58 @@ test-only `--allow-debug-options [--hp N]` (below) or a process-level option (`-
 `--patch-report`) is refused with exit code 1, so a mistyped or test-only switch cannot silently change what a training
 server does. A switch takes no value: `--allow-debug-options false` (or `0` / `off` / `no`) leaves the debug options
 off, any other value after a switch is refused. A RESET with `n_seats` outside 1-4, a multi-seat RESET in SEAT view,
-an unknown character id, a bad seed word, a flags word with an undefined bit (bits 0-5 are defined; bits 6-7 only for
-a RESET with 2-4 seats), or - on a server started without `--allow-debug-options` - a non-zero word 15 is answered
-with ERROR 3 and starts no episode.
+an unknown character id, a bad seed word, a flags word with an undefined bit (bits 0-5, 8, 9, 11 and 12 are defined;
+bits 6-7 only for a RESET with 2-4 seats) or with bit 9 but not bit 4, or - on a server started without
+`--allow-debug-options` - a non-zero word 15 is answered with ERROR 3 and starts no episode.
+
+`--dread` starts every episode of the server as a Dread run: `GameMode.Dread` with ascension 10 whatever the RESET
+asks for, the game's own Dread run set-up (a dominion per act, the Dread bosses), and
+`ForceDiscoveryOrderModifications` off, as the real client's predicate gives for a non-Standard run (the fidelity
+invariant `fidelity-run-invariants` accepts exactly Standard and Dread non-custom runs). The run-level tools take the
+same switch (`--fuzz-runs --dread`, `--determinism --dread`). `--dread-telemetry FILE` (server and `--fuzz-runs`)
+appends one JSON line per finished episode: seed, characters, outcome, floor, act reached, the dominion of every
+entered act, the room that ended a lost run; it reads the episode result only.
+
+### Observation options (RESET flags)
+
+The RESET flags word selects what the frames carry. Bits 0-5 are the v1 options (`AUTO_SINGLE`, `MAP_IN_COMBAT`,
+`DECK_IN_COMBAT`, `UPGRADE_PREVIEWS`, `TARGET_PREVIEWS`, `ELIDE_UNCHANGED`), bits 6-7 the multi-seat options below.
+The others add data after the 16 v1 tables, each table with its own 5-word directory entry; `N_TABLES` in the header
+counts them:
+
+| Bit | Name | Adds |
+|---|---|---|
+| 8 (256) | `FORECAST` | table 16 FORECAST: the next moves of every enemy as far as they are public (fixed, conditional or random with probabilities, unknown) |
+| 9 (512) | `CALC` (needs bit 4) | tables 17 TURN, 18 FOE, 19 ROUTE: turn-end sums of the acting seat (incoming damage, end-of-turn block / damage / HP loss, block reachable with the hand, lethal flags), per enemy the HP + block to kill and the damage reachable with the hand, per reachable map node the distances to rest / shop / boss and the rooms on the way |
+| 11 (2048) | `KNOWN_DRAW_POSITIONS` | no table: draw-pile cards whose position is public (put on top or at the bottom by a card, relic or the Innate / Imbued rules, and not shuffled since) get one CARDS row each with `POS` = their 0-based pile index; every other draw-pile card stays in the merged `POS = -1` rows |
+| 12 (4096) | `STRUCTURED_REFS` | table 20 STRUCT_REF: public entity references that v1 carries only as text |
+
+The released weights use `795` = bits 0, 1, 3, 4, 8, 9 (the v1 default plus map in combat, forecast, calc) and
+`6939` = `795` + bits 11 and 12.
+
+Every CALC number is a function of the rows of the same frame and of public combat history, computed the way the game
+resolves it: each hit through the target's block, Intangible, Buffer and Tungsten Rod in the game's order; replayed
+cards (`CARDS.REPLAY_COUNT`) count as often as they play; multi-hit cards use their printed or calculated hit count
+(also Twin Shot's unprinted two hits and Wah Blast's second hit after a Cho or Ki melody card); Shivs that a card
+creates (Blade Dance, Cloak and Dagger, Leading Strike, Up My Sleeve, Storm of Steel, Hidden Daggers, Blade of Ink,
+Fan of Knives) and Knife Trap count with the game's per-enemy Shiv damage, as many as fit into the hand, with
+Phantom Blades' bonus on one Shiv only; `TURN.END_DMG` includes the end-of-turn damage of the Insatiable dominion
+(after the player's own end-of-turn effects, before the enemies act). Self-tests: `obs --selftest` cases
+`calc_fool`, `calc_shiv`, `calc_insatiable` (constructed fights with the expected sums; `calc_insatiable` also
+compares `TURN.END_DMG` with the HP the game takes away at the end of the turn).
+
+STRUCT_REF, 7 columns, at most 128 rows, sorted by all columns, no duplicate row:
+
+| Column | Content |
+|---|---|
+| `OWNER_TABLE`, `OWNER_ROW` | the row the reference belongs to (an OPTIONS, RELICS or POWERS row of the same frame) |
+| `ROLE` | 1 the card type an event option rewards, 2 the character an option names, 3 the character a relic names, 4 the card a power holds (Swipe, Nightmare), 5 a card a relic stores (Pael's Tooth) |
+| `VOCAB_ID` | the vocabulary id of the card, the character or (role 1) the `enum:CardType` value |
+| `UPGRADE_LEVEL`, `ENCHANT_ID` | upgrade level and enchantment of a referenced card (0 / 0 otherwise) |
+| `COUNT` | >= 1: identical references are one row (a stored set is a multiset, its order is not public) |
+
+Self-test: `obs --selftest` case `structured_obs` (every role; without bit 12 the frame has 16 + trailer tables and no
+table 20; a permutation of a stored set gives the same rows; the encode changes no game state).
 
 ### Multi-seat runs (2-4 seats, phase H5)
 
@@ -201,8 +252,8 @@ verification mode `--wire`. Cost per decision and per run for 2 / 3 / 4 seats: `
 
 | Command | What it does |
 |---|---|
-| `--fuzz-runs [--runs N \| --seconds T] [--characters A,B] [--ascensions 0,10] [--seed-base S \| --seed S] [--policy-seed P] [--start-index I] [--hp N] [--turn-cap N] [--max-decisions N] [--signatures] [--record-dir DIR]` | N whole runs with the uniform random legal policy. JSON: outcomes, per character x ascension, furthest-floor histogram, aborts grouped by signature (first stack frames, diagnostics, repro tuples), auto-advance counts, strict counters, module counters, the coverage table (how often each DecisionKind and Verb occurred), time split, decisions per second (wall and CPU). Exit 4 if any run aborted. |
-| `--determinism [--runs N] [--characters ..] [--ascensions ..] [--hp N] [--controls false]` | each run twice in one process: identical per-decision signature traces and module counters required; two negative controls (another seed, another policy seed) must differ. `trace_hashes` are compared across processes by the gate script. Exit 5 on mismatch or abort. |
+| `--fuzz-runs [--runs N \| --seconds T] [--characters A,B] [--ascensions 0,10] [--seed-base S \| --seed S] [--policy-seed P] [--start-index I] [--hp N] [--turn-cap N] [--max-decisions N] [--signatures] [--record-dir DIR] [--dread] [--dread-telemetry FILE]` | N whole runs with the uniform random legal policy. JSON: outcomes, per character x ascension, furthest-floor histogram, aborts grouped by signature (first stack frames, diagnostics, repro tuples), auto-advance counts, strict counters, module counters, the coverage table (how often each DecisionKind and Verb occurred), time split, decisions per second (wall and CPU). Exit 4 if any run aborted. |
+| `--determinism [--runs N] [--characters ..] [--ascensions ..] [--hp N] [--dread] [--controls false]` | each run twice in one process: identical per-decision signature traces and module counters required; two negative controls (another seed, another policy seed) must differ. `trace_hashes` are compared across processes by the gate script. Exit 5 on mismatch or abort. |
 | `--replay-run --record FILE --seed S --character C [--ascension A] [--policy-seed P] [--hp N]` | play one random run and write its episode log (action indices, per-decision signatures, vocabulary hash) |
 | `--replay-run --log FILE` \| `--seed S --character C --ascension A --actions i,j,k` \| `--selfcheck N [--hp N]` | replay with the scripted policy: every signature, the outcome and the final floor must be reproduced; a log file that does not name its vocabulary hash and game build, or names another one, is refused (the inline `--actions` form is an action list, not a recording: nothing to compare). Exit 5 on mismatch. |
 | `--selftest-mp [--cases a,b] [--seats 2,3,4] [--episodes N] [--shard I --shards K] [--wire]` | the multi-seat self-test. Fights: run creation, the end-turn / enemy-turn handshake, the UI legality rules of every offered action, death / revive / team wipe, remote prompts, enemy scaling against the decompiled formulas, determinism, a 1-seat / 4-seat / 1-seat process. Rooms: rest (MEND), treasure, shop (LordsParasol), crystal sphere, bundle, every shared event, per-seat isolation, whole runs. `--cases trace --seed S --lineup A+B --policy-seed P [--hp N] [--team-votes]` replays one fuzz tuple and lists its last decisions (diagnosis) |
@@ -252,8 +303,10 @@ All run on the production configuration; each prints one JSON document and exits
 | `events --selftest [--events A,B\|all] [--seeds N] [--extra-rounds N] [--hp N] [--skip-cases] [--skip-sweep] [--brief]` | the event cases and the all-events sweep (every event x state variants x seeds until every legal option was chosen) |
 | `fidelity --selftest [--runs N]` | every fidelity patch's real-branch check, the assertions' negative tests, the ledger checks, the audit site table, a fuzz (reference run: `--runs 60`) |
 | `fidelity --site-table`, `fidelity --scan` | every non-presentation TestMode audit site -> patch / invariant / module / no-op; static scans for unguarded UI singletons and natives |
-| `obs --selftest [--runs N] [--quick] [--cases vocab,keys,audit,serve_args,fuzz,scenarios,protocol,special,real_special,enemy_turn,sel_count,leak]` | encoder, protocol and leak tests on the real handlers. `audit`: static IL audit of the encoder AND of the driver's public views against the hidden-information blacklist, with a canary |
-| `obs --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P] [--seats N]` | the hidden-information perturbation suite at scale (`--label` / `--policy-seed`: another sample of runs; `--hp 0`: natural HP; default forced HP 99999). `--seats 2..4`: the TEAM-view suite on multi-seat scenarios and runs (every seat's piles / RNG / unopened rewards, the vote RNGs, other seats' closed screens; controls on teammates' hands, gold, status, votes) |
+| `obs --selftest [--runs N] [--quick] [--cases vocab,keys,audit,serve_args,fuzz,scenarios,protocol,special,real_special,enemy_turn,sel_count,calc_fool,structured_obs,calc_shiv,calc_insatiable,leak]` | encoder, protocol and leak tests on the real handlers. `audit`: static IL audit of the encoder AND of the driver's public views against the hidden-information blacklist, with a canary; `calc_*` and `structured_obs`: section "Observation options" |
+| `obs --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P] [--seats N] [--structured-refs \| --reset-flags N]` | the hidden-information perturbation suite at scale (`--label` / `--policy-seed`: another sample of runs; `--hp 0`: natural HP; default forced HP 99999; `--structured-refs` or a flags word with bit 12: the frames carry table 20 too). `--seats 2..4`: the TEAM-view suite on multi-seat scenarios and runs (every seat's piles / RNG / unopened rewards, the vote RNGs, other seats' closed screens; controls on teammates' hands, gold, status, votes) |
+| `--draw-knowledge-test` | the public draw-pile position tracker (`KNOWN_DRAW_POSITIONS`): every way a card gets a public position (top / bottom placements, Innate, Imbued, draws, auto-play from the pile, transforms, upgrades, shuffles) and every way it loses it, plus the leak checks of the resulting frames |
+| `--search-fork-test --mode fidelity\|macro-leak\|macro-fork-leak\|deck-fork` | the search extension (`--serve --search`): `fidelity` and `macro-fork-leak` need Linux (`fork()`): forked children reproduce the parent exactly, and a child resampled outside combat behaves the same whether or not the hidden state (RNG streams, grab bags, unvisited rooms, future acts) was scrambled before; `macro-leak` is the same check by replay (Windows too); `deck-fork` (Windows too): the FORK_DECK command - restart the current fight with another deck, wire parser, deck spec, HP / gold / relics kept, no side effect on the parent |
 | `obs --selftest --cases frames_mp,protocol_mp,leak_team` | opt-in multi-seat cases (not in the default list): every frame of 2 / 3 / 4-seat runs against the format + erratum H5; the protocol with `n_seats` 2-4; the TEAM leak suite |
 | `obs --golden DIR [--runs N] [--hp N] [--characters A,B] [--seed-base S] [--seats N \| --lineup A+B] [--team-votes] [--undo false]` | whole runs with every decision encoded, written as frames for the Python checker (+ synthetic special frames) |
 | `obs --sample-frames DIR [--per-kind N] [--runs R]` | at least N frames of EVERY DecisionKind (and TERMINAL) from real runs: `<Kind>.bin` + `index.json` |

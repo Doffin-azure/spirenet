@@ -181,7 +181,7 @@ public sealed partial class ObsEncoder
         MapPoint? point = map.GetPoint(last);
         if (point != null)
         {
-            foreach (MapPoint c in point.Children)
+            foreach (MapPoint c in MapTravel.GetTravelablePointsFrom(run, point))
             {
                 _reachable.Add(c);
             }

@@ -142,6 +142,12 @@ public sealed class ServeOptions
     /// <summary>DEBUG (needs AllowDebugOptions): forced HP like --fuzz-runs --hp, for every episode of this process.</summary>
     public int DebugForcedHp;
     public bool Verbose;
+
+    /// <summary>Start every episode in GameMode.Dread (forces Ascension 10 + DreadRunModel).</summary>
+    public bool Dread;
+
+    /// <summary>Optional JSONL path: append one read-only telemetry row per finished episode (null = disabled).</summary>
+    public string? DreadTelemetryPath;
 }
 
 /// <summary>
@@ -351,7 +357,7 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         // option this host does not have must hear about it.
         // Bit 9 CALC (notes/calc/contract.md 2.1) for 1-4 seats, only together with bit 4 TARGET_PREVIEWS.
         // Bit 11 KNOWN_DRAW_POSITIONS (GitHub Issue #2) for 1-4 seats.
-        int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions;
+        int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions | ResetFlag.StructuredRefs;
         if ((c.Flags & ~definedFlags) != 0)
         {
             why = "RESET flags 0x" + c.Flags.ToString("X") + " contain undefined bits";
@@ -394,7 +400,7 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
             why = "ascension " + c.Ascension;
             return false;
         }
-        spec = new EpisodeSpec { Seed = seed, Characters = chars, Ascension = c.Ascension };
+        spec = new EpisodeSpec { Seed = seed, Characters = chars, Ascension = _opt.Dread ? 10 : c.Ascension, Dread = _opt.Dread };
         why = null;
         return true;
     }
@@ -496,7 +502,19 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
                 default:
                     if (Extension != null)
                     {
-                        int r = Extension.OnPendingCommand(this, msg.Value.Span, decision);
+                        int r;
+                        try
+                        {
+                            r = Extension.OnPendingCommand(this, msg.Value.Span, decision);
+                        }
+                        catch (RestartCombatException)
+                        {
+                            if (HostProfile.On)
+                            {
+                                HostProfile.Enter(prof);
+                            }
+                            throw;
+                        }
                         if (r == 0)
                         {
                             continue;
@@ -683,6 +701,10 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         {
             HostProfile.Enter(prof);
             HostProfile.EpisodeEnd(Decisions);
+        }
+        if (!string.IsNullOrEmpty(_opt.DreadTelemetryPath) && !(Extension?.RefusesReset ?? false))
+        {
+            DreadTelemetry.Append(_opt.DreadTelemetryPath, _episodeId, result);
         }
         Extension?.AfterFinalFrame(this);
     }
