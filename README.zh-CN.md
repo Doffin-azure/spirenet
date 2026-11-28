@@ -3,43 +3,54 @@
 [English](README.md)
 
 SpireNet 是《杀戮尖塔 2》（*Slay the Spire 2*）的强化学习智能体。它只使用人类玩家在屏幕上能看到的信息，
-在进阶 10（含第三幕双 Boss）下完成整局游戏。策略网络是实体 Transformer，在运行原版游戏代码的无界面宿主上
-用异步 PPO 训练。
+在进阶 10（含第三幕双 Boss）下完成整局游戏。策略网络是实体 Transformer，在运行原版游戏代码的无界面宿主上用
+异步 PPO 训练。代码支持全部六个角色，`v2.0` 发布其中四个角色的权重。
 
-本仓库包含宿主程序、完整的训练与评测代码、各条已发布训练线的配置，以及用来测胜率的种子集。模型权重放在
+本仓库包含宿主程序、完整的训练与评测代码、各条训练线的配置，以及用来测胜率的种子集。模型权重放在
 GitHub Release 中。
 
 > SpireNet 是独立项目，与 Mega Crit 没有任何关联，也未获其认可。仓库中不包含任何游戏文件、游戏代码或游戏文本。
 > 运行需要你自己拥有的正版游戏。
 
-## 结果（`v1.1`，游戏 `v0.113.1`）
+## 结果（`v2.0`，游戏 `v0.114.0`）
 
-纯网络、贪心选择、对局时不做任何搜索。进阶 10，每个角色 1,000 个固定种子
-（`eval/panels/<角色>-a10-dev1000.json`），每个种子打一局，测于《杀戮尖塔 2》**v0.113.1**
-（发行标签 [`v1.1`](https://github.com/YuuLuo/spirenet/releases/tag/v1.1)）。
+纯网络、贪心选择、对局时不做任何搜索。进阶 10，每个角色 3,000 局：常用面板的 1,000 个种子打两遍，
+盲测面板的 1,000 个种子打一遍（`eval/panels/<角色>-a10-dev1000.json`、`<角色>-a10-blind1000.json`）。
 
-| 角色 | 模型 | 参数量 | 训练样本数 | 胜场 | 胜率（95% 置信区间） |
-|---|---|---:|---:|---:|---|
-| 静默猎手（Silent） | `silent-19m` | 18.2 M | 45.3 亿 | 854 / 1,000 | **85.4%**（83.1–87.5） |
-| 故障机器人（Defect） | `defect-4m` | 4.2 M | 179.5 亿 | 1,600 / 2,000¹ | **80.0%**（78.2–81.7） |
-| 铁甲战士（Ironclad） | `ironclad-4m` | 4.2 M | 152.3 亿 | 741 / 1,000 | **74.1%**（71.3–76.7） |
-| 愚者（Fool） | `fool-19m` | 18.2 M | 31.3 亿 | 715 / 1,000 | **71.5%**（68.6–74.2） |
+| 角色 | 模型 | 参数量 | 训练样本数 | 常用面板（两遍） | 盲测面板 | 合计 | 胜率（95% 置信区间） |
+|---|---|---:|---:|---:|---:|---:|---|
+| 静默猎手（Silent） | `silent-19m` | 18.5 M | 98.3 亿 | 899 / 902 | 895 | 2,696 / 3,000 | **89.9%**（88.7–90.9） |
+| 故障机器人（Defect） | `defect-19m` | 18.5 M | 7.0 亿 | 872 / 874 | 871 | 2,617 / 3,000 | **87.2%**（86.0–88.4） |
+| 铁甲战士（Ironclad） | `ironclad-4m` | 4.2 M | 213.9 亿 | 795 / 791 | 800 | 2,386 / 3,000 | **79.5%**（78.1–80.9） |
+| 愚者（Fool） | `fool-19m` | 18.5 M | 103.6 亿 | 666 / 662 | 659 | 1,987 / 3,000 | **66.2%**（64.5–67.9） |
 
-¹ 同一批 1,000 个种子跑了两次（788 胜和 812 胜）。
+- 以上数字用本仓库提交 `70ba588` 的代码在 Linux 上测得（`spire.habit_eval`，RTX 5090），所用权重就是
+  Release 里的文件，校验和见 `models/SHA256SUMS`，逐次结果见 `models/manifest.json`。
+- 常用面板在训练期间用来监测进度。盲测面板的种子不在任何常用面板里，建立得更晚、读数次数更少。
+  两套面板里的任何一局都从未被当作训练数据。
+- 置信区间为 3,000 局上的 Wilson 区间；常用面板的种子计了两遍，所以它略偏窄。1,000 局读数的二项标准误约
+  1.3 个百分点。GPU 上的贪心对局不能逐位复现（bf16 下的近似平局、批次组成不同），同一份权重在同一批种子上
+  两遍的差别见"常用面板"一列。比较模型时请用同一批种子做配对，并且不只跑一次。
+- 训练样本数是该网络的学习器消耗的决策数（19M 网络从蒸馏开始计，4M 网络从六角色共用的起点开始计）。
+- 这些权重是各条训练线中途的检查点，都取自各线切换到 2026-11-28 的观察格式之前，使用观察标志 `795`。
+  "已知的抽牌堆位置"和"结构化引用"两项输入（标志 `6939`，见 `host/README.md`）的代码已在仓库里，这批权重
+  还没有用到。评测时标志由权重自己声明，不需要手动设置。
+- 愚者在游戏 v0.114.0 中约 55% 的牌池被重做，这里的权重是在重做之后训练的。
+- 储君（Regent）和亡灵契约师（Necrobinder）：代码和面板都支持，这次没有发布权重。
+- 恐惧模式（Dread）：宿主已支持 `--dread`，并附带各角色的恐惧面板；目前没有发布恐惧模式的权重。
+- `v1.1`（游戏 v0.113.1，四个角色）的结果与权重见标签
+  [`v1.1`](https://github.com/YuuLuo/spirenet/releases/tag/v1.1)。
 
-- 上表胜率是在 Windows 上使用 `v1.1` 标签与游戏 **v0.113.1** 测得的（`spire.habit_eval`）。
-  如需原样复现 `v1.1` 在 `v0.113.1` 上的结果，请执行 `git checkout v1.1` 并按其 README 操作。
-- 在游戏 **v0.114.0** 中，静默猎手、故障机器人与铁甲战士没有卡牌、遗物或药水改动（铁甲战士仅修了一处
-  `UnmovablePower` 计数问题），而**愚者（Fool）**约 55% 的牌池被大幅重做（新增 `OPTIMISM`、`TWIN_SHOT`，
-  移除 `RAPID_SHOT`，旋律/塔罗大幅削弱、箭矢大幅加强）。`v1.1` 权重可以无损迁移到只追加的 `v0.114.0`
-  词表且张量形状完全不变（见下方第 5 步），但迁移后的 `v1.1` 愚者权重**未针对 v0.114.0 重做重新训练**，
-  不会复现上表在 `v0.113.1` 上的胜率。`v0.114.0` 的正式 1,000 局胜率将在发布新的 `v0.114.0` 权重后另行公布。
-- 置信区间为 Wilson 区间。1,000 局读数的二项标准误约 1.3 个百分点。此外 GPU 上的贪心对局不能逐位复现（bf16 下的近似
-  平局、批次组成不同）：同一份故障机器人权重在同一批种子上跑两次，1,000 局里有 100 局结果翻转，总胜率相差 2.4 个百分点。
-  比较模型时请用同一批种子做配对，并且不只跑一次。
-- 这些种子集在训练期间用于监测进度，其中任何一局都从未被当作训练数据。
-- 训练样本数是该网络的学习器消耗的决策数（19M 网络从蒸馏开始计，4M 网络从零开始计）。
-- Necrobinder 和 Regent 两个角色尚未训练到同等水平，不发布。
+## `v2.0` 的主要变化
+
+- 支持游戏 v0.114.0。
+- 已知的抽牌堆位置（[#2](https://github.com/YuuLuo/spirenet/issues/2)）：玩家自己放到牌库顶 / 底的牌、洗牌时
+  位置由规则决定的牌，现在带着位置进入观察；搜索的重采样把它们留在原位。
+- 结构化引用：事件选项奖励的牌的类型、遗物和能力里存着的牌，原来只以文字出现，现在作为表格给出。
+- 回合汇总的修正：小刀类卡牌、愚者的多段攻击、恐惧模式"贪食"领域的回合末伤害。
+- 模型：分布式价值头（HL-Gauss）、从 catalog 自动解析的机制编码器（遗物 / 角色 / 能力）。
+- 训练：4M 网络到平台后蒸馏进 19M 网络的固定流程、随机禁牌与禁牌计划、难例重放。
+- 宿主：`--dread` 运行游戏自带的恐惧模式。
 
 ## 工作原理
 
@@ -50,21 +61,26 @@ GitHub Release 中。
 
 **信息边界。** 出牌和决策只看屏幕上能看到的信息。抽牌堆顺序、种子、随机数状态和未揭示的房间都不会发送。
 玩家能学到的规则知识是允许的：宿主会根据敌人公开的行动模式，算出它接下来的行动预报（随机行动只给出可能的行动集合，
-绝不给出实际抽中的结果），以及回合汇总（`FORECAST` / `CALC` 表）。
+绝不给出实际抽中的结果），以及回合汇总（`FORECAST` / `CALC` 表）。玩家确实知道的抽牌堆位置（自己放到顶上的牌等）
+会给出，其余顺序仍然隐藏。宿主自带泄露测试：逐个改动隐藏状态，确认观察不变。
 
 **模型。** 每一行表格变成一个 token：可学习的 ID 嵌入、对静态 catalog 特征的小型 MLP、symlog 缩放后的数值，
 以及附属行的池化（能力并入其拥有者，地图边并入节点）。之后由不带位置编码的 pre-norm Transformer 处理。
 所有 LayerNorm 都以角色、进阶等级和座位数为条件。指针头根据每个合法动作的来源、目标和全局 token 为其打分。
-价值、胜率、到达层数和血量是同一主干上的辅助头。两种规模：`4m`（d 224，4 层）和 `19m`（d 384，8 层）。
+价值（51 个区间上的分布）、胜率、到达层数和血量是同一主干上的辅助头。机制编码器把遗物、卡牌和能力的效果
+从 catalog 文本解析成特征，零初始化接入。两种规模：`4m`（d 224，4 层）和 `19m`（d 384，8 层）。
 
-**训练。** actor 用 EMA 权重做批量、CUDA graph、bf16 推理；学习器在一张或多张 GPU 上跑 PPO。已发布训练线用到的方法：
+**训练。** actor 用 EMA 权重做批量、CUDA graph、bf16 推理；学习器在一张或多张 GPU 上跑 PPO。各条训练线用到的方法：
 
 - 稠密奖励（每层 +0.01、精英 +0.02、Boss +0.1、胜利 +1、死亡 −0.1，外加血量项），战斗内外分别计算 GAE；
 - 在战略性决策（地图、选牌奖励、商店、营火、事件）上把探索混入行为策略，学习器做精确的重要性修正；
 - 进阶课程（`py/scripts/solo_curriculum.py`）：当前进阶的采样胜率达到 15% 时自动提高进阶；
-- **kickstart 蒸馏**：把训练好的 4M 网络扩成 19M 网络；
+- **先小后大**：4M 网络以恒定学习率训练，九小时内的涨幅低于 1 个点后，用 **kickstart 蒸馏**把它接进 19M 网络
+  （两张学习卡，老师项淡出），之后 19M 网络以恒定学习率继续 PPO；
+- **随机禁牌与禁牌计划**：一部分对局里随机禁掉若干张牌，或整局禁掉一类牌，网络能看到被禁的集合；
+- **难例重放**：把输掉的种子按比例重新打；
 - **ExIt**：搜索进程在重新抽样隐藏信息（抽牌顺序和未来的随机结果都重新抽取，从不读取真实值）的前提下评估局面，
-  在搜索明显优于网络时生成策略标签；
+  在搜索明显优于网络时生成策略标签（静默猎手这条线使用）。
 
 更多细节（每个超参数、每个模型的来历）见 [docs/TRAINING.zh-CN.md](docs/TRAINING.zh-CN.md)。
 
@@ -75,10 +91,11 @@ host/                 SpireHost（C#，.NET 9）：引擎驱动、观测编码�
 host/tools/           prepare_game_dir.py、Publicizer
 host/vocab/vocab.json 已发布模型使用的 ID 空间（只有名称；catalog.json 在本地生成）
 py/spire/             Python 包：tokenizer、模型、actor、学习器、PPO、ExIt、评测
-py/configs/           宿主启动配置（hosts/）、已发布训练线的配置（runs/）、removal-ratings.json
+py/configs/           宿主启动配置（hosts/）、已发布训练线的配置（runs/）、禁牌计划、removal-ratings.json
 py/scripts/           进阶课程、权重精简、基准测试、迁移脚本
 py/tests/             单元测试和集成测试
-eval/panels/          上表使用的 1,000 种子集
+eval/panels/          种子集：每个角色的常用（dev）、盲测（blind）、恐惧（dread）各 1,000 个
+models/               权重清单与校验和
 docs/                 训练说明
 ```
 
@@ -86,15 +103,14 @@ docs/                 训练说明
 
 ### 环境要求
 
-- Windows 10/11 x64 或 Linux x64（WSL2 也可以；编译和评测已在 WSL2 的 Ubuntu 22.04 上验证）。
-  训练在 Linux 上完成，评测两者都可以。搜索和 ExIt 进程需要 Linux
-  （分叉服务使用 `fork(2)`）。
+- Windows 10/11 x64 或 Linux x64（WSL2 也可以；编译和评测已在 Windows 10 和 WSL2 的 Ubuntu 22.04 上从干净克隆验证）。
+  训练在 Linux 上完成，评测两者都可以。搜索和 ExIt 进程需要 Linux（分叉服务使用 `fork(2)`）。
 - .NET 9 SDK。
 - Python 3.11+、带 CUDA 的 PyTorch 2.7+、NumPy。一张 NVIDIA 显卡（评测一张就够）。
 - 《杀戮尖塔 2》**v0.114.0**（`sts2.dll` 的 SHA256 为
   `ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d`）。宿主拒绝其他任何版本。
-  如果你仍在使用游戏 **v0.113.1**（`62ecbe91093e1fa862de4329aac865209dcb297804caf0f0520d92d8c0b4a9c3`），
-  请检出旧标签 `v1.1`（`git checkout v1.1`）。若本地版本不匹配，可用 Steam 的 depot 下载取回对应版本。
+  如果你仍在使用游戏 **v0.113.1**，请检出旧标签 `v1.1`（`git checkout v1.1`）。若本地版本不匹配，可用 Steam 的
+  depot 下载取回对应版本。
 
 ### 1–3. 用你的游戏编译宿主
 
@@ -124,7 +140,7 @@ dotnet build host/SpireHost/SpireHost.csproj -c Release -nodeReuse:false -p:UseS
    中抽取英文本地化表，打包成宿主读取的格式。写入任何文件之前，它会先校验 `sts2.dll` 和本地化包的哈希。
 2. `make-publicized` 生成 `sts2.dll` 的编译期引用，运行时从不加载它。
 3. `--export-vocab` 从你的游戏生成 `catalog.json`（卡牌、遗物、怪物的静态数据，含卡牌文本）。输出必须是
-   vocab 哈希 `0x82D83FD5`、catalog 哈希 `0x664D4DF9`，且 `merge_report` 为空；权重拒绝其他哈希。
+   vocab 哈希 `0x82D83FD5`、catalog 哈希 `0x94BE17D6`，且 `merge_report` 为空；权重拒绝其他哈希。
    第二次编译会把 catalog 复制到可执行文件旁边。
 
 `py/configs/` 中的启动配置使用 `host/out/bin/SpireHost/release/` 下的编译结果。重新编译会覆盖这些文件，
@@ -141,22 +157,21 @@ python py/native/build.py                         # 可选的 C 加速模块（L
 如果 pip 会装成 CPU 版 PyTorch，请先安装与你的 CUDA 版本匹配的 PyTorch。所有命令都在 `py/` 下运行
 （`python -m spire.<模块>`），不需要把它安装成包。C 加速模块只让 tokenize 更快，没有它时走 NumPy 路径，结果完全相同。
 
-### 5. 下载（或迁移）权重
+### 5. 下载权重
 
 从 GitHub Release 下载 `*-ema.pt` 放到 `checkpoints/`，并用 `models/SHA256SUMS` 校验。文件中只有对局使用的
-EMA 权重（`ema`）、模型与 tokenizer 配置（`extra`）、训练计数器和 PPO 配置。
+EMA 权重（`ema`）、模型与 tokenizer 配置（`extra`）、训练计数器和 PPO 配置。`v2.0` 的权重直接可用。
 
-如果你要在当前 **v0.114.0** 宿主上运行 `v1.1`（`v0.113.1`）权重，需先做一次无损词表迁移（所有旧 ID 与张量
-逐位不变，无需调整权重形状）。在仓库根目录：
+`v1.1`（游戏 v0.113.1）的权重如果要在当前宿主上运行，需先做一次无损词表迁移（所有旧 ID 与张量逐位不变）。
+在仓库根目录：
 
 ```
-# 导出一次 v1.1（v0.113.1）词表
 git show v1.1:host/vocab/vocab.json > host/out/vocab-v01131.json
 
-# 将 v1.1 权重迁移到 v0.114.0（在 py/ 下运行）
+# 在 py/ 下运行
 python -B scripts/migrate_vocab.py \
   --in ../checkpoints/silent-19m-ema.pt \
-  --out ../checkpoints/silent-19m-v01140-ema.pt \
+  --out ../checkpoints/silent-19m-v11-v01140-ema.pt \
   --old-vocab ../host/out/vocab-v01131.json \
   --new-vocab ../host/vocab/vocab.json \
   --new-catalog ../host/vocab/catalog.json \
@@ -170,14 +185,21 @@ python -B scripts/migrate_vocab.py \
 在 `py/` 下运行（Windows 用 `configs/real_host.toml`，Linux 用 `configs/hosts/linux.toml`）：
 
 ```
-python -B -m spire.habit_eval --checkpoint ../checkpoints/silent-19m-v01140-ema.pt \
+python -B -m spire.habit_eval --checkpoint ../checkpoints/silent-19m-ema.pt \
   --host-config configs/real_host.toml --panel ../eval/panels/SILENT-a10-dev1000.json \
   --habit baseline --commit-select on --removal-rule configs/removal-ratings.json --rules-mode free \
   --envs 16 --gamelog-games 0 --out ../eval/results/silent-19m
 ```
 
-`summary.json` 给出胜率及其区间、平均层数和失败情况；`games.jsonl` 每局一行。在 24 核 CPU 上用 16 个环境，
-1,000 局约 15 分钟。
+`summary.json` 给出胜率及其区间、平均层数和失败情况；`games.jsonl` 每局一行。在一张 RTX 5090 上用 16 个环境，
+1,000 局约 10 分钟（4M）到 20 分钟（19M）；这是在同时跑着训练的机器上测的。
+
+- **愚者**的权重带一个计划输入，评测自然对局时加上
+  `--plan-fixed 0 --plans-file configs/fool_ban_melody_v01140.json`。
+- **恐惧模式**：宿主配置换成 `configs/hosts/linux_dread.toml`，面板换成 `<角色>-a10-dread1000.json`。
+  恐惧面板放在普通宿主上打，测到的是普通进阶 10。
+- 如果 Python 代码和宿主的 `host/game/` 不在同一个仓库目录下（例如使用 `make-dist` 的部署目录），请给 Python
+  进程设置 `SPIREHOST_GAME_DIR`：带机制编码器的模型要读取其中的本地化表，找不到时会直接报错。
 
 ### 训练
 
@@ -190,10 +212,13 @@ python -B scripts/solo_curriculum.py S25-silent-v2a      # 另开一个终端：
 
 - 按你的机器修改 `actor.devices`、`actor.actors`、`hosts.envs_per_actor`、`learner.device` 和
   `learner.replica_device`。已发布配置是在 4× RTX 5090、约 180 个 CPU 核、约 300 GB 内存上运行的
-  （每秒约 3–7 万样本）。
-- `configs/runs/` 是各条已发布训练线的最终配置，用来说明模型是怎么训练出来的；其中大多是从更早的存档续训的
-  （来历见 [docs/TRAINING.zh-CN.md](docs/TRAINING.zh-CN.md)）。`S25-silent-4m-ppo.json` 是纯 PPO，
+  （4M 网络每秒约 5.5–7 万样本，19M 网络约 2.5 万）。
+- `configs/runs/` 是各条训练线最新的配置，用来说明模型是怎么训练出来的；它们都是从更早的存档续训的
+  （来历见 [docs/TRAINING.zh-CN.md](docs/TRAINING.zh-CN.md)）。发布的权重取自这些线上更早的检查点，
+  当时生效的设置记录在权重文件里（`config`、`extra`）。`S25-silent-4m-ppo.json` 是纯 PPO，
   最适合作为起点：把 `episodes.lineup_ascensions` 设为 A0，让进阶课程逐步提高。
+- 配置里的 kickstart 系数保留了，但老师路径（`ppo.kickstart.teacher`）是空的；要复现蒸馏，请填入你自己的
+  4M 存档。
 - ExIt（`ppo.exit_coef` > 0）需要搜索老师进程（`python -m spire.exit_teacher`，仅 Linux）把标签写进
   `ppo.exit_dir`。`exit_coef` 为 0 时学习器就是纯 PPO。
 - `python -m spire.dashboard --run ../runs/<名称>` 会生成一次训练的 HTML 看板。
@@ -211,6 +236,8 @@ cd py && python -m pytest -q
 - 游戏文件、反编译代码和游戏文本。
 - 原生快速引擎（用 Rust 重新实现的游戏规则，用于加速搜索）。它源自游戏代码，因此不公开。本仓库的一切都通过
   SpireHost 运行在原版游戏代码之上。
+- 仍在试验中的练习工具（随机选牌探索、构筑卡组练习）。训练代码里保留了它们的配置项，实现以占位符代替
+  （`py/spire/unreleased.py`）；已发布的训练线都没有打开这些功能。
 - 带优化器状态的完整训练存档，以及实验记录本（代码注释和宿主文档有时会引用其中的 `notes/...` 文件）。
 
 ## 许可证

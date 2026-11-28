@@ -3,7 +3,7 @@
 usage: python slim_checkpoint.py FULL.pt OUT.pt
 
 Keeps ``format``, ``ema``, ``extra``, ``counters`` and ``config``; drops ``model``, ``optimizer``,
-``ret_moments`` and ``rng``. Absolute file paths in ``extra`` are reduced to their file names.
+``ret_moments`` and ``rng``. Absolute file paths in ``extra`` and ``config`` are reduced to their file names.
 The EMA tensors are copied unchanged and compared with the source after the save.
 """
 import hashlib
@@ -17,6 +17,21 @@ def base(p):
     return PureWindowsPath(p).name if "\\" in p else PurePosixPath(p).name
 
 
+def is_abs(p):
+    return p.startswith("/") or (len(p) > 2 and p[1] == ":" and p[2] in "\\/") or p.startswith("\\\\")
+
+
+def strip_paths(x):
+    """A copy of a configuration value with every absolute path string reduced to its file name."""
+    if isinstance(x, dict):
+        return {k: strip_paths(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return type(x)(strip_paths(v) for v in x)
+    if isinstance(x, str) and is_abs(x):
+        return base(x)
+    return x
+
+
 def main(src, dst):
     full = torch.load(src, map_location="cpu", weights_only=False)
     extra = dict(full["extra"])
@@ -28,7 +43,7 @@ def main(src, dst):
         tok["removal_ratings"] = base(tok["removal_ratings"])
     extra["tokenizer"] = tok
     slim = {"format": full["format"], "ema": full["ema"], "extra": extra,
-            "counters": full["counters"], "config": full["config"]}
+            "counters": full["counters"], "config": strip_paths(full["config"])}
     torch.save(slim, dst)
     back = torch.load(dst, map_location="cpu", weights_only=False)
     assert list(back["ema"]) == list(full["ema"])

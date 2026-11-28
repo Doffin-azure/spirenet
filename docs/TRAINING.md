@@ -152,10 +152,27 @@ Models of v1.1 (game v0.113.1):
 | `defect-4m` (v250992) | DEFECT | 4M curriculum line → `S39` PPO at A10 (17.9 B samples in total) |
 | `ironclad-4m` (v216143) | IRONCLAD | 4M curriculum line → `S36` PPO + ExIt at A10 (15.2 B samples in total) |
 
+Models of v2.0 (game v0.114.0):
+
+| Release | Line | Path |
+|---|---|---|
+| `silent-19m` (v126177) | SILENT | the v1.1 19M line continued on v0.114.0 with the distributional value head and the mechanism encoders (`S35v3`): PPO + ExIt; 9.83 B samples on the 19M network |
+| `defect-19m` (v9025) | DEFECT | 4M line continued on v0.114.0, its last 2,700 updates with hard-case replay (teacher: 873 / 1,000 on the dev panel) → kickstart into 19M and PPO (`S48`); 0.70 B samples on the 19M network |
+| `ironclad-4m` (v295149) | IRONCLAD | the v1.1 4M line continued on v0.114.0 with PPO at A10 (`S36v2`); 21.39 B samples in total |
+| `fool-19m` (v132911) | FOOL | the v1.1 19M line continued through the v0.114.0 rework with the value head and the mechanism encoders, PPO with the ban-melody plan (`S44f`); 10.36 B samples on the 19M network |
+
+The teacher's reading is a single 1,000-game reading on the dev panel taken during training.
+
+Each released file is a checkpoint taken part-way along its line, and all of them were taken before the lines
+switched to the observation options of 2026-11-28 (they use `reset_flags` 795). The run configurations below are
+the latest ones of the lines. The settings in force at a checkpoint are stored in the file itself: `config` holds
+the PPO settings, `extra` the model and tokenizer configuration.
+
 Lines of v2.0 (game v0.114.0), by run configuration:
 
 | Configuration | Character | What the line is |
 |---|---|---|
+| `S36v2-ironclad-4m-v01140` | IRONCLAD | 4M network, PPO at A10 (settings as `S47` without card bans, `reset_flags` 795) |
 | `S47-regent-4m-v01140` | REGENT | 4M network, PPO at A10 with random card bans; observation options of 2026-11-28 |
 | `S48-defect-19m-kick-v01140` | DEFECT | 19M network of the recipe above (steps 2 and 3); mechanism encoders, observation options of 2026-11-28 |
 | `S49-ironclad-19m-kick-v01140` | IRONCLAD | as `S48` |
