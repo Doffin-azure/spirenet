@@ -55,14 +55,34 @@ from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, cast
 import numpy as np
 import torch
 
-from .advice import Advisor
-from .distributions import choice_uniform_probs_numpy, exploration_table, sample_choice_keys
+from .advice import NO_JUDGE, Advisor
+from .plans import PlanAdvisor, PlanConfig, PlanLibrary, PlannedEpisodeRecord, PlanStats, pack_plan_cond
+from .random_ban import MAX_RANDOM_BAN_CARDS, RandomBanConfig, RandomBanSampler, RandomBanStats, pack_ban_cards
+from .distributions import (
+    DEFAULT_POTION_EXPLORATION_ROOMS,
+    choice_uniform_probs_numpy,
+    encoded_potion_mask,
+    exploration_table,
+    potion_eligible_mask,
+    potion_mix_log_probs_numpy,
+    resolve_room_ids,
+    sample_choice_keys,
+    sample_potion_mask,
+)
+from .mechanics import shop_card_section_keys
+from .unreleased import (
+    RandomCardExplorer,
+    is_neighbour_candidate,
+    select_neighbour_alternatives,
+)
 from .taste import Taste
 from .temperature import combat_steps, step_temperatures
 from .cycle import CycleBan
 from .removal import CLASSES as REMOVAL_CLASSES, load_rule
 from .rules import free_legal, mask_legal
 from .gym import (
+    FLAG_GAME,
+    FORK_REFUSED,
     MODE_EXACT,
     MODE_RESAMPLE,
     MSG_FIGHT_END,
@@ -87,6 +107,16 @@ from .gym import (
     parse_fight_end,
     parse_forked,
     same_obs,
+)
+from .hard_case import (
+    ForkSnapshotBank,
+    HardCaseConfig,
+    HardCaseStats,
+    LossSeedPool,
+    RarityTracker,
+    extract_snapshot_items,
+    is_midrun_fork_candidate,
+    non_basic_card_ids_from_catalog,
 )
 from .host import EpisodeStats, Host, HostError, HostProcess, HostStateError, HostUnrecoverable, Pending
 from .history import PublicHistory
@@ -443,6 +473,8 @@ class PolicyOut:
     combat: np.ndarray | None = None  # (n,) the policy's combat-step flags (spire.temperature)
     values_c: np.ndarray | None = None  # (n, 3) float32 the critic tower's (V_WIN, V_PROG, V_SURV) (a critic policy)
     pwin_logit: np.ndarray | None = None  # (n,) float32 (when TorchPolicy(include_pwin=True))
+    pot_active: np.ndarray | None = None  # (n,) bool rows where combat potion exploration fired
+    max_prob: np.ndarray | None = None  # (n,) float32 max_a pi_beh(a|s) (state_only confident filter)
 
 
 class Policy(Protocol):
@@ -490,11 +522,11 @@ class UniformPolicy:
             chosen = (rng.random(len(n)) * n).astype(np.int64)
             a = np.asarray([row[index] for row, index in zip(legal, chosen)], np.int64)
             return PolicyOut(a, -np.log(n).astype(np.float32), np.zeros(len(n), np.float32),
-                             np.log(n).astype(np.float32))
+                             np.log(n).astype(np.float32), max_prob=(1.0 / n).astype(np.float32))
         n = np.maximum(n_actions, 1)
         a = np.minimum((rng.random(len(n)) * n).astype(np.int64), n - 1)
         return PolicyOut(a, -np.log(n).astype(np.float32), np.zeros(len(n), np.float32),
-                         np.log(n).astype(np.float32))
+                         np.log(n).astype(np.float32), max_prob=(1.0 / n).astype(np.float32))
 
     def done(self, handle: PolicyOut) -> bool:
         return True
@@ -519,6 +551,8 @@ class _Launched:
     combat: np.ndarray | None = None  # per-row combat-step flags (spire.temperature)
     rng: np.random.Generator | None = None  # samples this batch instead of the policy's generator (practice)
     greedy_rows: np.ndarray | None = None  # scouts: arg-max on these rows, no exploration mixture (practice v1.1)
+    pot_eps: np.ndarray | None = None  # per-row combat potion exploration weight (0 outside target rooms)
+    pot_mask: np.ndarray | None = None  # (n, A) bool Verb.USE_POTION action mask
 
 
 _N_VC = 3  # the critic tower's outputs per row, after logits | value (notes/critic/contract.md 3)
@@ -554,8 +588,11 @@ class TorchPolicy:
                  temperature: float = 1.0, use_graphs: bool = True, weights: WeightSource | None = None,
                  poll_interval: float = 0.5, seed: int = 0, version: int = 0, high_priority: bool = False,
                  max_graphs: int = 64, exploration_by_kind: tuple[tuple[int, float], ...] = (),
-                 exploration_choice_uniform: bool = False, compile_model: bool = False, frozen: bool = False,
-                 combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False) -> None:
+                 exploration_choice_uniform: bool = False, exclude_discard_potion_uniform: bool = False,
+                 compile_model: bool = False, frozen: bool = False,
+                 combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
+                 potion_exploration: float = 0.0,
+                 potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS) -> None:
         """``critic`` (a critic run's training actor, notes/critic/contract.md 3): every launch takes the frames'
         CRIT rows and runs ``SpireNet.forward_critic``; the readback row is logits | value | vc[3] and
         :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2)."""
@@ -565,6 +602,7 @@ class TorchPolicy:
         self.critic = critic
         self.include_pwin = include_pwin
         self.draw_k = net.critic.cfg.draw_k if critic and net.critic is not None else 0
+        self.random_ban_input = bool(getattr(getattr(net, "config", None), "random_ban_input", False))
         self._n_out = 1 + (_N_VC if critic else 0) + (1 if include_pwin else 0)  # columns after logits: value (| vc) (| pwin)
         self.frozen = frozen
         if temperature <= 0:
@@ -575,6 +613,21 @@ class TorchPolicy:
         assert combat_temperature == 1.0 or (mode == "sample" and temperature == 1.0), \
             "a combat temperature is a sampling-policy behaviour on top of temperature 1"
         self.combat_temperature = float(combat_temperature)
+        assert np.isfinite(potion_exploration) and 0.0 <= potion_exploration < 1.0, \
+            f"potion_exploration {potion_exploration}: 0 <= eps < 1"
+        assert potion_exploration == 0.0 or (mode == "sample" and temperature == 1.0), \
+            "potion_exploration is a sampling-policy behaviour on top of temperature 1"
+        self.potion_exploration = float(potion_exploration)
+        self.potion_exploration_rooms = tuple(potion_exploration_rooms)
+        if self.potion_exploration > 0.0:
+            assert len(self.potion_exploration_rooms) > 0, "potion_exploration > 0 requires potion_exploration_rooms"
+            self._potion_room_ids: np.ndarray | None = np.asarray(
+                resolve_room_ids(tokenizer.vocab, self.potion_exploration_rooms), dtype=np.int64
+            )
+        else:
+            if self.potion_exploration_rooms != DEFAULT_POTION_EXPLORATION_ROOMS:
+                resolve_room_ids(tokenizer.vocab, self.potion_exploration_rooms)
+            self._potion_room_ids = None
         self.net = net.eval()
         self.tok = tokenizer
         self.device = next(net.parameters()).device
@@ -582,9 +635,11 @@ class TorchPolicy:
         self.mode, self.temperature = mode, float(temperature)
         self._exploration = exploration_table(exploration_by_kind) if exploration_by_kind else None
         self._choice_uniform = exploration_choice_uniform
+        self._exclude_discard_potion = exclude_discard_potion_uniform
         self._verb_slot = tokenizer.layout.slot(Ent.ACTION, ActionCol.VERB)
         self._kind_slot = tokenizer.layout.slot(Ent.GLOBAL, G.KIND)
         self._in_combat_slot = tokenizer.layout.slot(Ent.GLOBAL, G.IN_COMBAT)
+        self._room_type_slot = tokenizer.layout.slot(Ent.GLOBAL, G.ROOM_TYPE)
         # compile_model: the graphs replay a torch.compile'd forward (dynamic shapes; GraphRunner warms up eagerly
         # before every capture, so compilation never happens inside one). Weights still load into ``net``. A critic
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
@@ -719,13 +774,21 @@ class TorchPolicy:
                 greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
         t0 = time.perf_counter_ns()
         n = len(samples)
+        kinds_row = np.fromiter((s.raw[0, self._kind_slot] for s in samples), np.int64, n)
+        in_combat_row = np.fromiter((s.raw[0, self._in_combat_slot] for s in samples), np.int64, n)
         exploration = (None if self._exploration is None or greedy_rows is not None else
-                       self._exploration[np.fromiter((s.raw[0, self._kind_slot] for s in samples), np.int64, n)])
-        combat = combat_steps(np.fromiter((s.raw[0, self._kind_slot] for s in samples), np.int64, n),
-                              np.fromiter((s.raw[0, self._in_combat_slot] for s in samples), np.int64, n))
+                       self._exploration[kinds_row])
+        combat = combat_steps(kinds_row, in_combat_row)
+        pot_eps: np.ndarray | None = None
+        if self._potion_room_ids is not None and greedy_rows is None:
+            room_row = np.fromiter((s.raw[0, self._room_type_slot] for s in samples), np.int64, n)
+            elig = potion_eligible_mask(kinds_row, in_combat_row, room_row, self._potion_room_ids)
+            pot_eps = np.where(elig, np.float32(self.potion_exploration), np.float32(0.0)).astype(np.float32)
         if self.runner is not None:
             shape = self._shape(samples)
             batch = self.tok.collate(samples, shape=shape)
+            if self.random_ban_input and "ban_card_ids" not in batch:
+                batch["ban_card_ids"] = torch.zeros((shape.batch, MAX_RANDOM_BAN_CARDS), dtype=torch.int16)
             crit_b = self._crit_rows(crit, n, shape.batch)
             if crit_b is not None:
                 batch["crit"] = torch.from_numpy(crit_b)
@@ -746,16 +809,22 @@ class TorchPolicy:
             host.copy_(torch.cat(lv_t, 1), non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
-            choices = sample_choice_keys(samples, self._verb_slot, shape.actions) if self._choice_uniform else None
+            choices = (sample_choice_keys(samples, self._verb_slot, shape.actions,
+                                          exclude_discard_potion=self._exclude_discard_potion)
+                       if self._choice_uniform else None)
+            pot_mask = sample_potion_mask(samples, self._verb_slot, shape.actions) if pot_eps is not None else None
             return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                             greedy_rows)
+                             greedy_rows, pot_eps, pot_mask)
         batch = self.tok.collate(samples)
         t1 = time.perf_counter_ns()
         lv = self._eager(batch, self._crit_rows(crit, n, n))
-        choices = (sample_choice_keys(samples, self._verb_slot, lv.shape[1] - self._n_out) if self._choice_uniform
-                   else None)
+        na_out = lv.shape[1] - self._n_out
+        choices = (sample_choice_keys(samples, self._verb_slot, na_out,
+                                      exclude_discard_potion=self._exclude_discard_potion)
+                   if self._choice_uniform else None)
+        pot_mask = sample_potion_mask(samples, self._verb_slot, na_out) if pot_eps is not None else None
         return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                         greedy_rows)
+                         greedy_rows, pot_eps, pot_mask)
 
     def _eager(self, batch: Mapping[str, torch.Tensor], crit: np.ndarray | None) -> np.ndarray:
         """The eager forward of a collated batch (no graphs): (n, A + 1) logits | value, or with the critic
@@ -786,18 +855,29 @@ class TorchPolicy:
                         greedy_rows: np.ndarray | None = None, crit: np.ndarray | None = None) -> _Launched:
         t0 = time.perf_counter_ns()
         n = hi - lo
-        exploration = (None if self._exploration is None or greedy_rows is not None else
-                       self._exploration[enc.raw[enc.row0[lo:hi], self._kind_slot]])
         g0 = enc.row0[lo:hi]
-        combat = combat_steps(enc.raw[g0, self._kind_slot], enc.raw[g0, self._in_combat_slot])
+        kinds_row = enc.raw[g0, self._kind_slot]
+        in_combat_row = enc.raw[g0, self._in_combat_slot]
+        exploration = (None if self._exploration is None or greedy_rows is not None else
+                       self._exploration[kinds_row])
+        combat = combat_steps(kinds_row, in_combat_row)
+        pot_eps: np.ndarray | None = None
+        if self._potion_room_ids is not None and greedy_rows is None:
+            room_row = enc.raw[g0, self._room_type_slot]
+            elig = potion_eligible_mask(kinds_row, in_combat_row, room_row, self._potion_room_ids)
+            pot_eps = np.where(elig, np.float32(self.potion_exploration), np.float32(0.0)).astype(np.float32)
         if self.runner is None:
             batch = self.tok.collate_encoded(enc, lo, hi)
             t1 = time.perf_counter_ns()
             lv = self._eager(batch, self._crit_rows(crit, n, n))
-            choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot,
-                                          lv.shape[1] - self._n_out) if self._choice_uniform else None)
+            na_out = lv.shape[1] - self._n_out
+            choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, na_out,
+                                          exclude_discard_potion=self._exclude_discard_potion)
+                       if self._choice_uniform else None)
+            pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, na_out)
+                        if pot_eps is not None else None)
             return _Launched(lv, None, None, None, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                             greedy_rows)
+                             greedy_rows, pot_eps, pot_mask)
         nat = self.tok.shape_encoded(enc, lo, hi)
         shape = self._grow_shape(self.runner.pad_shape(nat))
         free = self._staging.get(shape)
@@ -812,16 +892,19 @@ class TorchPolicy:
         host.copy_(dev, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record()
-        choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, shape.actions)
+        choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, shape.actions,
+                                      exclude_discard_potion=self._exclude_discard_potion)
                    if self._choice_uniform else None)
+        pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, shape.actions)
+                    if pot_eps is not None else None)
         return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
-                         greedy_rows)
+                         greedy_rows, pot_eps, pot_mask)
 
     def _new_stage(self, shape: BatchShape) -> dict[str, Any]:
         """Pinned host buffers for one in-flight batch of ``shape``: every batch tensor packed into
         one uint8 buffer (``_buf``, one host->device copy per replay; ``_np`` = numpy views the
         collation writes into) and the (logits | value) readback buffer ``_out``."""
-        layout, size = packed_layout(shape, self.tok.width, self.draw_k)
+        layout, size = packed_layout(shape, self.tok.width, self.draw_k, random_ban_input=self.random_ban_input)
         buf = torch.empty(size, dtype=torch.uint8, pin_memory=True)
         views = packed_views(buf, layout)
         return {"_buf": buf, "_np": {k: v.numpy() for k, v in views.items()},
@@ -842,12 +925,17 @@ class TorchPolicy:
         na = lv.shape[1] - self._n_out  # actions: logits | value (| vc)
         a, logp, ent, logp_all = self._sample_all(lv[:, :na], handle.exploration, handle.choice_keys,
                                                   temps if self.combat_temperature != 1.0 else None, handle.rng,
-                                                  handle.greedy_rows)
+                                                  handle.greedy_rows, pot_eps=handle.pot_eps, pot_mask=handle.pot_mask)
+        pot_active = None
+        if handle.pot_eps is not None and handle.pot_mask is not None:
+            pot_active = (handle.pot_eps > 0.0) & (np.isfinite(lv[:, :na]) & handle.pot_mask).any(1)
+        max_prob = np.exp(np.where(np.isfinite(lv[:, :na]), logp_all, -np.inf).max(1)).astype(np.float32)
         vc_end = na + 1 + (_N_VC if self.critic else 0)
         res = PolicyOut(a, logp, lv[:, na].copy(), ent, handle.collate_ns, handle.launch_ns + time.perf_counter_ns() - t0,
                         t_wait, lv[:, :na].copy(), logp_all, temps, handle.combat,
                         lv[:, na + 1 : vc_end].copy() if self.critic else None,
-                        lv[:, vc_end].copy() if self.include_pwin else None)
+                        lv[:, vc_end].copy() if self.include_pwin else None,
+                        pot_active, max_prob)
         if handle.staging is not None and handle.shape is not None:
             free = self._staging.get(handle.shape)
             if free is not None:
@@ -862,7 +950,8 @@ class TorchPolicy:
 
     def _sample_all(self, logits: np.ndarray, exploration: np.ndarray | None = None,
                     choice_keys: np.ndarray | None = None, temps: np.ndarray | None = None,
-                    rng: np.random.Generator | None = None, greedy_rows: np.ndarray | None = None
+                    rng: np.random.Generator | None = None, greedy_rows: np.ndarray | None = None,
+                    *, pot_eps: np.ndarray | None = None, pot_mask: np.ndarray | None = None
                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """:meth:`_sample` plus the log-probs of every row (0 at illegal rows). ``temps``: the per-row behaviour
         temperature (spire.temperature; the base policy of a row is softmax(logits / T)). ``greedy_rows`` (a scout
@@ -885,10 +974,15 @@ class TorchPolicy:
             log_uniform = log_eps - np.log(legal.sum(1, keepdims=True))
             if choice_keys is not None:
                 reference = choice_uniform_probs_numpy(legal, choice_keys)
-                log_uniform = log_eps + np.log(np.where(legal, reference, 1.0))
+                pos = legal & (reference > 0)
+                log_uniform = np.where(pos, log_eps + np.log(np.where(pos, reference, 1.0)), -np.inf)
             logp_all = np.where(legal, np.logaddexp(logp_all + np.log1p(-eps), log_uniform), 0.0)
             probs = np.where(legal, np.exp(logp_all), 0.0)
             zm = np.where(legal, logp_all, -np.inf)
+        if pot_eps is not None and pot_mask is not None:
+            logp_all, probs, pot_active = potion_mix_log_probs_numpy(logp_all, legal, pot_mask, pot_eps)
+            if pot_active.any():
+                zm = np.where(pot_active[:, None], np.where(legal, logp_all, -np.inf), zm)
         if self.mode == "greedy":
             a = zm.argmax(1)
         else:
@@ -933,7 +1027,9 @@ class ActorConfig:
     # combat piles (seat_pile_totals) hold more cards than this ends the episode as a policy-caused cap, result
     # "pile_cap" (Actor._pile_cap); 0 = off
     pile_cap: int = 0
+    pile_cap_exclude_exhaust: bool = False
     gym_env_id_base: int = 0  # env ids of the practice child slots = base + slot (unique across actor processes)
+    hc_env_id_base: int = 0  # env ids of hard-case midrun_fork child slots = base + slot (unique across actors)
 
     def __post_init__(self) -> None:
         assert self.pile_cap >= 0
@@ -956,6 +1052,8 @@ class _Env:
     t_start: float = 0.0
     decisions: int = 0
     auto_steps: int = 0
+    max_pile_all: int = 0
+    max_pile_no_exhaust: int = 0
     version_first: int = -1
     last_facts: Facts | None = None
     last_frame: Frame | None = None
@@ -975,6 +1073,27 @@ class _Env:
     fight: "_Fight | None" = None
     fork: "_Fork | None" = None
     kid: "_Kid | None" = None
+    _pre_hist: PublicHistory | None = None
+    _pre_cyc: CycleBan | None = None
+    scout_combat_id: int | None = None  # §6.3: active fight-only RolloutStore track id for a scout parent
+    scout_combat_floor: int = -1  # TOTAL_FLOOR of the active scout combat track
+    plan_init: int = 0  # initial plan_id assigned at episode start (0 = free, 1..K = named plan)
+    plan_id: int = 0  # current active plan_id stamped into cond[:, 0] high byte
+    plan_pivoted: bool = False  # True once the single scheduled mid-run pivot has occurred
+    plan_pivot_floor: int = -1  # TOTAL_FLOOR threshold to trigger mid-run pivot (-1 = none scheduled)
+    plan_pivot_target: int = 0  # target plan_id (1..K) for scheduled pivot
+    plan_pivot_eval: bool = False  # True while evaluating V(s_pivot, old_plan) before truncating pre-pivot segment
+    random_ban_cards: frozenset[int] = frozenset()  # per-episode random card bans (spire.random_ban)
+    random_ban_vec: np.ndarray | None = None  # sorted int16[MAX_RANDOM_BAN_CARDS] (when random_ban_cards non-empty)
+    # hard-case loss replay, mid-run loss-fork & rare-state won-fork (spire.hard_case; empty/None when off)
+    hc_source: str = ""  # "normal" | "hard_seed" | "hard_fork" | "rare_fork" ("" when hard_case is off)
+    hc_capture: "_HcForkOp | None" = None  # in-flight depth-1 snapshot capture CmdFork on a normal parent
+    hc_pending_snaps: list[int] = field(default_factory=list)  # slot indices of uncommitted snapshots of this ep
+    hc_last_snap_floor: int = -1  # TOTAL_FLOOR of last snapshot capture attempt in this episode
+    hc_snaps_attempted: int = 0  # number of snapshot captures attempted in this episode
+    hc_paused_by: int = -1  # on root env: slot index of active hard_fork child replacing it (-1 = none)
+    hc_slot: "_HcSlot | None" = None  # non-None iff this env is an active hard-case fork child slot
+    _hc_wake_owner: int = -1  # owner root env index to wake in _start_episode after reaping a hard_fork child
 
     def observe_seats(self, frame: Frame) -> None:
         """Keep exact public seat rows and count observable deaths, including repeated deaths after revive.
@@ -1013,6 +1132,7 @@ class _Batch:
 
 
 _PLAIN, _CHILDREN, _SCOUTS = 0, 1, 2
+_SCOUT_COMBAT_ID_OFFSET = 1 << 29  # disjoint synthetic RolloutStore env_id offset for scout parent fight tracks
 _COMBAT_KINDS = (int(Kind.COMBAT), int(Kind.CARD_SELECT))  # with IN_COMBAT: a scout's greedy steps
 # child results of practice_episodes.jsonl (spec 8)
 _CAP_RESULTS = frozenset(("decision_cap", "turn_cap", "pile_cap", "truncated"))
@@ -1043,11 +1163,19 @@ class _Kid:
     parent: EpisodeStats | None  # the parent's wrapper record: its first ``fork_step`` actions lead to the fork
     parent_idx: int  # env index of the parent's host (per_parent cap)
     game: bool  # a GAME child (v1.2): plays to the run's TERMINAL; otherwise fight-only
+    host_game: bool = False  # True when host was forked with GAME_FLAGS (no FIGHT_END sent by host)
+    neighbour: bool = False  # practice: 1-card macro neighbour branch
+    neighbour_approach: bool = False  # practice: untrained scout approach before reaching a fight door
+    forced_action: int = -1  # practice: forced alternative action on step 0 of a neighbour branch
+    approach_floor: int = -1  # practice: TOTAL_FLOOR at macro fork point
+    approach_steps: int = 0  # practice: non-combat approach steps taken
+    neighbour_tag: str = ""  # practice: macro screen kind tag ("card_reward", "rest", "shop", ...)
     hello: Hello | None = None
     fight_end: FightEnd | None = None  # FIGHT_END received: exactly one frame follows
     final: bool = False  # the post-fight OBS is pending: evaluated once, never acted on
     post_hp: float = 0.0  # Facts.hp_frac of the first decision after the forked fight
     passed: bool = False  # a GAME child reached a decision after the forked fight (it won that fight)
+    fork_group: int = 0  # p12: RLOO sibling fork_group id (0 when rloo_alpha == 0 or neighbour)
 
     def repro(self) -> dict[str, Any]:
         """How to reproduce the child: replay ``prefix`` on its game's seed, FORK there with ``fork_seed``."""
@@ -1074,6 +1202,10 @@ class _Fork:
     kids: list[_Env] = field(default_factory=list)  # the child slots, in child index order
     error: int = 0  # ERROR code of a refused FORK (the same OBS follows)
     forker: int = 0  # pid of the parent's host process (the children's parent)
+    neighbour: bool = False  # practice: macro 1-card neighbour fork
+    pending_step: int = -1  # practice: parent's deferred STEP action sent after FORKED / ERROR+OBS
+    alt_actions: tuple[int, ...] = ()  # practice: forced alternative action per neighbour child
+    neighbour_tag: str = ""  # practice: macro screen kind tag
 
 
 @dataclass(eq=False)
@@ -1086,18 +1218,101 @@ class _Gym:
     rng: np.random.Generator  # samples the children's actions (the policy's generator is the full games')
     krng: np.random.Generator  # the copies' Bernoulli draws
     srng: np.random.Generator  # samples the scouts' actions
+    nrng: np.random.Generator  # practice: neighbour fork Bernoulli & alternative draws
     pool: GymPool
     kids: list[_Env]  # the child slots (envs after the hosts' envs)
     free: list[int]  # env indices of the free slots
     table: Difficulty
     ctl: Controller
     alive: list[int]  # children alive per host env index (FORK to reap)
+    explorer: RandomCardExplorer | None = None  # practice: scout-only random individual-card explorer
+    neighbour_alive: int = 0  # practice: active neighbour children (approach + combat)
+    skip_key: int = -1
+    shop_card_keys: frozenset[int] = frozenset()
     counters: PracticeCounters = field(default_factory=PracticeCounters)
     child_total: int = 0  # child decisions since the actor started (the controller's input)
     keys: dict[tuple[str, int], list[float]] = field(default_factory=dict)  # cumulative per (key, asc): children,
     # fight wins, deaths, HP lost
     t_table: float = 0.0  # monotonic time of the last table dump in a report
     mode: int = MODE_RESAMPLE  # EXACT exists for tests on a debug server only: never a config option
+    tag: int = 0
+
+
+@dataclass(eq=False)
+class _HcForkOp:
+    """In-flight depth-1 snapshot capture ``CmdFork`` on a normal parent root env."""
+
+    tag: int
+    slot_idx: int
+    frame: Frame
+    snap_seed: int
+    forker: int
+    error: int = 0
+
+
+@dataclass(eq=False)
+class _HcSlot:
+    """State of one allocated hard-case mid-run fork child slot."""
+
+    state: Literal["capturing", "pending", "bank", "spawning", "playing"]
+    parent_idx: int
+    fork_floor: int
+    fork_step: int
+    snap_seed: int
+    replay_seed: int
+    added_version: int
+    job: EpisodeJob
+    frame: Frame
+    track: tuple[EpisodeMeta, list[Facts]]
+    history: PublicHistory | None
+    cycle: CycleBan | None
+    final_hp: tuple[int, ...]
+    final_alive: tuple[bool, ...]
+    act1: int
+    last_facts: Facts | None
+    last_frame: Frame | None
+    last_combat: Frame | None
+    plan_init: int = 0
+    plan_id: int = 0
+    plan_pivoted: bool = False
+    plan_pivot_floor: int = -1
+    plan_pivot_target: int = 0
+    parent_ep: EpisodeStats | None = None
+    tag: int = 0
+    expected_depth: int = 1
+    expected_flags: int = GAME_FLAGS
+    expected_parent_pid: int = 0
+    expected_root_pid: int = 0
+    hello: Hello | None = None
+    owner_idx: int = -1  # root env paused while this slot is spawning or playing
+    source_slot_idx: int = -1  # banked depth-1 slot that spawned this depth-2 child
+    forking_kid_idx: int = -1  # depth-2 spawning child while nested CmdFork is in flight on this bank slot
+    forking_tag: int = 0
+    forking_error: int = 0
+    ep_source: str = "hard_fork"  # "hard_fork" (loss bank) or "rare_fork" (rare won bank)
+    rarity_score: float = 0.0
+    rarity_threshold: float | None = None
+    is_rare: bool = False
+
+
+@dataclass(eq=False)
+class _HardCase:
+    """Actor-side state for hard-case loss replay, mid-run loss-fork & rare-state won-fork (:mod:`spire.hard_case`)."""
+
+    cfg: HardCaseConfig
+    rng: np.random.Generator
+    seeds: SeedStream
+    exclude: frozenset[str]
+    seed_pool: LossSeedPool | None
+    fork_bank: ForkSnapshotBank | None
+    rare_fork_bank: ForkSnapshotBank | None = None
+    rarity_tracker: RarityTracker | None = None
+    non_basic_cards: frozenset[int] | None = None
+    stats: HardCaseStats = field(default_factory=HardCaseStats)
+    pool: GymPool | None = None
+    slots: list[_Env] = field(default_factory=list)
+    free: list[int] = field(default_factory=list)
+    pending_count: int = 0
     tag: int = 0
 
 
@@ -1176,7 +1391,13 @@ class Actor:
                  advice: Sequence[Sequence[Any]] = (), catalog: Catalog | None = None,
                  override: Override | None = None, taste: Taste | None = None,
                  practice: PracticeConfig | None = None, practice_q: float = 0.0, practice_children: int = 0,
-                 gym_seed: int = 0) -> None:
+                 gym_seed: int = 0, plans: PlanConfig | None = None, plan_library: PlanLibrary | None = None,
+                 pack_plan_cond_flag: bool = True,
+                 plan_seed: int | Sequence[int] = 0,
+                 hard_case: HardCaseConfig | None = None, hard_case_seed: int | Sequence[int] = 0,
+                 hard_case_exclude: frozenset[str] | None = None,
+                 random_ban: RandomBanConfig | None = None, random_ban_seed: int | Sequence[int] = 0,
+                 _hc_pool_factory: Callable[..., Any] | None = None) -> None:
         """``throttle``: back-pressure predicate (e.g. the learner's segment backlog is above its high-water
         mark); while it returns True no new inference batch is launched - in-flight batches finish, frames keep
         arriving and wait - and the time is booked as ``throttled_s`` in the reports. ``advice``: the rules of
@@ -1192,17 +1413,67 @@ class Actor:
             raise ValueError("train mode needs a RolloutStore")
         assert override is None or config.mode == "eval", "action overrides are an evaluation-only measurement device"
         self.override = override
+        self._catalog = catalog
+        self._pack_plan_cond = bool(pack_plan_cond_flag)
         self.advisor = Advisor(tokenizer.vocab, advice, catalog) if advice else None
+        if plans is not None and plans.on:
+            assert config.mode == "train", "plan conditioning in Actor requires train mode"
+            lib = plan_library if plan_library is not None else PlanLibrary.load(plans.file, tokenizer.vocab, catalog)
+            if lib.has_ban_plans:
+                assert tokenizer.config.cycle_ban, "ban plans require tokenizer.cycle_ban = true"
+            self.plans: PlanConfig | None = plans
+            self.plan_lib: PlanLibrary | None = lib
+            self.plan_advisor: PlanAdvisor | None = (
+                PlanAdvisor(lib, tokenizer.vocab, teach_shop=plans.teach_shop, deck_cap=plans.deck_cap)
+                if (plans.teaching_on or plans.commit_on) else None
+            )
+            self.plan_stats: PlanStats | None = PlanStats(lib)
+            self._plan_rng: np.random.Generator | None = np.random.default_rng(plan_seed)
+            self._plan_commit: bool = bool(plans.commit_on)
+            commit_seed: Any = ((*plan_seed, 0xC01117) if isinstance(plan_seed, (tuple, list))
+                                else (plan_seed, 0xC01117))
+            self._plan_commit_rng: np.random.Generator | None = (
+                np.random.default_rng(commit_seed) if self._plan_commit else None
+            )
+        else:
+            self.plans = None
+            self.plan_lib = None
+            self.plan_advisor = None
+            self.plan_stats = None
+            self._plan_rng = None
+            self._plan_commit = False
+            self._plan_commit_rng = None
+        if random_ban is not None and random_ban.on:
+            assert config.mode == "train", "random_ban in Actor requires train mode"
+            assert tokenizer.config.cycle_ban, "random_ban requires tokenizer.cycle_ban = true"
+            self.random_ban: RandomBanConfig | None = random_ban
+            self.random_ban_sampler: RandomBanSampler | None = RandomBanSampler(random_ban, tokenizer.vocab, catalog)
+            self.random_ban_stats: RandomBanStats | None = RandomBanStats()
+            self._random_ban_rng: np.random.Generator | None = np.random.default_rng(random_ban_seed)
+        else:
+            self.random_ban = None
+            self.random_ban_sampler = None
+            self.random_ban_stats = None
+            self._random_ban_rng = None
+        self.random_ban_input: bool = bool(
+            getattr(getattr(getattr(policy, "net", None), "config", None), "random_ban_input", False)
+        )
+        assert not (taste is not None and self._plan_commit), "taste and plans.commit_eps are mutually exclusive"
         assert store is None or store.advice == (self.advisor is not None and bool(self.advisor.rules)), \
             "advice rules iff the store records advice"
-        assert store is None or store.judged == (self.advisor is not None and bool(self.advisor.habits)), \
-            "habit rules iff the store records habit-rule records"
-        assert store is None or store.taste == (taste is not None), "taste iff the store records taste terms"
+        assert store is None or store.judged == ((self.advisor is not None and bool(self.advisor.habits))
+                                                 or (self.plans is not None and self.plans.teaching_on)), \
+            "habit rules or plan teaching iff the store records habit-rule records"
+        assert store is None or store.taste == (taste is not None or self._plan_commit), \
+            "taste or plan commit iff the store records taste terms"
         assert not (isinstance(policy, TorchPolicy) and policy.combat_temperature != 1.0) or \
             (store is not None and store.beh_temp), \
             "a combat temperature needs a store that records beh_temp"
         assert taste is None or (config.mode == "train" and isinstance(policy, TorchPolicy) and policy.mode == "sample"), \
             "taste is a training-time behaviour exploration of a sampling TorchPolicy"
+        assert not self._plan_commit or (
+            config.mode == "train" and isinstance(policy, TorchPolicy) and policy.mode == "sample"
+        ), "plans.commit_eps is a training-time behaviour commitment of a sampling TorchPolicy"
         self.taste = taste
         # the critic tower (notes/critic/contract.md 3): a critic store iff a critic policy, in train mode, on frames
         # with the hidden table; the hidden rows reach only CRIT (critic.side), never the tokenizer's Sample
@@ -1234,10 +1505,15 @@ class Actor:
         # record's ``rules``); in "free" the policy chooses the removal prompt's row itself
         self.rules_mode = tokenizer.config.rules_mode
         self.rules_counts: Counter[str] = Counter()
+        self._potion_explore_on = isinstance(policy, TorchPolicy) and policy.potion_exploration > 0.0
+        self._potion_explore_frames = 0
+        self._potion_explore_uses = 0
         self.envs = [_Env(i, config.env_id_base + i, h,
                          PublicHistory(tokenizer.width) if tokenizer.config.public_history else None,
                          CycleBan(self.vocab, commit_select=tokenizer.config.commit_select, removal=removal,
-                                  mode=self.rules_mode)
+                                  mode=self.rules_mode,
+                                  mask_dominated_potion_discard=tokenizer.config.mask_dominated_potion_discard,
+                                  mask_reward_relic_before_card=tokenizer.config.mask_reward_relic_before_card)
                          if tokenizer.config.cycle_ban else None)
                      for i, h in enumerate(hosts)]
         for env in self.envs:  # pipe transport: replies are handled inside PipeMux.poll, no queue
@@ -1273,6 +1549,9 @@ class Actor:
             self._gym_init(practice, gym_seed, practice_q, practice_children)
         else:
             assert practice_q == 0.0 and practice_children == 0
+        self._hc: _HardCase | None = None
+        if hard_case is not None and hard_case.on:
+            self._hc_init(hard_case, hard_case_seed, hard_case_exclude, _hc_pool_factory)
 
     def _gym_init(self, cfg: PracticeConfig, seed: int, q_a: float, n_kids: int) -> None:
         """Practice state of a practice actor (spec 2.3 (c))."""
@@ -1282,9 +1561,9 @@ class Actor:
         assert self.store.cfg.keep_bootstrap_sample, "practice needs rollout.keep_bootstrap_sample"
         assert all(isinstance(e.host, HostProcess) for e in self.envs), "practice forks host processes"
         assert isinstance(self.policy, TorchPolicy) and self.policy.mode == "sample", "practice trains a sampling policy"
+        assert not (cfg.train_scout_combats and self.critic), \
+            "practice.train_scout_combats is not supported with critic"
         assert 0.2 <= q_a <= 0.6 and n_kids >= 1, (q_a, n_kids)
-        # v1.2 B: a GAME child meets CARD_REWARD decisions; steering them is not specified
-        assert not cfg.game_classes or self.taste is None, "practice.game_classes needs a run without taste"
         n = len(self.envs)
         assert not {e.env_id for e in self.envs} & set(range(self.cfg.gym_env_id_base,
                                                                self.cfg.gym_env_id_base + n_kids)), \
@@ -1300,9 +1579,14 @@ class Actor:
         for e in self.envs:
             e.scout = cfg.scouts
         now = time.monotonic()
+        explorer = (RandomCardExplorer(cfg.explorer, self.vocab, self._catalog, (seed, self.cfg.env_id_base))
+                    if cfg.explorer.on else None)
+        skip_key = self.vocab.id("card_reward_alt", "SKIP") if "card_reward_alt" in self.vocab.categories else -1
         self.gym = _Gym(cfg, q_a, SeedStream(seed), np.random.default_rng((seed, 1)), np.random.default_rng((seed, 2)),
-                        np.random.default_rng((seed, 3)), pool, kids, [k.idx for k in reversed(kids)],
-                        Difficulty(cfg), Controller(q_a, cfg.g_min, cfg.g_max, now), [0] * n, t_table=now)
+                        np.random.default_rng((seed, 3)), np.random.default_rng((seed, 4)), pool, kids,
+                        [k.idx for k in reversed(kids)], Difficulty(cfg), Controller(q_a, cfg.g_min, cfg.g_max, now),
+                        [0] * n, explorer=explorer, skip_key=skip_key, shop_card_keys=shop_card_section_keys(self.vocab),
+                        t_table=now)
 
     def _sink(self, idx: int) -> Callable[[int, object], None]:
         put = self.q.put
@@ -1449,9 +1733,17 @@ class Actor:
         if gen != host.generation or env.dead:
             self.counters.stale_items += 1
             if type(item) is Arrival:  # a child whose fork was given up: EOF makes it exit
-                cast(_Gym, self.gym).pool.drop(cast(Arrival, item).conn)
+                if self.gym is not None:
+                    self.gym.pool.drop(cast(Arrival, item).conn)
+                elif self._hc is not None and self._hc.pool is not None:
+                    self._hc.pool.drop(cast(Arrival, item).conn)
             return
         if env.fork is not None and self._fork_reply(env, item):
+            return
+        if env.hc_capture is not None and self._hc_capture_reply(env, item):
+            return
+        if env.hc_slot is not None and env.hc_slot.state != "playing":
+            self._hc_slot_item(env, item)
             return
         if env.kid is not None and type(item) is bytes and msg_type(item) == MSG_FIGHT_END:
             self._fight_end(env, item)
@@ -1482,8 +1774,14 @@ class Actor:
                 return
             env.frame = f
             env.t_ready = time.perf_counter_ns()
+            if self.gym is not None and self.gym.explorer is not None and env.scout and env.kid is None:
+                self.gym.explorer.observe(env.env_id, f)
             if self.gym is not None and self._practice_frame(env, f):  # a FORK: the frame waits for FORKED
                 return
+            if self._hc is not None and self._hc.cfg.uses_forks and self._hc_maybe_capture(env, f):
+                return
+            if self.plans is not None:
+                self._maybe_trigger_plan_pivot(env, f)
             self.ready.append(env)
             if host.pending == _PENDING_NONE:
                 self._busy.discard(env.idx)
@@ -1496,12 +1794,14 @@ class Actor:
     def _on_frame(self, env: _Env, f: Frame) -> None:
         if f.is_error:
             self._record_error(env, f)
-            if env.host.pending == Pending.RESEND:
+            if env.host.pending == Pending.RESEND and env.hc_slot is None:
                 env.discard = True  # the host re-sends its OBS frame; RESET after that
                 self._end_episode(env, "error", f"ERROR code {f.error_code}", store_reason="lost")
                 env.deadline = _deadline(env.host)
-            else:  # rejected RESET: no episode exists
-                self._end_episode(env, "error", f"RESET rejected, code {f.error_code}", store_reason="lost")
+            else:  # rejected RESET (or hard_fork child ERROR: socket closes immediately)
+                msg = (f"ERROR code {f.error_code}" if env.host.pending == Pending.RESEND
+                       else f"RESET rejected, code {f.error_code}")
+                self._end_episode(env, "error", msg, store_reason="lost")
                 self._start_episode(env)
             return
         if env.discard:
@@ -1509,7 +1809,7 @@ class Actor:
             self._start_episode(env)
             return
         if f.is_terminal:
-            if env.kid is not None and not env.kid.game:  # a GAME child's TERMINAL comes without (spire.gym.GymPool)
+            if env.kid is not None and not env.kid.host_game:  # a GAME-flag child's TERMINAL comes without FIGHT_END
                 fe = env.kid.fight_end
                 assert fe is not None and fe.terminal == 1 and fe.step_id == f.step_id, "a child's TERMINAL without FIGHT_END"
             env.observe_seats(f)
@@ -1522,6 +1822,13 @@ class Actor:
                 outcome = self.store.end_episode(env.env_id, facts)
                 if outcome == Outcome.OVERFLOW:
                     result = "overflow"
+            if self.store is not None and env.scout_combat_id is not None:
+                if self.store.in_episode(env.scout_combat_id):
+                    self.store.end_episode(env.scout_combat_id, facts)
+                    if self.gym is not None:
+                        self.gym.counters.scout_combat_terminal += 1
+                env.scout_combat_id = None
+                env.scout_combat_floor = -1
             if env.fight is not None:
                 self._fight_terminal(env, result)
             self._end_episode(env, result, "")
@@ -1537,6 +1844,10 @@ class Actor:
             return
         env.frame = f
         env.t_ready = time.perf_counter_ns()
+        if self.gym is not None and self.gym.explorer is not None and env.scout and env.kid is None:
+            self.gym.explorer.observe(env.env_id, f)
+        if self.plans is not None:
+            self._maybe_trigger_plan_pivot(env, f)
         self.ready.append(env)
 
     def _pile_cap(self, env: _Env, f: Frame) -> bool:
@@ -1548,7 +1859,15 @@ class Actor:
         no host TERMINAL); the host is RESET for the next episode (it counts the open one as abandoned)."""
         if not f.glob[G.IN_COMBAT]:
             return False
-        piles = seat_pile_totals(f)
+        piles_all = seat_pile_totals(f, include_exhaust=True)
+        piles_noex = seat_pile_totals(f, include_exhaust=False)
+        ma = int(piles_all.max())
+        mn = int(piles_noex.max())
+        if ma > env.max_pile_all:
+            env.max_pile_all = ma
+        if mn > env.max_pile_no_exhaust:
+            env.max_pile_no_exhaust = mn
+        piles = piles_noex if self.cfg.pile_cap_exclude_exhaust else piles_all
         seat = int(piles.argmax())
         if piles[seat] <= self.cfg.pile_cap:
             return False
@@ -1556,10 +1875,17 @@ class Actor:
         env.last_facts = facts
         env.last_frame = env.last_combat = env.terminal = f  # the record shows the fight that hit the cap
         result = "pile_cap"
+        cap = facts._replace(msg_type=_MSG_TERMINAL, result=_RES_LOSS, terminal_reason=_DECISION_CAP)
         if self.store is not None and self.store.in_episode(env.env_id):
-            cap = facts._replace(msg_type=_MSG_TERMINAL, result=_RES_LOSS, terminal_reason=_DECISION_CAP)
             if self.store.end_episode(env.env_id, cap) == Outcome.OVERFLOW:
                 result = "overflow"
+        if self.store is not None and env.scout_combat_id is not None:
+            if self.store.in_episode(env.scout_combat_id):
+                self.store.end_episode(env.scout_combat_id, cap)
+                if self.gym is not None:
+                    self.gym.counters.scout_combat_terminal += 1
+            env.scout_combat_id = None
+            env.scout_combat_floor = -1
         self.counters.pile_caps += 1
         if env.fight is not None:
             self._fight_terminal(env, result)
@@ -1576,8 +1902,8 @@ class Actor:
         gym = self.gym
         if gym is not None:
             plain = [e for e in ready if e.kid is None and not e.scout]
-            scouts = [e for e in ready if e.scout]
-            kids = [e for e in ready if e.kid is not None]
+            scouts = [e for e in ready if e.scout or (e.kid is not None and e.kid.neighbour_approach)]
+            kids = [e for e in ready if e.kid is not None and not e.kid.neighbour_approach]
             if plain:
                 self._launch_rows(plain, None, _PLAIN)
             if scouts:
@@ -1603,14 +1929,49 @@ class Actor:
             order = enc.order.tolist()
             ready = [ready[i] for i in order]
             frames = [frames[i] for i in order]
+        if self.random_ban_input and kind == _PLAIN and any(e.random_ban_vec is not None for e in ready):
+            bc = enc.ensure_ban_cards()
+            for i, env in enumerate(ready):
+                if env.random_ban_vec is not None:
+                    bc[i] = env.random_ban_vec
         samples = enc.samples()  # views share the encoded side record used by inference/storage
+        if self.plans is not None and self._pack_plan_cond and kind == _PLAIN:
+            for i, env in enumerate(ready):
+                if env.plan_id > 0:
+                    enc.cond[i, 0] = pack_plan_cond(int(enc.cond[i, 0]), env.plan_id)
+        nb_snap = kind == _SCOUTS and self.gym is not None and self.gym.cfg.neighbour_prob > 0.0
+        plan_ban_on = self.plan_lib is not None and self.plan_lib.has_ban_plans and kind == _PLAIN
+        rban_on = self.random_ban_sampler is not None and kind == _PLAIN
         for i, (env, frame) in enumerate(zip(ready, frames)):
+            plan_bans: tuple[int, ...] = ()
+            if plan_ban_on and env.plan_id > 0:
+                assert self.plan_lib is not None
+                plan_bans = self.plan_lib.ban_action_rows(frame, (), env.plan_id)
+            if rban_on and env.random_ban_cards:
+                assert self.random_ban_sampler is not None
+                rb = self.random_ban_sampler.ban_action_rows(frame, plan_bans, env.random_ban_cards)
+                if rb:
+                    plan_bans = (*plan_bans, *rb) if plan_bans else rb
+            if env.plan_pivot_eval:
+                # Bootstrap-only pass under old plan_id: observe on forks so live trackers stay untouched.
+                env._pre_hist = env._pre_cyc = None
+                if env.history is not None:
+                    enc.history[i] = env.history.fork().observe(frame)
+                if env.cycle is not None:
+                    env.cycle.fork().observe(frame, samples[i], extra_bans=plan_bans)
+                continue
+            # Snapshot trackers before observe() when a macro neighbour fork may fire after inference.
+            if nb_snap and env.kid is None and is_neighbour_candidate(frame):
+                env._pre_hist = None if env.history is None else env.history.fork()
+                env._pre_cyc = None if env.cycle is None else env.cycle.fork()
+            else:
+                env._pre_hist = env._pre_cyc = None
             # The history tracker costs about 20 us per decision (measured in run l1-third): it runs only
             # when the model reads it. Without it the re-open counter stays 0 (cycle_ban_share covers it).
             if env.history is not None:
                 enc.history[i] = env.history.observe(frame)
             if env.cycle is not None:
-                env.cycle.observe(frame, samples[i])
+                env.cycle.observe(frame, samples[i], extra_bans=plan_bans)
         t1 = time.perf_counter_ns()
         clock.add(_ENCODE, t1 - t0)
         facts = [frame_facts(f) for f in frames]
@@ -1620,7 +1981,8 @@ class Actor:
         groups: list[tuple[int, int, Any]] = []
         kw: dict[str, Any] = {} if rng is None else {"rng": rng}
         greedy = None
-        if kind == _SCOUTS:  # a scout: arg-max on its combat steps (spec v1.1 A.2)
+        if kind == _SCOUTS and not (self.gym is not None and self.gym.cfg.train_scout_combats):
+            # a scout: arg-max on its combat steps (spec v1.1 A.2), unless train_scout_combats samples them on-policy
             assert need
             greedy = np.fromiter((fa.in_combat and fa.kind in _COMBAT_KINDS for fa in facts), bool, len(facts))
         crit = None
@@ -1688,25 +2050,85 @@ class Actor:
             finals = [i for i in live if cast(_Kid, envs[i].kid).final]
             if finals:
                 live = [i for i in live if not cast(_Kid, envs[i].kid).final]
+        pivot_evals: list[int] = []  # mid-run plan pivots: V(s_pivot, old_plan) evaluated, never acted on
+        if b.kind == _PLAIN and self.plans is not None:
+            pivot_evals = [i for i in live if envs[i].plan_pivot_eval]
+            if pivot_evals:
+                live = [i for i in live if not envs[i].plan_pivot_eval]
         all_live = len(live) == hi - lo
         sel = None if all_live else np.asarray(live, np.int64) - lo
-        taste_rec: list[tuple[float, float]] | None = None  # (t_keep, t_add) per live row (spire.taste)
+        taste_rec: list[tuple[float, float]] | None = None  # (t_keep, t_add) per live row (taste / plan commit)
         if self.taste is not None and b.kind == _PLAIN:
             actions, logp, taste_rec = self._steer(b, lo, live, actions, logp, out)
-        elif self.taste is not None and b.kind == _CHILDREN:  # a child's batch is not steered (spec 6.7)
-            assert all(facts[i].kind != Kind.CARD_REWARD for i in live), "a practice child at a CARD_REWARD"
+        elif self._plan_commit and b.kind == _PLAIN:
+            actions, logp, taste_rec = self._steer_plan_commit(b, lo, live, actions, logp, out)
+        elif (self.taste is not None or self._plan_commit) and b.kind == _CHILDREN:  # children are unsteered (neutral (1, 0) accounting)
+            assert all(cast(_Kid, envs[i].kid).game or facts[i].kind != Kind.CARD_REWARD for i in live), \
+                "a fight-only practice child at a CARD_REWARD"
             taste_rec = [(1.0, 0.0)] * len(live)
+        deferred_steps: set[int] = set()
+        failed: list[tuple[_Env, HostError]] = []
+        if b.kind == _SCOUTS:
+            gym = cast(_Gym, self.gym)
+            actions = actions.copy()
+            for i in live:
+                r = i - lo
+                env = envs[i]
+                if env.kid is not None and env.kid.forced_action >= 0:
+                    actions[r] = env.kid.forced_action
+                    env.kid.forced_action = -1
+                elif env.kid is None and gym.explorer is not None:
+                    assert out.logits is not None, "practice.explorer needs the policy's scores"
+                    actions[r] = gym.explorer.steer(env.env_id, frames[i], out.logits[r], int(actions[r]))
         a_list = (actions if sel is None else actions[sel]).tolist()
+        if b.kind == _SCOUTS:
+            gym = cast(_Gym, self.gym)
+            if gym.cfg.neighbour_prob > 0.0:
+                for k, i in enumerate(live):
+                    env = envs[i]
+                    if env.kid is not None or env.fork is not None or not is_neighbour_candidate(frames[i]):
+                        continue
+                    job = cast(EpisodeJob, env.job)
+                    if gym.cfg.ascensions and job.ascension not in gym.cfg.ascensions:
+                        continue
+                    n_cap = max(1, int(len(gym.kids) * gym.cfg.neighbour_slot_cap))
+                    avail = min(gym.cfg.neighbour_k, n_cap - gym.neighbour_alive,
+                                gym.cfg.per_parent - gym.alive[env.idx], len(gym.free))
+                    if avail <= 0 or float(gym.nrng.random()) >= gym.cfg.neighbour_prob:
+                        continue
+                    f = frames[i]
+                    legal = (np.isfinite(out.logits[i - lo, :f.n_actions]) if out.logits is not None
+                             else np.ones(f.n_actions, dtype=bool))
+                    if env.cycle is not None:
+                        for b_row in env.cycle.active_bans:
+                            if 0 <= b_row < f.n_actions:
+                                legal[b_row] = False
+                    alts, ntag = select_neighbour_alternatives(
+                        f, a_list[k], legal, skip_key=gym.skip_key, shop_card_keys=gym.shop_card_keys
+                    )
+                    if not alts:
+                        continue
+                    k_fork = min(avail, len(alts))
+                    if k_fork < len(alts):
+                        picked = tuple(int(x) for x in gym.nrng.choice(alts, size=k_fork, replace=False).tolist())
+                    else:
+                        picked = tuple(alts)
+                    err = self._fork_neighbour(env, f, a_list[k], picked, ntag)
+                    if err is not None:
+                        failed.append((env, err))
+                    deferred_steps.add(i)
         # 1. send first: hosts start on their next step while the transitions are recorded. A failed
         #    send is handled after recording, exactly as if it had happened after the record (old order).
         lat = self._lat_actor
         busy = self._busy
-        failed: list[tuple[_Env, HostError]] = []
         for k, i in enumerate(live):
             env = envs[i]
+            env._pre_hist = env._pre_cyc = None
             if env.cycle is not None:
                 assert a_list[k] not in env.cycle.active_bans, "policy selected a cycle-banned action"
             env.frame = None
+            if i in deferred_steps:
+                continue
             host = env.host
             try:
                 host.send_step(a_list[k])
@@ -1734,7 +2156,7 @@ class Actor:
         if out.combat is not None:
             assert np.array_equal(out.combat if sel is None else out.combat[sel], combat), \
                 "policy and frame facts disagree on combat steps"
-        if out.logits is not None and b.kind != _SCOUTS:  # a scout's arg-max is not sampled behaviour (notes/next/p2)
+        if out.logits is not None and b.kind != _SCOUTS and live:  # a scout's arg-max is not sampled behaviour (notes/next/p2)
             greedy = out.logits.argmax(1) if sel is None else out.logits[sel].argmax(1)
             off = np.asarray(a_list, np.int64) != greedy
             n_c = int(combat.sum())
@@ -1742,30 +2164,112 @@ class Actor:
             self.counters.combat_nonargmax += int((off & combat).sum())
             self.counters.noncombat_steps += len(live) - n_c
             self.counters.noncombat_nonargmax += int((off & ~combat).sum())
+        if self._potion_explore_on and out.pot_active is not None and live:
+            pa = out.pot_active if sel is None else out.pot_active[sel]
+            n_pa = int(pa.sum())
+            if n_pa:
+                self._potion_explore_frames += n_pa
+                self._potion_explore_uses += int((pa & (verbs == int(Verb.USE_POTION))).sum())
         t_advice = 0
-        if store is not None and b.kind == _SCOUTS:  # a scout's facts only (its children's prefix), no segment
-            for i in live:
-                cycle = envs[i].cycle
-                store.add_scout_step(envs[i].env_id, facts[i] if cycle is None else
-                                     facts[i]._replace(n_actions=facts[i].n_actions - len(cycle.active_bans)))
+        if store is not None and b.kind == _SCOUTS:  # a scout's facts only (its children's prefix), + optional combat training
+            gym = cast(_Gym, self.gym)
+            train_sc = gym.cfg.train_scout_combats
+            lp_sc = (logp if sel is None else logp[sel]).tolist() if train_sc else None
+            vl_sc = (value if sel is None else value[sel]).tolist() if train_sc else None
+            bt_sc = ((out.beh_temp if sel is None else out.beh_temp[sel]).tolist()
+                     if train_sc and store.beh_temp else None)
+            if train_sc and store.beh_temp:
+                assert out.beh_temp is not None, "the store records beh_temp: the policy must report it"
+            mp_sc = ((out.max_prob if sel is None else out.max_prob[sel]).tolist()
+                     if train_sc and store.beh_max_prob else None)
+            if train_sc and store.beh_max_prob:
+                assert out.max_prob is not None, "the store records beh_max_prob: the policy must report it"
+            v_list_sc = verbs.tolist() if train_sc and self.advisor is not None else None
+            advisor = self.advisor
+            for k, i in enumerate(live):
+                env = envs[i]
+                cycle = env.cycle
+                stored_facts = facts[i] if cycle is None else \
+                    facts[i]._replace(n_actions=facts[i].n_actions - len(cycle.active_bans))
+                if train_sc and env.kid is None and env.scout:
+                    assert lp_sc is not None and vl_sc is not None
+                    fa = facts[i]
+                    if env.scout_combat_id is not None and (not fa.in_combat or fa.total_floor != env.scout_combat_floor):
+                        store.truncate_episode(env.scout_combat_id, stored_facts, vl_sc[k], b.samples[i])
+                        gym.counters.scout_combat_won += 1
+                        env.scout_combat_id = None
+                        env.scout_combat_floor = -1
+                    if fa.in_combat:
+                        job = cast(EpisodeJob, env.job)
+                        asc_ok = not gym.cfg.ascensions or job.ascension in gym.cfg.ascensions
+                        if env.scout_combat_id is None and asc_ok:
+                            cid = _SCOUT_COMBAT_ID_OFFSET + env.env_id
+                            store.fork_episode(store.fork_point(env.env_id), cid, game=False, fork_group=0)
+                            env.scout_combat_id = cid
+                            env.scout_combat_floor = fa.total_floor
+                            gym.counters.scout_combat_started += 1
+                        if env.scout_combat_id is not None:
+                            adv_rec = None
+                            jud_rec = NO_JUDGE if store.judged else None
+                            if advisor is not None:
+                                ta = time.perf_counter_ns()
+                                bans = () if cycle is None else cycle.active_bans
+                                if advisor.rules:
+                                    adv_rec = advisor.candidate(frames[i], bans, a_list[k])
+                                if advisor.habits:
+                                    assert v_list_sc is not None
+                                    jud_rec = advisor.judge(frames[i], bans, a_list[k], v_list_sc[k])
+                                t_advice += time.perf_counter_ns() - ta
+                            sc_extra: dict[str, Any] = {}
+                            if store.taste:
+                                sc_extra["taste"] = (1.0, 0.0)
+                            if bt_sc is not None:
+                                sc_extra["beh_temp"] = bt_sc[k]
+                            if mp_sc is not None:
+                                sc_extra["beh_max_prob"] = mp_sc[k]
+                            ok = store.add_step(
+                                env.scout_combat_id, stored_facts, b.samples[i], a_list[k],
+                                lp_sc[k], vl_sc[k], version, adv_rec, jud_rec, **sc_extra,
+                            )
+                            if ok:
+                                gym.counters.scout_combat_decisions += 1
+                            else:
+                                env.scout_combat_id = None
+                                env.scout_combat_floor = -1
+                store.add_scout_step(env.env_id, stored_facts)
         elif store is not None:
             add = store.add_step
             samples = b.samples
             lp, vl = (logp if sel is None else logp[sel]).tolist(), (value if sel is None else value[sel]).tolist()
             advisor = self.advisor
+            plan_advisor = (
+                self.plan_advisor
+                if (b.kind == _PLAIN and self.plans is not None and self.plans.teaching_on)
+                else None
+            )
             n_live = len(live)
             advice: list[Any] = [None] * n_live
-            judged: list[Any] = [None] * n_live
-            if advisor is not None:
+            judged: list[Any] = [NO_JUDGE] * n_live if store.judged else [None] * n_live
+            if advisor is not None or plan_advisor is not None:
                 ta = time.perf_counter_ns()
                 v_list = verbs.tolist()
+                plan_rule_offset = len(advisor.habits) if advisor is not None else 0
                 for k, i in enumerate(live):
                     cycle = envs[i].cycle
                     bans = () if cycle is None else cycle.active_bans
-                    if advisor.rules:
-                        advice[k] = advisor.candidate(frames[i], bans, a_list[k])
-                    if advisor.habits:
-                        judged[k] = advisor.judge(frames[i], bans, a_list[k], v_list[k])
+                    if advisor is not None:
+                        if advisor.rules:
+                            advice[k] = advisor.candidate(frames[i], bans, a_list[k])
+                        if advisor.habits:
+                            judged[k] = advisor.judge(frames[i], bans, a_list[k], v_list[k])
+                    if plan_advisor is not None and (judged[k] is None or judged[k][0] < 0):
+                        pid = envs[i].plan_id
+                        if pid > 0 and not (self.plan_lib is not None and self.plan_lib.is_ban_plan(pid)):
+                            sign = plan_advisor.judge(frames[i], bans, a_list[k], pid)
+                            if sign:
+                                judged[k] = (plan_rule_offset + pid - 1, sign)
+                                if self.plan_stats is not None:
+                                    self.plan_stats.record_teach(pid, sign > 0)
                 t_advice = time.perf_counter_ns() - ta
             # per-step keyword records, given exactly when the store records them (spire.taste, spire.temperature)
             extra: list[dict[str, Any]] = [{} for _ in live]
@@ -1776,6 +2280,10 @@ class Actor:
                 assert out.beh_temp is not None, "the store records beh_temp: the policy must report it"
                 for k, x in enumerate((out.beh_temp if sel is None else out.beh_temp[sel]).tolist()):
                     extra[k]["beh_temp"] = x
+            if store.beh_max_prob:
+                assert out.max_prob is not None, "the store records beh_max_prob: the policy must report it"
+                for k, x in enumerate((out.max_prob if sel is None else out.max_prob[sel]).tolist()):
+                    extra[k]["beh_max_prob"] = x
             if store.critic:  # the tower's values and the CRIT row of each step (notes/critic/contract.md 3)
                 assert out.values_c is not None and b.crit is not None, "a critic store needs the tower's values"
                 for k, i in enumerate(live):
@@ -1812,7 +2320,7 @@ class Actor:
             env.decision_kinds[fa.kind] += 1
             if env.version_first < 0:
                 env.version_first = version
-                if env.kid is None:  # a fork child keeps the first act of its game
+                if env.kid is None and (env.hc_slot is None or env.act1 < 0):  # a fork child keeps the first act of its game
                     env.act1 = int(f.glob[G.ACT_ID]) if f.glob[G.ACT_INDEX] == 0 else -1
             env.last_facts = fa
             env.last_frame = f
@@ -1831,14 +2339,46 @@ class Actor:
                     self._fail_episode(env, "lost", err)
             clock.add(_SEND, time.perf_counter_ns() - t3)
         self.counters.decisions += len(live)
+        if b.kind == _PLAIN and self._hc is not None:
+            for i in live:
+                self._hc.stats.record_decisions(envs[i].hc_source)
+        if b.kind == _PLAIN and self.plan_stats is not None:
+            for i in live:
+                env = envs[i]
+                self.plan_stats.record_step(env.plan_id)
+                if env.cycle is not None and (env.cycle.extra_bans_applied or env.cycle.extra_ban_capacity_hits):
+                    self.plan_stats.record_ban(
+                        env.plan_id,
+                        len(env.cycle.extra_bans_applied),
+                        env.cycle.extra_ban_capacity_hits,
+                    )
+        if b.kind == _PLAIN and self.random_ban_stats is not None:
+            for i in live:
+                env = envs[i]
+                if env.random_ban_cards and env.cycle is not None and (
+                    env.cycle.extra_bans_applied or env.cycle.extra_ban_capacity_hits
+                ):
+                    self.random_ban_stats.record_ban(
+                        len(env.cycle.extra_bans_applied),
+                        env.cycle.extra_ban_capacity_hits,
+                    )
+        if pivot_evals:
+            for i in pivot_evals:
+                self._complete_plan_pivot(envs[i], frames[i], facts[i], float(value[i - lo]), b.samples[i],
+                                          None if out.values_c is None else out.values_c[i - lo])
         if b.kind == _CHILDREN:
             gym = cast(_Gym, self.gym)
             gym.counters.decisions += len(live)
             gym.child_total += len(live)
+            gym.counters.neighbour_decisions += sum(1 for i in live if cast(_Kid, envs[i].kid).neighbour)
             for i in finals:
                 self._fight_won(envs[i], facts[i], float(value[i - lo]), b.samples[i],
                                 None if out.values_c is None else out.values_c[i - lo])
         elif b.kind == _SCOUTS:
+            for i in live:
+                kid = envs[i].kid
+                if kid is not None and kid.neighbour_approach:
+                    kid.approach_steps += 1
             cast(_Gym, self.gym).counters.scout_decisions += len(live)
 
     def _steer(self, b: _Batch, lo: int, live: list[int], actions: np.ndarray, logp: np.ndarray, out: PolicyOut
@@ -1856,6 +2396,36 @@ class Actor:
                                                int(actions[r]))
             if t_keep != 1.0:
                 actions[r], logp[r] = a, lp
+            rec.append((t_keep, t_add))
+        return actions, logp, rec
+
+    def _steer_plan_commit(self, b: _Batch, lo: int, live: list[int], actions: np.ndarray, logp: np.ndarray,
+                           out: PolicyOut) -> tuple[np.ndarray, np.ndarray, list[tuple[float, float]]]:
+        """Plan behaviour commitment (:meth:`PlanAdvisor.steer`) with exact ``(t_keep, t_add)`` accounting."""
+        plan_advisor = self.plan_advisor
+        plans = self.plans
+        rng = self._plan_commit_rng
+        assert (plan_advisor is not None and plans is not None and rng is not None
+                and out.logits is not None and out.logp_all is not None), \
+            "plan commit needs plan_advisor, policy scores and log-probs"
+        actions, logp = actions.copy(), logp.copy()
+        eps = plans.commit_eps
+        rec: list[tuple[float, float]] = []
+        for i in live:
+            r = i - lo
+            env = b.envs[i]
+            pid = env.plan_id
+            if pid <= 0 or (self.plan_lib is not None and self.plan_lib.is_ban_plan(pid)):
+                rec.append((1.0, 0.0))
+                continue
+            bans = () if env.cycle is None else env.cycle.active_bans
+            a, lp, t_keep, t_add, pol_prob, pol_fol = plan_advisor.steer(
+                b.frames[i], bans, out.logits[r], out.logp_all[r], int(actions[r]), pid, eps, rng
+            )
+            if t_keep != 1.0:
+                actions[r], logp[r] = a, lp
+                if self.plan_stats is not None and pol_prob is not None and pol_fol is not None:
+                    self.plan_stats.record_policy_commit(pid, pol_fol, pol_prob)
             rec.append((t_keep, t_add))
         return actions, logp, rec
 
@@ -1907,13 +2477,37 @@ class Actor:
     # ------------------------------------------------------------------ episodes
     def _start_episode(self, env: _Env) -> None:
         self._busy.discard(env.idx)
+        if env.idx >= len(self.envs):  # child slot (practice or hard-case): never draws from source directly
+            owner = env._hc_wake_owner
+            env._hc_wake_owner = -1
+            if owner >= 0:
+                p = self.envs[owner]
+                p.hc_paused_by = -1
+                self._start_episode(p)
+            return
         while not env.dead:
-            job = self.source.next_job(env.env_id)
-            env.job = job
-            if job is None:
-                return
+            env.hc_source = ""
+            env.hc_capture = None
+            env.hc_pending_snaps.clear()
+            env.hc_last_snap_floor = -1
+            env.hc_snaps_attempted = 0
+            env.hc_paused_by = -1
+            if self._hc is not None:
+                job, hc_src, launched_fork = self._hc_next_episode(env)
+                if launched_fork:
+                    return
+                env.job = job
+                if job is None:
+                    return
+                env.hc_source = hc_src
+            else:
+                job = self.source.next_job(env.env_id)
+                env.job = job
+                if job is None:
+                    return
             env.t_start = time.monotonic()
             env.decisions = env.auto_steps = 0
+            env.max_pile_all = env.max_pile_no_exhaust = 0
             env.final_hp = env.final_alive = ()
             env.seat_deaths = 0
             env.action_verbs.clear()
@@ -1928,11 +2522,44 @@ class Actor:
             env.act1 = -1
             env.last_facts = env.last_frame = env.last_combat = env.terminal = None
             env.fight = None
+            env._pre_hist = env._pre_cyc = None
+            env.scout_combat_id = None
+            env.scout_combat_floor = -1
+            env.plan_init = env.plan_id = 0
+            env.plan_pivoted = env.plan_pivot_eval = False
+            env.plan_pivot_floor = -1
+            env.plan_pivot_target = 0
+            env.random_ban_cards = frozenset()
+            env.random_ban_vec = None
+            if (self.random_ban_sampler is not None and self._random_ban_rng is not None
+                    and not env.scout and env.kid is None and env.hc_source in ("", "normal")):
+                env.random_ban_cards = self.random_ban_sampler.sample_episode(job.characters, self._random_ban_rng)
+                if env.random_ban_cards:
+                    env.random_ban_vec = pack_ban_cards(env.random_ban_cards)
+                if self.random_ban_stats is not None:
+                    self.random_ban_stats.record_episode_start(len(env.random_ban_cards))
+            hc_force_free = (
+                self._hc is not None and self._hc.cfg.free_plan_only and env.hc_source != "normal"
+            )
+            if (not hc_force_free and self.plans is not None and self.plan_lib is not None
+                    and self._plan_rng is not None and not env.scout and env.kid is None
+                    and self.plan_lib.applies_to(job.characters)):
+                rng = self._plan_rng
+                pid = 0 if float(rng.random()) < self.plans.p_free else self.plan_lib.sample_plan(rng)
+                env.plan_init = env.plan_id = pid
+                if self.plans.p_pivot > 0.0 and (pid > 0 or self.plans.pivot_from_free):
+                    can_pivot = self.plan_lib.k >= (2 if pid > 0 else 1)
+                    if can_pivot and float(rng.random()) < self.plans.p_pivot:
+                        env.plan_pivot_floor = int(rng.integers(self.plans.pivot_floor_min,
+                                                                self.plans.pivot_floor_max + 1))
+                        env.plan_pivot_target = self.plan_lib.sample_plan(rng, exclude=pid)
             if self.store is not None:
                 self.store.begin_episode(env.env_id, job.characters, job.ascension,
                                          -1 if job.seed is None else seed_to_wire(job.seed), scout=env.scout)
             if self.taste is not None and not env.scout:
                 self.taste.begin(env.env_id, job.characters)
+            if self.gym is not None and self.gym.explorer is not None and env.scout:
+                self.gym.explorer.begin(env.env_id, job.characters)
             self.counters.episodes_started += 1
             try:
                 env.host.send_reset(job.reset_cmd(self.cfg.reset_flags, self.cfg.max_episode_decisions))
@@ -1960,20 +2587,71 @@ class Actor:
             return
         if store_reason is not None and self.store is not None and self.store.in_episode(env.env_id):
             self.store.abort_episode(env.env_id, store_reason)
+        if env.scout_combat_id is not None:
+            if self.store is not None and self.store.in_episode(env.scout_combat_id):
+                self.store.abort_episode(env.scout_combat_id, store_reason or "aborted")
+                if self.gym is not None:
+                    self.gym.counters.scout_combat_aborted += 1
+            env.scout_combat_id = None
+            env.scout_combat_floor = -1
         if env.frame is not None:
             if env in self.ready:
                 self.ready.remove(env)
             env.frame = None  # a launched batch skips it (identity check in _finish)
         if env.fork is not None and env.kid is None:  # the parent of a FORK in flight
             self._fork_drop(env, f"{result}: {detail}" if detail else result, count=result != "shutdown")
+        if env.hc_capture is not None:
+            self._hc_cancel_capture(env, count=result != "shutdown")
         env.fight = None  # a parent's fight not closed by its TERMINAL: the episode was lost
+        env._pre_hist = env._pre_cyc = None
+        env.plan_pivot_eval = False
+        hc_wake_owner = -1
+        if self._hc is not None and env.kid is None and not env.scout:
+            hc = self._hc
+            if env.hc_slot is not None:
+                hc.stats.record_episode(env.hc_slot.ep_source, result, fork_floor=env.hc_slot.fork_floor)
+                if result != "shutdown":
+                    hc_wake_owner = env.hc_slot.owner_idx
+            else:
+                hc.stats.record_episode(env.hc_source, result)
+                if env.hc_source == "normal" and result == "loss":
+                    admit = (not hc.cfg.free_plan_only) or (env.plan_init == 0 and env.plan_id == 0)
+                    if admit:
+                        if hc.seed_pool is not None and env.job is not None:
+                            hc.seed_pool.add(env.job, version=self.policy.version)
+                        if hc.fork_bank is not None and hc.cfg.source_probs[1] > 0.0 and env.hc_pending_snaps:
+                            self._hc_commit_pending(env)
+                        elif env.hc_pending_snaps:
+                            self._hc_discard_pending(env)
+                    elif env.hc_pending_snaps:
+                        self._hc_discard_pending(env)
+                elif (env.hc_source == "normal" and result == "win"
+                      and hc.rare_fork_bank is not None and env.hc_pending_snaps):
+                    admit = (not hc.cfg.free_plan_only) or (env.plan_init == 0 and env.plan_id == 0)
+                    if admit:
+                        self._hc_commit_rare_pending(env)
+                    else:
+                        self._hc_discard_pending(env)
+                elif env.hc_pending_snaps:
+                    self._hc_discard_pending(env)
         practice = self._kid_done(env, result) if env.kid is not None else {}
         rec = self._record(env, result, detail, practice)
+        if self.plan_stats is not None and env.kid is None and not env.scout:
+            self.plan_stats.record_episode(env.plan_id, result, pivoted=env.plan_pivoted)
+        if (self.random_ban_stats is not None and env.kid is None and not env.scout
+                and env.hc_source in ("", "normal")):
+            self.random_ban_stats.record_episode_end(bool(env.random_ban_cards), result)
         if self.taste is not None and env.kid is None and not env.scout:
             self.taste.end(env.env_id, result, rec.floor, rec.ascension, rec.bosses_won)
+        if self.gym is not None and self.gym.explorer is not None and env.kid is None and env.scout:
+            self.gym.explorer.end(env.env_id)
         env.job = None
         if env.kid is not None:  # a practice child's episode is not a game: counted by its record's gym key
             self._reap(env)
+        elif env.hc_slot is not None:
+            env._hc_wake_owner = hc_wake_owner
+            self._hc_reap_slot(env)
+            self.counters.episodes_ended += 1
         elif not env.scout:  # a scout's neither (v1.1 A.4)
             self.counters.episodes_ended += 1
         if self.on_episode is not None:
@@ -1991,13 +2669,25 @@ class Actor:
         last = env.last_frame
         term = env.terminal
         tg = term.gvals if term is not None else None
-        return EpisodeRecord(
+        rec_cls: type[EpisodeRecord] = (
+            PlannedEpisodeRecord if self.plans is not None and env.kid is None and not env.scout else EpisodeRecord
+        )
+        plan_kw = (
+            {"plan_init": env.plan_init, "plan_final": env.plan_id, "pivoted": env.plan_pivoted}
+            if rec_cls is PlannedEpisodeRecord else {}
+        )
+        hc_kw = (
+            {"ep_source": env.hc_source,
+             "fork_floor": env.hc_slot.fork_floor if env.hc_slot is not None else -1}
+            if self._hc is not None and env.kid is None and not env.scout else {}
+        )
+        return rec_cls(
             lineup=job.lineup, ascension=job.ascension, result=result,
             floor=fa.total_floor if fa is not None else 0,
             act=int(last.glob[G.ACT_INDEX]) if last is not None else 0,
             room=self._name(self._room_names, int(last.glob[G.ROOM_TYPE])) if last is not None else "",
             in_combat=bool(last is not None and last.glob[G.IN_COMBAT]), enemies=enemies,
-            decisions=env.decisions, auto_steps=env.auto_steps, seed=job.seed or "", seed_id=job.seed_id,
+            decisions=env.decisions, auto_steps=env.auto_steps, max_pile_all=env.max_pile_all, max_pile_no_exhaust=env.max_pile_no_exhaust, seed=job.seed or "", seed_id=job.seed_id,
             env=env.env_id, version_first=env.version_first, version_last=self.policy.version,
             seconds=round(time.monotonic() - env.t_start, 3), detail=detail,
             terminal_reason=tg[_G_REASON] if tg is not None else -1, abort_reason=tg[_G_ABORT] if tg is not None else 0,
@@ -2013,7 +2703,50 @@ class Actor:
             if self.removal_rule else {},
             rules={k: env.rules[k] for k in RULES_KEYS} if self.rules_mode != "mask" else {},
             gym=env.kid.fight.key if env.kid is not None else "", scout=env.scout, practice=practice or {},
+            **plan_kw, **hc_kw,
         )
+
+    def _maybe_trigger_plan_pivot(self, env: _Env, f: Frame) -> None:
+        """Schedule unbiased mid-run plan pivot evaluation when ``env`` reaches its target CARD_REWARD floor."""
+        if (env.kid is not None or env.scout or env.plan_pivoted or env.plan_pivot_floor < 0
+                or env.plan_pivot_target <= 0):
+            return
+        g = f.gvals
+        if int(g[G.KIND]) != int(Kind.CARD_REWARD) or int(g[G.TOTAL_FLOOR]) < env.plan_pivot_floor:
+            return
+        if self.store is not None and self.store.in_episode(env.env_id) and env.decisions > 0:
+            env.plan_pivot_eval = True
+        else:
+            old_plan = env.plan_id
+            env.plan_id = env.plan_pivot_target
+            env.plan_pivoted = True
+            env.plan_pivot_floor = -1
+            env.plan_pivot_target = 0
+            if self.plan_stats is not None:
+                self.plan_stats.record_pivot(old_plan, env.plan_id)
+
+    def _complete_plan_pivot(self, env: _Env, frame: Frame, fa: Facts, value_old: float, sample_old: Sample,
+                             values_c_old: np.ndarray | None) -> None:
+        """Truncate the pre-pivot trajectory with unbiased V(s_pivot, old_plan), switch to new_plan, and re-queue."""
+        assert self.store is not None and self.plans is not None and env.job is not None
+        assert env.plan_pivot_eval
+        old_plan = env.plan_id
+        new_plan = env.plan_pivot_target
+        if self.store.in_episode(env.env_id):
+            self.store.truncate_episode(env.env_id, fa, value_old, sample_old, values_c_old)
+        env.plan_id = new_plan
+        env.plan_pivoted = True
+        env.plan_pivot_eval = False
+        env.plan_pivot_floor = -1
+        env.plan_pivot_target = 0
+        if self.plan_stats is not None:
+            self.plan_stats.record_pivot(old_plan, new_plan)
+        job = env.job
+        self.store.begin_episode(env.env_id, job.characters, job.ascension,
+                                 -1 if job.seed is None else seed_to_wire(job.seed), scout=False)
+        assert env.frame is frame
+        env.t_ready = time.perf_counter_ns()
+        self.ready.append(env)
 
     @staticmethod
     def _name(names: Sequence[str], idx: int) -> str:
@@ -2053,6 +2786,14 @@ class Actor:
                 "decisions": env.decisions, "actions": list(ep.actions), "unanswered": ep.unanswered,
                 "policy_version": self.policy.version,
                 **({} if env.kid is None else env.kid.repro()),  # a fork child: ``actions`` are its own
+                **({} if env.hc_slot is None else {
+                    "hc_fork": {
+                        "fork_floor": env.hc_slot.fork_floor,
+                        "fork_step": env.hc_slot.fork_step,
+                        "snap_seed": env.hc_slot.snap_seed,
+                        "replay_seed": env.hc_slot.replay_seed,
+                    }
+                }),
             })
 
     def _retire(self, env: _Env, exc: BaseException) -> None:
@@ -2063,20 +2804,57 @@ class Actor:
         self.counters.hosts_retired += 1
 
     # ------------------------------------------------------------------ practice fights
+    def _make_fight(self, f: Frame, asc: int) -> _Fight:
+        g = f.glob
+        floor = int(g[G.TOTAL_FLOOR])
+        act = int(g[G.ACT_INDEX])
+        room = self._name(self._room_names, int(g[G.ROOM_TYPE]))
+        second = room == "Boss" and int(g[G.BOSSES_WON]) > act
+        cre = f.table(Table.CREATURES)
+        enemies = "+".join(sorted(self._name(self._monster_names, m) for m in
+                                  cre[cre[:, CreatureCol.KIND] == CreatureKind.ENEMY, CreatureCol.MODEL_ID].tolist()))
+        cls = encounter_class(act + 1, room, second)
+        key = f"{act + 1}|{room}|{enemies}" + ("|2" if second else "")
+        return _Fight(key, cls, asc, floor, frame_facts(f).hp_frac)
+
     def _practice_frame(self, env: _Env, f: Frame) -> bool:
         """A decision frame of a practice actor's env. A child: its frames before FIGHT_END are decisions of the
         forked fight; the one after it is the post-fight OBS (marked ``final``); a GAME child's frames go on to the
-        run's end (its first decision after the forked fight marks that fight won). A parent: closes its fight at the
-        first decision after it; at the first decision of a fight draws the copies and forks (True: the frame
-        waits for FORKED)."""
+        run's end (its first decision after the forked fight marks that fight won); a practice neighbour child
+        walks untrained until its next fight door, promotes into a fight-only child, and truncates on the first
+        post-fight OBS. A parent: closes its fight at the first decision after it; at the first decision of a fight
+        draws the copies and forks (True: the frame waits for FORKED)."""
         g = f.glob
         kid = env.kid
         if kid is not None:
+            if kid.neighbour_approach:
+                gym = cast(_Gym, self.gym)
+                if g[G.IN_COMBAT] == 1:
+                    job = cast(EpisodeJob, env.job)
+                    kid.fight = self._make_fight(f, job.ascension)
+                    kid.neighbour_approach = False
+                    assert self.store is not None
+                    self.store.promote_scout_to_child(env.env_id, game=False, fork_group=0)
+                    gym.counters.neighbour_fights += 1
+                    return False
+                floor = int(g[G.TOTAL_FLOOR])
+                if kid.approach_steps >= gym.cfg.neighbour_max_steps or floor > kid.approach_floor + gym.cfg.neighbour_max_floors:
+                    gym.counters.neighbour_expired += 1
+                    env.frame = None
+                    if self.store is not None and self.store.in_episode(env.env_id):
+                        self.store.drop_scout(env.env_id)
+                    self._end_episode(env, "neighbour_expired", "")
+                    return True
+                return False
             inside = g[G.IN_COMBAT] == 1 and g[G.TOTAL_FLOOR] == kid.fight.floor
             if kid.game:  # never forks (depth 1)
                 if not inside and not kid.passed:
                     kid.passed = True
                     kid.post_hp = frame_facts(f).hp_frac
+                return False
+            if kid.host_game:  # practice neighbour child (GAME_FLAGS host, fight-only training)
+                if not inside:
+                    kid.final = True
                 return False
             if kid.fight_end is None:
                 assert inside, f"child {env.env_id}: a frame outside its fight before FIGHT_END"
@@ -2096,23 +2874,22 @@ class Actor:
         if g[G.IN_COMBAT] != 1:
             return False
         job = cast(EpisodeJob, env.job)
-        act = int(g[G.ACT_INDEX])
-        room = self._name(self._room_names, int(g[G.ROOM_TYPE]))
-        second = room == "Boss" and int(g[G.BOSSES_WON]) > act
-        cre = f.table(Table.CREATURES)
-        enemies = "+".join(sorted(self._name(self._monster_names, m) for m in
-                                  cre[cre[:, CreatureCol.KIND] == CreatureKind.ENEMY, CreatureCol.MODEL_ID].tolist()))
-        cls = encounter_class(act + 1, room, second)
-        key = f"{act + 1}|{room}|{enemies}" + ("|2" if second else "")
-        fight = env.fight = _Fight(key, cls, job.ascension, floor, frame_facts(f).hp_frac)
+        fight = env.fight = self._make_fight(f, job.ascension)
         cfg = gym.cfg
         if cfg.ascensions and job.ascension not in cfg.ascensions:
             return False
-        want = gym.table.copies(gym.table.x(gym.table.s(key, cls, job.ascension), gym.ctl.g), float(gym.krng.random()))
+        if cfg.fork_classes and fight.cls not in cfg.fork_classes:
+            return False
+        x = gym.table.x(gym.table.s(fight.key, fight.cls, job.ascension), gym.ctl.g)
+        u = float(gym.krng.random())
+        if cfg.rloo_min_k > 0 and 0.0 < x < cfg.rloo_min_k:
+            want = cfg.rloo_min_k if u < (x / cfg.rloo_min_k) else 0
+        else:
+            want = gym.table.copies(x, u)
         if want == 0:
             return False
         k = min(want, cfg.per_parent - gym.alive[env.idx], len(gym.free))
-        if k <= 0:
+        if k <= 0 or (cfg.rloo_min_k > 0 and k < cfg.rloo_min_k):
             gym.counters.capped += 1
             return False
         if k < want:
@@ -2167,13 +2944,20 @@ class Actor:
         fight.k = k
         deadline = time.monotonic() + gym.cfg.accept_timeout
         seed = None if env.job.seed is None else seed_to_wire(env.job.seed)
+        rloo_on = gym.cfg.rloo_alpha > 0.0
+        by_pair = gym.cfg.rloo_by_pair
+        fg_counts: dict[int, int] = {}
         for i in range(k):  # expected before the FORK: a child may connect before FORKED arrives
             kid = self._all[gym.free.pop()]
             child = cast(ChildHost, kid.host)
             child.begin(seed, env.job.characters, env.job.ascension, f.episode_id)
             kid.job, kid.fork = env.job, fork
-            kid.kid = _Kid(fight, i, seeds[i], i // 2 if gym.cfg.paired_seeds else i, f.step_id, host.episode,
-                           env.idx, game)
+            pair = i // 2 if gym.cfg.paired_seeds else i
+            fg = fork_group_id(gym.seeds.seed, fork.tag, pair if by_pair else 0) if rloo_on else 0
+            if fg > 0:
+                fg_counts[fg] = fg_counts.get(fg, 0) + 1
+            kid.kid = _Kid(fight, i, seeds[i], pair, f.step_id, host.episode,
+                           env.idx, game, host_game=game, fork_group=fg)
             kid.dead = kid.discard = kid.scout = False
             kid.frame = kid.terminal = None
             kid.fight = None
@@ -2193,6 +2977,9 @@ class Actor:
             gym.pool.expect(fork.tag, i, kid.idx, child.generation, game)
             self._busy.add(kid.idx)
             fork.kids.append(kid)
+        if self.store.barrier is not None and fg_counts:
+            for fg, cnt in fg_counts.items():
+                self.store.barrier.register(fg, cnt)
         gym.alive[env.idx] += k
         try:
             host._send_guarded(encode_fork(f.step_id, seeds, gym.mode, fork.tag, gym.pool.path, flags))
@@ -2205,6 +2992,83 @@ class Actor:
         env.deadline = deadline
         self._busy.add(env.idx)
         return True
+
+    def _fork_neighbour(self, env: _Env, f: Frame, a_base: int, alt_actions: tuple[int, ...],
+                        ntag: str) -> HostError | None:
+        """Fork depth-1 macro 1-card neighbour children (GAME_FLAGS, MODE_RESAMPLE) from scout parent ``env`` at
+        macro decision ``f`` before sending the parent's chosen ``a_base`` (deferred to :meth:`_fork_reply`)."""
+        gym = cast(_Gym, self.gym)
+        assert env.kid is None and env.job is not None and self.store is not None
+        k = len(alt_actions)
+        assert k >= 1
+        gym.tag += 1
+        host = env.host
+        seeds = gym.seeds.fork_seeds(k, False)
+        floor = int(f.glob[G.TOTAL_FLOOR])
+        placeholder = _Fight(f"neighbour|{ntag}", "neighbour", env.job.ascension, floor, frame_facts(f).hp_frac)
+        pre_hist, pre_cyc = env._pre_hist, env._pre_cyc
+        env._pre_hist = env._pre_cyc = None
+        fork = env.fork = _Fork(
+            placeholder, f, seeds, gym.tag, time.perf_counter_ns(), env.job, self.store.fork_point(env.env_id),
+            pre_hist, pre_cyc, GAME_FLAGS, forker=cast(int, cast(HostProcess, host).pid),
+            neighbour=True, pending_step=a_base, alt_actions=alt_actions, neighbour_tag=ntag,
+        )
+        deadline = time.monotonic() + gym.cfg.accept_timeout
+        seed = None if env.job.seed is None else seed_to_wire(env.job.seed)
+        for i in range(k):
+            kid = self._all[gym.free.pop()]
+            child = cast(ChildHost, kid.host)
+            child.begin(seed, env.job.characters, env.job.ascension, f.episode_id)
+            kid.job, kid.fork = env.job, fork
+            kid.kid = _Kid(
+                placeholder, i, seeds[i], i, f.step_id, host.episode, env.idx,
+                game=False, host_game=True, neighbour=True, neighbour_approach=True,
+                forced_action=alt_actions[i], approach_floor=floor, approach_steps=0, neighbour_tag=ntag,
+            )
+            kid.dead = kid.discard = kid.scout = False
+            kid.frame = kid.terminal = None
+            kid.fight = None
+            kid._pre_hist = kid._pre_cyc = None
+            kid.final_hp, kid.final_alive, kid.act1 = env.final_hp, env.final_alive, env.act1
+            kid.last_facts, kid.last_frame, kid.last_combat = env.last_facts, env.last_frame, env.last_combat
+            kid.t_start = time.monotonic()
+            kid.decisions = kid.auto_steps = kid.seat_deaths = 0
+            kid.version_first = -1
+            kid.action_verbs.clear()
+            kid.decision_kinds.clear()
+            kid.removal.clear()
+            kid.rules.clear()
+            kid.deadline = deadline
+            gym.pool.expect(fork.tag, i, kid.idx, child.generation, True)
+            self._busy.add(kid.idx)
+            fork.kids.append(kid)
+        gym.alive[env.idx] += k
+        gym.neighbour_alive += k
+        try:
+            host._send_guarded(encode_fork(f.step_id, seeds, gym.mode, fork.tag, gym.pool.path, GAME_FLAGS))
+        except HostError as e:
+            return e
+        env.deadline = deadline
+        self._busy.add(env.idx)
+        return None
+
+    def _send_deferred_step(self, env: _Env, action: int) -> None:
+        """Send a scout parent's deferred STEP right after its macro neighbour FORK completed or was refused."""
+        host = env.host
+        try:
+            host.send_step(action)
+        except HostUnrecoverable as e:
+            self._retire(env, e)
+            return
+        except HostError as e:
+            self._fail_episode(env, "lost", e)
+            return
+        now = time.perf_counter_ns()
+        env.t_sent = now
+        self._lat_actor.append(now - env.t_ready)
+        t = host.reply_timeout()
+        env.deadline = time.monotonic() + t if t > 0 else _INF
+        self._busy.add(env.idx)
 
     def _fork_reply(self, env: _Env, item: object) -> bool:
         """An item for an env with a FORK in flight: the parent's FORKED, or ERROR and the same OBS again
@@ -2253,22 +3117,29 @@ class Actor:
                     assert child.pid in (0, fk.pids[cast(_Kid, k.kid).index]), (child.pid, fk.pids)
                     child.pid, child.forker = fk.pids[cast(_Kid, k.kid).index], fork.forker
             c = gym.counters
-            c.forks += 1
-            c.children += fk.n
-            cc = c.cls(fork.fight.cls)
-            cc["forks"] += 1
-            cc["children"] += fk.n
-            if fork.flags == GAME_FLAGS:
-                cc["game_children"] += fk.n
-            if fork.fight.asc in TOP_ASCENSIONS:
-                c.asc(fork.fight.cls, fork.fight.asc)["children"] += fk.n
-            for d in (c.keys, gym.keys):
-                d.setdefault((fork.fight.key, fork.fight.asc), [0, 0, 0, 0.0])[0] += fk.n
+            if fork.neighbour:
+                c.neighbour_forks += 1
+                c.neighbour_children += fk.n
+            else:
+                c.forks += 1
+                c.children += fk.n
+                cc = c.cls(fork.fight.cls)
+                cc["forks"] += 1
+                cc["children"] += fk.n
+                if fork.flags == GAME_FLAGS:
+                    cc["game_children"] += fk.n
+                if fork.fight.asc in TOP_ASCENSIONS:
+                    c.asc(fork.fight.cls, fork.fight.asc)["children"] += fk.n
+                for d in (c.keys, gym.keys):
+                    d.setdefault((fork.fight.key, fork.fight.asc), [0, 0, 0, 0.0])[0] += fk.n
             c.fork_ns.append(time.perf_counter_ns() - fork.t0)
             c.host_us += fk.host_us
             env.fork = None
         else:
             return False
+        if fork.pending_step >= 0:
+            self._send_deferred_step(env, fork.pending_step)
+            return True
         env.t_ready = time.perf_counter_ns()  # the held frame goes on untouched
         self.ready.append(env)
         self._busy.discard(env.idx)
@@ -2278,15 +3149,17 @@ class Actor:
         """A child arrived with its first frame ``f`` (= the parent's frame at the fork): it becomes a playing
         env. Its trackers (history, cycle ban incl. commit_select and the removal rule) are copies of the parent's
         at the fork decision; its rewards, potentials, combat ids and targets are re-derived by the store from the
-        parent's facts (RolloutStore.fork_episode)."""
+        parent's facts (RolloutStore.fork_episode / fork_scout)."""
         gym = cast(_Gym, self.gym)
         assert self.store is not None
+        kid = cast(_Kid, env.kid)
         env.fork = None
         env.history = None if fork.history is None else fork.history.fork()
         env.cycle = None if fork.cycle is None else fork.cycle.fork()
-        if gym.cfg.rloo_alpha > 0.0:
-            kid = cast(_Kid, env.kid)
-            fg = fork_group_id(gym.seeds.seed, fork.tag, kid.pair if gym.cfg.rloo_by_pair else 0)
+        if kid.neighbour_approach:
+            self.store.fork_scout(fork.track, env.env_id)
+        elif gym.cfg.rloo_alpha > 0.0:
+            fg = kid.fork_group or fork_group_id(gym.seeds.seed, fork.tag, kid.pair if gym.cfg.rloo_by_pair else 0)
             self.store.fork_episode(fork.track, env.env_id, game=fork.flags == GAME_FLAGS, fork_group=fg)
         else:
             self.store.fork_episode(fork.track, env.env_id, game=fork.flags == GAME_FLAGS)
@@ -2301,7 +3174,7 @@ class Actor:
         """A child's FIGHT_END (protocol 3.4): exactly one frame follows (TERMINAL or the post-fight OBS)."""
         kid = cast(_Kid, env.kid)
         fe = parse_fight_end(item)
-        assert not kid.game, "a GAME child sent FIGHT_END"
+        assert not kid.host_game, "a GAME-flag host child sent FIGHT_END"
         assert kid.hello is not None and kid.fight_end is None, "FIGHT_END before the first frame or twice"
         assert (fe.tag, fe.index, fe.depth, fe.episode_id) == (kid.hello.tag, kid.index, 1, kid.hello.episode_id), fe
         kid.fight_end = fe
@@ -2323,6 +3196,13 @@ class Actor:
         """A child's end: its class / key totals and the practice part of its record (spec 8). For a GAME child
         (v1.2) ``hp_lost``, fight wins and deaths are those of the forked fight; its run's end is counted apart."""
         gym, kid = cast(_Gym, self.gym), cast(_Kid, env.kid)
+        if kid.neighbour_approach:
+            if result not in ("neighbour_expired", "shutdown", "win", "loss") and result not in _CAP_RESULTS:
+                gym.counters.lost += 1
+            return {"class": "neighbour_approach", "mode": "neighbour", "tag": kid.neighbour_tag,
+                    "result": result, "fork_step": kid.fork_step, "seed": kid.seed, "index": kid.index,
+                    "pair": kid.pair, "parent_env": self.envs[kid.parent_idx].env_id,
+                    "approach_steps": kid.approach_steps}
         fight = kid.fight
         if result in ("fight_won", "win", "loss"):
             res = result
@@ -2371,11 +3251,17 @@ class Actor:
         elif res == "lost":
             c.lost += 1
         fe = kid.fight_end
-        return {"class": fight.cls, "mode": "game" if kid.game else "fight", "result": res, "hp_in": fight.hp_in,
-                "hp_lost": hp_lost,
-                "rounds": None if fe is None else [fe.round_fork, fe.round_end],
-                "fight_end": None if fe is None else fe.outcome, "fork_step": kid.fork_step, "seed": kid.seed,
-                "index": kid.index, "pair": kid.pair, "parent_env": self.envs[kid.parent_idx].env_id}
+        out: dict[str, Any] = {
+            "class": fight.cls, "mode": "neighbour" if kid.neighbour else ("game" if kid.game else "fight"),
+            "result": res, "hp_in": fight.hp_in, "hp_lost": hp_lost,
+            "rounds": None if fe is None else [fe.round_fork, fe.round_end],
+            "fight_end": None if fe is None else fe.outcome, "fork_step": kid.fork_step, "seed": kid.seed,
+            "index": kid.index, "pair": kid.pair, "parent_env": self.envs[kid.parent_idx].env_id,
+        }
+        if kid.neighbour:
+            out["tag"] = kid.neighbour_tag
+            out["approach_steps"] = kid.approach_steps
+        return out
 
     def _fork_drop(self, env: _Env, detail: str, count: bool = True) -> None:
         """Give up the FORK in flight of parent ``env`` (refused by the host, or the episode ended first):
@@ -2390,7 +3276,12 @@ class Actor:
                 self._reap(k)
         if not count:
             return
-        gym.counters.fork_failures += 1
+        if fork.neighbour:
+            gym.counters.neighbour_refused += 1
+            if fork.error == FORK_REFUSED:
+                return
+        else:
+            gym.counters.fork_failures += 1
         if self.on_error is not None:
             self.on_error({"kind": "gym_fork", "env": env.env_id, "key": fork.fight.key, "detail": detail,
                            "episode_id": fork.frame.episode_id, "step_id": fork.frame.step_id,
@@ -2400,15 +3291,20 @@ class Actor:
     def _reap(self, env: _Env) -> None:
         """Free a child slot: the connection is closed (the child exits at EOF), late items become stale."""
         gym, kid = cast(_Gym, self.gym), cast(_Kid, env.kid)
-        if env.fork is not None:  # it never arrived
+        if env.fork is not None:  # it never arrived (never entered RolloutStore.fork_episode)
             gym.pool.forget(env.fork.tag, kid.index)
             env.fork = None
+            if self.store is not None and self.store.barrier is not None and kid.fork_group > 0:
+                self.store.barrier.member_done(kid.fork_group)
         env.host.close()
         env.kid = None
         env.dead = True
         self._busy.discard(env.idx)
         gym.alive[kid.parent_idx] -= 1
         assert gym.alive[kid.parent_idx] >= 0
+        if kid.neighbour:
+            gym.neighbour_alive -= 1
+            assert gym.neighbour_alive >= 0
         gym.free.append(env.idx)
 
     def _gym_report(self, now: float) -> dict[str, Any]:
@@ -2437,12 +3333,699 @@ class Actor:
             "fork_ms": [None if x is None else x / 1e6 for x in percentiles(c.fork_ns, (50, 99))],
             "arrive_ms": [None if x is None else x / 1e6 for x in percentiles(c.arrive_ns, (50, 99))],
             "classes": c.classes, "classes_asc": c.classes_asc, "top": top}
+        if self.store.barrier is not None:
+            rep["rloo_barrier"] = self.store.barrier.as_dict()
+        if gym.cfg.neighbour_prob > 0.0:
+            rep["neighbour"] = {
+                "forks": c.neighbour_forks, "children": c.neighbour_children, "fights": c.neighbour_fights,
+                "expired": c.neighbour_expired, "refused": c.neighbour_refused, "decisions": c.neighbour_decisions,
+                "alive": gym.neighbour_alive,
+            }
+        if gym.explorer is not None:
+            rep["explorer"] = gym.explorer.take()
+            bd_sums, bd_events = gym.explorer.take_boss_doors()
+            if bd_sums["all"]["n"] > 0:
+                rep["explorer_boss_doors"] = bd_sums
+            if bd_events:
+                rep["explorer_boss_door_events"] = bd_events
+        if gym.cfg.train_scout_combats:
+            rep["scout_combats"] = {
+                "started": c.scout_combat_started,
+                "won_truncated": c.scout_combat_won,
+                "terminal": c.scout_combat_terminal,
+                "aborted": c.scout_combat_aborted,
+                "decisions": c.scout_combat_decisions,
+            }
         if now - gym.t_table >= 600.0 or self._stopping:
             gym.t_table = now
             kids = {f"{k}#{a}": v for (k, a), v in gym.keys.items()}
             rep["table"] = [{**row, "kids": kids.get(f"{row['key']}#{row['ascension']}", [0, 0, 0, 0.0])}
                             for row in table.dump()]
         return rep
+
+    # ------------------------------------------------------------------ hard-case loss replay & mid-run fork
+    def _hc_init(
+        self,
+        cfg: HardCaseConfig,
+        seed: int | Sequence[int],
+        exclude: frozenset[str] | None,
+        pool_factory: Callable[..., Any] | None,
+    ) -> None:
+        assert self.cfg.mode == "train" and self.store is not None, "hard_case requires train mode and RolloutStore"
+        raw_excl = exclude if exclude is not None else getattr(self.source, "exclude", frozenset())
+        excl = frozenset(canonical_seed(s) for s in raw_excl if s)
+        rng = np.random.default_rng(seed)
+        fork_seed_root = int(np.random.SeedSequence(
+            (*seed, 0x4843) if isinstance(seed, (tuple, list)) else (seed, 0x4843)
+        ).generate_state(1, np.uint64)[0])
+        seed_pool = LossSeedPool(cfg, exclude=excl) if cfg.uses_seeds else None
+        fork_bank = ForkSnapshotBank(cfg, exclude=excl) if cfg.uses_forks else None
+        rare_fork_bank = (
+            ForkSnapshotBank(
+                cfg,
+                exclude=excl,
+                max_size=cfg.rare_fork_bank_size,
+                max_replays=cfg.rare_fork_max_replays,
+            )
+            if cfg.uses_rare_forks else None
+        )
+        rarity_tracker = (
+            RarityTracker(window=cfg.rare_window, top_frac=cfg.rare_fork_top_frac, min_samples=cfg.rare_min_samples)
+            if cfg.uses_rare_forks else None
+        )
+        non_basic_cards = non_basic_card_ids_from_catalog(self.vocab, self._catalog) if cfg.uses_rare_forks else None
+        pool: GymPool | None = None
+        slots: list[_Env] = []
+        free: list[int] = []
+        if cfg.uses_forks:
+            assert self.gym is None, "hard_case midrun_fork/mixed cannot share an actor with practice"
+            assert self.mux is None, "hard_case midrun_fork/mixed requires the stdio transport"
+            assert not self.cfg.reset_flags & ResetFlag.ELIDE_UNCHANGED, \
+                "hard_case midrun_fork/mixed requires complete frames (no ELIDE_UNCHANGED)"
+            assert all(isinstance(e.host, HostProcess) for e in self.envs), \
+                "hard_case midrun_fork/mixed forks HostProcess instances"
+            n = len(self.envs)
+            n_slots = cfg.slot_count(n)
+            hc_base = self.cfg.hc_env_id_base or (max((e.env_id for e in self.envs), default=0) + 10000)
+            assert not {e.env_id for e in self.envs} & set(range(hc_base, hc_base + n_slots)), \
+                "hc_env_id_base overlaps host env ids"
+            sock_path = f"{cfg.socket_dir}/hc{os.getpid()}-{hc_base}.sock"
+            pool = (pool_factory(sock_path, self.q.put, backlog=max(64, n))
+                    if pool_factory is not None
+                    else GymPool(sock_path, self.q.put, backlog=max(64, n)))
+            hosts = [e.host for e in self.envs]
+            step_to = max(h.step_timeout for h in hosts)
+            exp_h = hosts[0].expected_hashes
+            slots = [
+                _Env(
+                    n + j, hc_base + j,
+                    ChildHost(pool, step_timeout=step_to, accept_timeout=cfg.accept_timeout, expected_hashes=exp_h),
+                    dead=True,
+                )
+                for j in range(n_slots)
+            ]
+            self._all = self.envs + slots
+            free = [s.idx for s in reversed(slots)]
+        self._hc = _HardCase(
+            cfg=cfg, rng=rng, seeds=SeedStream(fork_seed_root), exclude=excl,
+            seed_pool=seed_pool, fork_bank=fork_bank, rare_fork_bank=rare_fork_bank,
+            rarity_tracker=rarity_tracker, non_basic_cards=non_basic_cards,
+            pool=pool, slots=slots, free=free,
+        )
+
+    def _hc_bank_for(self, source: str) -> ForkSnapshotBank | None:
+        hc = cast(_HardCase, self._hc)
+        return hc.rare_fork_bank if source == "rare_fork" else hc.fork_bank
+
+    def _hc_prune_stale(self) -> None:
+        hc = self._hc
+        if hc is None:
+            return
+        ver = self.policy.version
+        if hc.seed_pool is not None:
+            hc.seed_pool.prune_stale(ver)
+        if hc.fork_bank is not None:
+            for slot_idx in hc.fork_bank.prune_stale(ver):
+                self._hc_reap_slot(self._all[slot_idx])
+        if hc.rare_fork_bank is not None:
+            for slot_idx in hc.rare_fork_bank.prune_stale(ver):
+                self._hc_reap_slot(self._all[slot_idx])
+
+    def _hc_next_episode(self, env: _Env) -> tuple[EpisodeJob | None, str, bool]:
+        """Choose normal fresh seed, ``hard_seed`` replay, or launch ``hard_fork`` / ``rare_fork`` replay."""
+        hc = cast(_HardCase, self._hc)
+        self._hc_prune_stale()
+        cfg = hc.cfg
+        if float(hc.rng.random()) < cfg.p_hard:
+            p_seed, p_loss_fork, p_rare_fork = cfg.source_probs
+            candidates: list[tuple[str, float]] = []
+            if p_loss_fork > 0.0 and hc.fork_bank is not None and hc.fork_bank.available_count() > 0:
+                candidates.append(("hard_fork", p_loss_fork))
+            if p_rare_fork > 0.0 and hc.rare_fork_bank is not None and hc.rare_fork_bank.available_count() > 0:
+                candidates.append(("rare_fork", p_rare_fork))
+            if p_seed > 0.0 and hc.seed_pool is not None and len(hc.seed_pool) > 0:
+                candidates.append(("hard_seed", p_seed))
+            while candidates:
+                if len(candidates) == 1:
+                    pick_i = 0
+                else:
+                    total_w = sum(w for _, w in candidates)
+                    r = float(hc.rng.random()) * total_w
+                    pick_i = len(candidates) - 1
+                    acc = 0.0
+                    for idx, (_, w) in enumerate(candidates):
+                        acc += w
+                        if r < acc:
+                            pick_i = idx
+                            break
+                src, _ = candidates.pop(pick_i)
+                if src == "hard_seed":
+                    assert hc.seed_pool is not None
+                    job = hc.seed_pool.sample(hc.rng, current_version=self.policy.version)
+                    if job is not None:
+                        return job, "hard_seed", False
+                else:
+                    if self._hc_launch_fork_replay(env, source=src):
+                        return None, "", True
+        job = self.source.next_job(env.env_id)
+        return job, ("normal" if job is not None else ""), False
+
+    def _hc_maybe_capture(self, env: _Env, f: Frame) -> bool:
+        """Capture a depth-1 mid-run snapshot on a normal parent if ``f`` qualifies. True holds ``f`` for FORKED."""
+        hc = cast(_HardCase, self._hc)
+        cfg = hc.cfg
+        if (env.hc_slot is not None or env.hc_source != "normal" or env.hc_capture is not None
+                or env.job is None or hc.pool is None or self.store is None):
+            return False
+        if cfg.free_plan_only and (env.plan_init != 0 or env.plan_id != 0):
+            return False
+        if env.job.seed and canonical_seed(env.job.seed) in hc.exclude:
+            return False
+        if env.hc_snaps_attempted >= cfg.max_snapshots_per_ep:
+            return False
+        if hc.pending_count >= cfg.max_pending_forks or not hc.free:
+            return False
+        if not is_midrun_fork_candidate(f, cfg):
+            return False
+        floor = int(f.gvals[G.TOTAL_FLOOR])
+        if env.hc_last_snap_floor >= 0 and floor < env.hc_last_snap_floor + cfg.fork_min_floor_gap:
+            return False
+        rarity_score = 0.0
+        rarity_threshold: float | None = None
+        is_rare = False
+        if hc.rarity_tracker is not None:
+            act, nb_cards, owned_relics = extract_snapshot_items(f, hc.non_basic_cards)
+            rarity_score, rarity_threshold, is_rare = hc.rarity_tracker.score_and_record_with_threshold(
+                act, nb_cards, owned_relics
+            )
+            hc.stats.record_rarity(rarity_score, rarity_threshold)
+            # When loss-fork is disabled (p_loss_fork == 0), skip forking non-rare snapshots entirely.
+            if cfg.source_probs[1] <= 0.0 and not is_rare:
+                env.hc_last_snap_floor = floor
+                return False
+        hc.tag += 1
+        tag = hc.tag
+        snap_seed = hc.seeds.fork_seeds(1, False)[0]
+        slot_env = self._all[hc.free.pop()]
+        child = cast(ChildHost, slot_env.host)
+        wire_seed = None if env.job.seed is None else seed_to_wire(env.job.seed)
+        child.begin(wire_seed, env.job.characters, env.job.ascension, f.episode_id)
+        root_pid = cast(int, cast(HostProcess, env.host).pid)
+        slot_env.hc_slot = _HcSlot(
+            state="capturing",
+            parent_idx=env.idx,
+            fork_floor=floor,
+            fork_step=f.step_id,
+            snap_seed=snap_seed,
+            replay_seed=snap_seed,
+            added_version=self.policy.version,
+            job=env.job,
+            frame=f,
+            track=self.store.fork_point(env.env_id),
+            history=None if env.history is None else env.history.fork(),
+            cycle=None if env.cycle is None else env.cycle.fork(),
+            final_hp=env.final_hp,
+            final_alive=env.final_alive,
+            act1=env.act1,
+            last_facts=env.last_facts,
+            last_frame=env.last_frame,
+            last_combat=env.last_combat,
+            plan_init=env.plan_init,
+            plan_id=env.plan_id,
+            plan_pivoted=env.plan_pivoted,
+            plan_pivot_floor=env.plan_pivot_floor,
+            plan_pivot_target=env.plan_pivot_target,
+            parent_ep=env.host.episode,
+            tag=tag,
+            expected_depth=1,
+            expected_flags=GAME_FLAGS,
+            expected_parent_pid=root_pid,
+            expected_root_pid=root_pid,
+            rarity_score=rarity_score,
+            rarity_threshold=rarity_threshold,
+            is_rare=is_rare,
+        )
+        slot_env.dead = slot_env.discard = False
+        slot_env.job = None
+        slot_env.frame = slot_env.terminal = None
+        deadline = time.monotonic() + cfg.accept_timeout
+        slot_env.deadline = deadline
+        hc.pool.expect(tag, 0, slot_env.idx, child.generation, True)
+        self._busy.add(slot_env.idx)
+        hc.pending_count += 1
+        env.hc_pending_snaps.append(slot_env.idx)
+        env.hc_capture = _HcForkOp(tag=tag, slot_idx=slot_env.idx, frame=f, snap_seed=snap_seed, forker=root_pid)
+        env.hc_snaps_attempted += 1
+        env.hc_last_snap_floor = floor
+        try:
+            cast(HostProcess, env.host)._send_guarded(
+                encode_fork(f.step_id, (snap_seed,), MODE_RESAMPLE, tag, hc.pool.path, GAME_FLAGS)
+            )
+        except HostUnrecoverable as e:
+            self._retire(env, e)
+            return True
+        except HostError as e:
+            self._fail_episode(env, "lost", e)
+            return True
+        env.deadline = deadline
+        self._busy.add(env.idx)
+        return True
+
+    def _hc_capture_reply(self, env: _Env, item: object) -> bool:
+        """Handle parent-side reply (FORKED or ERROR+OBS) for an in-flight depth-1 snapshot capture."""
+        hc = cast(_HardCase, self._hc)
+        op = cast(_HcForkOp, env.hc_capture)
+        if type(item) is not bytearray:
+            return False
+        mt = msg_type(item)
+        if op.error:
+            assert same_obs(item, op.frame.payload), "after hard_case capture ERROR the same OBS must be re-sent"
+            self._hc_cancel_capture(env, count=True)
+        elif mt == _MSG_ERROR:
+            op.error = parse_frame(item).error_code
+            env.host._count_error()
+            return True
+        elif mt == MSG_FORKED:
+            fk = parse_forked(item)
+            assert (fk.tag, fk.n, fk.mode, fk.episode_id, fk.step_id) == (
+                op.tag, 1, MODE_RESAMPLE, op.frame.episode_id, op.frame.step_id
+            ), fk
+            assert len(fk.pids) == 1 and fk.pids[0] > 0, fk.pids
+            slot_env = self._all[op.slot_idx]
+            if slot_env.hc_slot is not None and slot_env.hc_slot.tag == op.tag:
+                child = cast(ChildHost, slot_env.host)
+                assert child.pid in (0, fk.pids[0]), (child.pid, fk.pids)
+                child.pid, child.forker, child.root_pid = fk.pids[0], op.forker, op.forker
+            env.hc_capture = None
+        else:
+            return False
+        if self.plans is not None:
+            self._maybe_trigger_plan_pivot(env, op.frame)
+        env.t_ready = time.perf_counter_ns()
+        self.ready.append(env)
+        self._busy.discard(env.idx)
+        return True
+
+    def _hc_cancel_capture(self, env: _Env, *, count: bool) -> None:
+        hc = cast(_HardCase, self._hc)
+        op = env.hc_capture
+        if op is None:
+            return
+        env.hc_capture = None
+        slot_env = self._all[op.slot_idx]
+        if slot_env.hc_slot is not None and slot_env.hc_slot.tag == op.tag:
+            if op.slot_idx in env.hc_pending_snaps:
+                env.hc_pending_snaps.remove(op.slot_idx)
+            self._hc_reap_slot(slot_env)
+        if count:
+            hc.stats.fork_failures += 1
+
+    def _hc_commit_pending(self, env: _Env) -> None:
+        """Commit ready pending snapshots of a lost normal parent into ``fork_bank``; drop still-capturing ones."""
+        hc = cast(_HardCase, self._hc)
+        assert hc.fork_bank is not None
+        snaps = list(env.hc_pending_snaps)
+        env.hc_pending_snaps.clear()
+        for slot_idx in snaps:
+            slot_env = self._all[slot_idx]
+            slot = slot_env.hc_slot
+            if slot is None:
+                continue
+            if slot.state != "pending":
+                hc.stats.snapshots_discarded += 1
+                self._hc_reap_slot(slot_env)
+                continue
+            hc.pending_count = max(0, hc.pending_count - 1)
+            slot.state = "bank"
+            slot.ep_source = "hard_fork"
+            slot.added_version = self.policy.version
+            accepted, evicted = hc.fork_bank.commit(
+                slot_idx, fork_floor=slot.fork_floor, added_version=slot.added_version, seed=slot.job.seed,
+            )
+            if not accepted:
+                hc.stats.snapshots_discarded += 1
+            for ev_idx in evicted:
+                self._hc_reap_slot(self._all[ev_idx])
+
+    def _hc_commit_rare_pending(self, env: _Env) -> None:
+        """Commit qualifying top-rarity pending snapshots of a won normal parent into ``rare_fork_bank``."""
+        hc = cast(_HardCase, self._hc)
+        assert hc.rare_fork_bank is not None
+        snaps = list(env.hc_pending_snaps)
+        env.hc_pending_snaps.clear()
+        for slot_idx in snaps:
+            slot_env = self._all[slot_idx]
+            slot = slot_env.hc_slot
+            if slot is None:
+                continue
+            if slot.state != "pending" or not slot.is_rare:
+                hc.stats.snapshots_discarded += 1
+                self._hc_reap_slot(slot_env)
+                continue
+            hc.pending_count = max(0, hc.pending_count - 1)
+            slot.state = "bank"
+            slot.ep_source = "rare_fork"
+            slot.added_version = self.policy.version
+            accepted, evicted = hc.rare_fork_bank.commit(
+                slot_idx, fork_floor=slot.fork_floor, added_version=slot.added_version, seed=slot.job.seed,
+            )
+            if not accepted:
+                hc.stats.snapshots_discarded += 1
+            for ev_idx in evicted:
+                self._hc_reap_slot(self._all[ev_idx])
+
+    def _hc_discard_pending(self, env: _Env) -> None:
+        """Discard all uncommitted mid-run snapshots of a won/aborted/failed parent immediately."""
+        hc = cast(_HardCase, self._hc)
+        snaps = list(env.hc_pending_snaps)
+        env.hc_pending_snaps.clear()
+        for slot_idx in snaps:
+            slot_env = self._all[slot_idx]
+            if slot_env.hc_slot is not None:
+                hc.stats.snapshots_discarded += 1
+                self._hc_reap_slot(slot_env)
+
+    def _hc_launch_fork_replay(self, owner_env: _Env, *, source: str = "hard_fork") -> bool:
+        """Sample a banked mid-run snapshot and launch a ``hard_fork`` or ``rare_fork`` replay replacing ``owner_env``."""
+        hc = cast(_HardCase, self._hc)
+        bank = self._hc_bank_for(source)
+        assert bank is not None and hc.pool is not None
+        entry, is_final, stale = bank.sample(hc.rng, current_version=self.policy.version)
+        for s_idx in stale:
+            self._hc_reap_slot(self._all[s_idx])
+        if entry is None:
+            return False
+        snap_env = self._all[entry.slot_idx]
+        snap_slot = cast(_HcSlot, snap_env.hc_slot)
+        assert snap_slot is not None and snap_slot.state == "bank" and snap_slot.ep_source == source
+        if is_final or not hc.free:
+            if not is_final:
+                bank.remove(snap_env.idx)
+            snap_slot.state = "playing"
+            snap_slot.owner_idx = owner_env.idx
+            owner_env.hc_paused_by = snap_env.idx
+            self._hc_begin_playing(snap_env, snap_slot.frame)
+            return True
+        # Non-final replay: spawn a depth-2 child via nested CmdFork with FLAG_GAME (NO FLAG_DIE_WITH_PARENT)
+        kid_env = self._all[hc.free.pop()]
+        kid_child = cast(ChildHost, kid_env.host)
+        snap_child = cast(ChildHost, snap_env.host)
+        hc.tag += 1
+        tag = hc.tag
+        replay_seed = hc.seeds.fork_seeds(1, False)[0] if hc.cfg.fork_fresh_rng else snap_slot.snap_seed
+        wire_seed = None if snap_slot.job.seed is None else seed_to_wire(snap_slot.job.seed)
+        kid_child.begin(wire_seed, snap_slot.job.characters, snap_slot.job.ascension, snap_slot.frame.episode_id)
+        kid_env.hc_slot = _HcSlot(
+            state="spawning",
+            parent_idx=snap_slot.parent_idx,
+            fork_floor=snap_slot.fork_floor,
+            fork_step=snap_slot.fork_step,
+            snap_seed=snap_slot.snap_seed,
+            replay_seed=replay_seed,
+            added_version=snap_slot.added_version,
+            job=snap_slot.job,
+            frame=snap_slot.frame,
+            track=snap_slot.track,
+            history=None if snap_slot.history is None else snap_slot.history.fork(),
+            cycle=None if snap_slot.cycle is None else snap_slot.cycle.fork(),
+            final_hp=snap_slot.final_hp,
+            final_alive=snap_slot.final_alive,
+            act1=snap_slot.act1,
+            last_facts=snap_slot.last_facts,
+            last_frame=snap_slot.last_frame,
+            last_combat=snap_slot.last_combat,
+            plan_init=snap_slot.plan_init,
+            plan_id=snap_slot.plan_id,
+            plan_pivoted=snap_slot.plan_pivoted,
+            plan_pivot_floor=snap_slot.plan_pivot_floor,
+            plan_pivot_target=snap_slot.plan_pivot_target,
+            parent_ep=snap_slot.parent_ep,
+            tag=tag,
+            expected_depth=2,
+            expected_flags=FLAG_GAME,
+            expected_parent_pid=snap_child.pid,
+            expected_root_pid=snap_child.root_pid,
+            owner_idx=owner_env.idx,
+            source_slot_idx=snap_env.idx,
+            ep_source=source,
+            rarity_score=snap_slot.rarity_score,
+            rarity_threshold=snap_slot.rarity_threshold,
+            is_rare=snap_slot.is_rare,
+        )
+        kid_env.dead = kid_env.discard = False
+        kid_env.job = None
+        kid_env.frame = kid_env.terminal = None
+        deadline = time.monotonic() + hc.cfg.accept_timeout
+        kid_env.deadline = deadline
+        hc.pool.expect(tag, 0, kid_env.idx, kid_child.generation, True)
+        self._busy.add(kid_env.idx)
+        snap_slot.forking_kid_idx = kid_env.idx
+        snap_slot.forking_tag = tag
+        snap_slot.forking_error = 0
+        bank.set_forking(snap_env.idx, True)
+        snap_env.deadline = deadline
+        self._busy.add(snap_env.idx)
+        owner_env.hc_paused_by = kid_env.idx
+        try:
+            snap_child._send(encode_fork(snap_slot.frame.step_id, (replay_seed,), MODE_RESAMPLE, tag,
+                                         hc.pool.path, FLAG_GAME))
+        except HostError:
+            hc.stats.fork_failures += 1
+            owner_env.hc_paused_by = -1
+            self._hc_reap_slot(kid_env)
+            bank.remove(snap_env.idx)
+            self._hc_reap_slot(snap_env)
+            return False
+        return True
+
+    def _hc_begin_playing(self, kid_env: _Env, first_frame: Frame) -> None:
+        """Promote an arrived/banked hard-case child slot into a live trained ``hard_fork`` or ``rare_fork`` episode."""
+        assert self.store is not None
+        slot = cast(_HcSlot, kid_env.hc_slot)
+        kid_env.hc_source = slot.ep_source
+        kid_env.job = slot.job
+        kid_env.dead = kid_env.discard = kid_env.scout = False
+        kid_env.terminal = None
+        kid_env.fight = None
+        kid_env._pre_hist = kid_env._pre_cyc = None
+        kid_env.scout_combat_id = None
+        kid_env.scout_combat_floor = -1
+        kid_env.history = None if slot.history is None else slot.history.fork()
+        kid_env.cycle = None if slot.cycle is None else slot.cycle.fork()
+        kid_env.final_hp, kid_env.final_alive, kid_env.act1 = slot.final_hp, slot.final_alive, slot.act1
+        kid_env.last_facts, kid_env.last_frame, kid_env.last_combat = slot.last_facts, slot.last_frame, slot.last_combat
+        if self._hc is not None and self._hc.cfg.free_plan_only:
+            kid_env.plan_init = kid_env.plan_id = 0
+            kid_env.plan_pivoted = False
+            kid_env.plan_pivot_floor = -1
+            kid_env.plan_pivot_target = 0
+        else:
+            kid_env.plan_init, kid_env.plan_id, kid_env.plan_pivoted = slot.plan_init, slot.plan_id, slot.plan_pivoted
+            kid_env.plan_pivot_floor, kid_env.plan_pivot_target = slot.plan_pivot_floor, slot.plan_pivot_target
+        kid_env.plan_pivot_eval = False
+        kid_env.t_start = time.monotonic()
+        kid_env.decisions = kid_env.auto_steps = kid_env.seat_deaths = 0
+        kid_env.version_first = -1
+        kid_env.action_verbs.clear()
+        kid_env.decision_kinds.clear()
+        kid_env.removal.clear()
+        kid_env.rules.clear()
+        self.store.fork_episode(slot.track, kid_env.env_id, game=True, use_main_stats=True)
+        if self.taste is not None:
+            self.taste.begin(kid_env.env_id, slot.job.characters)
+        self.counters.episodes_started += 1
+        kid_env.frame = first_frame
+        kid_env.t_ready = time.perf_counter_ns()
+        if self.plans is not None:
+            self._maybe_trigger_plan_pivot(kid_env, first_frame)
+        self.ready.append(kid_env)
+        self._busy.discard(kid_env.idx)
+
+    def _hc_slot_item(self, env: _Env, item: object) -> None:
+        """Process routed pool items for non-playing hard-case slots (capturing / pending / bank / spawning)."""
+        hc = cast(_HardCase, self._hc)
+        slot = cast(_HcSlot, env.hc_slot)
+        child = cast(ChildHost, env.host)
+        if slot.state in ("capturing", "spawning"):
+            if type(item) is Arrival:
+                h = cast(Arrival, item).hello
+                assert slot.hello is None and (h.tag, h.index, h.mode, h.depth, h.flags) == (
+                    slot.tag, 0, MODE_RESAMPLE, slot.expected_depth, slot.expected_flags
+                ), h
+                assert (h.episode_id, h.step_id) == (slot.frame.episode_id, slot.frame.step_id), h
+                assert h.seed == slot.replay_seed, (h.seed, slot.replay_seed)
+                assert child.pid in (0, h.pid) and child.forker in (0, h.parent_pid), (h, child.pid, child.forker)
+                assert h.parent_pid == slot.expected_parent_pid and h.root_pid == slot.expected_root_pid, h
+                slot.hello = h
+                child.pid, child.forker, child.root_pid = h.pid, h.parent_pid, h.root_pid
+                child.conn = cast(Arrival, item).conn
+                return
+            if type(item) is bytes and slot.hello is not None:
+                assert same_obs(item, slot.frame.payload), \
+                    f"hard_case child {slot.hello.pid}: first frame differs from snapshot"
+                first_f = child.first(item)
+                if slot.state == "capturing":
+                    slot.state = "pending"
+                    slot.frame = first_f
+                    env.deadline = _INF
+                    self._busy.discard(env.idx)
+                    hc.stats.snapshots_captured += 1
+                else:
+                    slot.state = "playing"
+                    self._hc_begin_playing(env, first_f)
+                return
+            # Transport failure / premature EOF before arrival completed
+            hc.stats.fork_failures += 1
+            if slot.state == "capturing":
+                parent = self.envs[slot.parent_idx]
+                if env.idx in parent.hc_pending_snaps:
+                    parent.hc_pending_snaps.remove(env.idx)
+                self._hc_reap_slot(env)
+            else:
+                owner_idx = slot.owner_idx
+                self._hc_reap_slot(env)
+                if owner_idx >= 0 and self.envs[owner_idx].hc_paused_by == env.idx:
+                    owner = self.envs[owner_idx]
+                    owner.hc_paused_by = -1
+                    self._start_episode(owner)
+            return
+
+        if slot.state == "pending":
+            # Parked uncommitted snapshot died unexpectedly
+            hc.stats.fork_failures += 1
+            parent = self.envs[slot.parent_idx]
+            if env.idx in parent.hc_pending_snaps:
+                parent.hc_pending_snaps.remove(env.idx)
+            self._hc_reap_slot(env)
+            return
+
+        # slot.state == "bank"
+        bank = self._hc_bank_for(slot.ep_source)
+        assert bank is not None
+        if slot.forking_kid_idx >= 0 and type(item) is bytes:
+            mt = msg_type(item)
+            if slot.forking_error:
+                assert same_obs(item, slot.frame.payload), \
+                    "after nested hard_case FORK ERROR the same OBS must be re-sent"
+                hc.stats.fork_failures += 1
+                kid_idx = slot.forking_kid_idx
+                slot.forking_error = 0
+                slot.forking_kid_idx = -1
+                slot.forking_tag = 0
+                bank.set_forking(env.idx, False)
+                env.deadline = _INF
+                self._busy.discard(env.idx)
+                self._hc_abort_spawning_kid(kid_idx)
+                return
+            if mt == _MSG_ERROR:
+                slot.forking_error = parse_frame(item).error_code
+                env.host._count_error()
+                return
+            if mt == MSG_FORKED:
+                fk = parse_forked(item)
+                assert (fk.tag, fk.n, fk.mode, fk.episode_id, fk.step_id) == (
+                    slot.forking_tag, 1, MODE_RESAMPLE, slot.frame.episode_id, slot.frame.step_id
+                ), fk
+                assert len(fk.pids) == 1 and fk.pids[0] > 0, fk.pids
+                kid_env = self._all[slot.forking_kid_idx]
+                if kid_env.hc_slot is not None and kid_env.hc_slot.tag == slot.forking_tag:
+                    kid_child = cast(ChildHost, kid_env.host)
+                    assert kid_child.pid in (0, fk.pids[0]), (kid_child.pid, fk.pids)
+                    kid_child.pid, kid_child.forker, kid_child.root_pid = fk.pids[0], child.pid, child.root_pid
+                slot.forking_kid_idx = -1
+                slot.forking_tag = 0
+                slot.forking_error = 0
+                bank.set_forking(env.idx, False)
+                env.deadline = _INF
+                self._busy.discard(env.idx)
+                return
+        # Banked parked snapshot died (EOF or unexpected message)
+        hc.stats.fork_failures += 1
+        kid_idx = slot.forking_kid_idx
+        bank.remove(env.idx)
+        self._hc_reap_slot(env)
+        if kid_idx >= 0:
+            self._hc_abort_spawning_kid(kid_idx)
+
+    def _hc_abort_spawning_kid(self, kid_idx: int) -> None:
+        kid_env = self._all[kid_idx]
+        if kid_env.hc_slot is None or kid_env.hc_slot.state != "spawning":
+            return
+        owner_idx = kid_env.hc_slot.owner_idx
+        self._hc_reap_slot(kid_env)
+        if owner_idx >= 0 and self.envs[owner_idx].hc_paused_by == kid_idx:
+            owner = self.envs[owner_idx]
+            owner.hc_paused_by = -1
+            self._start_episode(owner)
+
+    def _hc_timeout_slot(self, env: _Env) -> None:
+        """Handle accept/fork timeout for a non-playing hard-case child slot."""
+        hc = cast(_HardCase, self._hc)
+        slot = cast(_HcSlot, env.hc_slot)
+        try:
+            env.host.expire()
+        except HostError:
+            pass
+        hc.stats.fork_failures += 1
+        if slot.state == "capturing":
+            parent = self.envs[slot.parent_idx]
+            if env.idx in parent.hc_pending_snaps:
+                parent.hc_pending_snaps.remove(env.idx)
+            self._hc_reap_slot(env)
+        elif slot.state == "spawning":
+            owner_idx = slot.owner_idx
+            self._hc_reap_slot(env)
+            if owner_idx >= 0 and self.envs[owner_idx].hc_paused_by == env.idx:
+                owner = self.envs[owner_idx]
+                owner.hc_paused_by = -1
+                self._start_episode(owner)
+        elif slot.state == "bank":
+            bank = self._hc_bank_for(slot.ep_source)
+            assert bank is not None
+            kid_idx = slot.forking_kid_idx
+            bank.remove(env.idx)
+            self._hc_reap_slot(env)
+            if kid_idx >= 0:
+                self._hc_abort_spawning_kid(kid_idx)
+        else:
+            self._hc_reap_slot(env)
+
+    def _hc_reap_slot(self, env: _Env) -> None:
+        """Close a hard-case child slot cleanly and return it to ``hc.free``."""
+        hc = cast(_HardCase, self._hc)
+        slot = env.hc_slot
+        if slot is None:
+            return
+        if slot.state in ("capturing", "spawning") and slot.hello is None and hc.pool is not None:
+            hc.pool.forget(slot.tag, 0)
+        if slot.state in ("capturing", "pending"):
+            hc.pending_count = max(0, hc.pending_count - 1)
+        env.host.close()
+        env.hc_slot = None
+        env.hc_source = ""
+        env.dead = True
+        env.discard = False
+        env.frame = None
+        env.deadline = _INF
+        self._busy.discard(env.idx)
+        hc.free.append(env.idx)
+
+    def _hc_shutdown(self) -> None:
+        hc = self._hc
+        if hc is None:
+            return
+        if hc.fork_bank is not None:
+            for slot_idx in hc.fork_bank.drain_all():
+                self._hc_reap_slot(self._all[slot_idx])
+        if hc.rare_fork_bank is not None:
+            for slot_idx in hc.rare_fork_bank.drain_all():
+                self._hc_reap_slot(self._all[slot_idx])
+        for env in hc.slots:
+            if env.hc_slot is not None:
+                self._hc_reap_slot(env)
+        hc.pending_count = 0
+        if hc.pool is not None:
+            hc.pool.close()
 
     # ------------------------------------------------------------------ periodic work
     def _housekeeping(self) -> None:
@@ -2451,6 +4034,9 @@ class Actor:
             self._t_deadline = now + self.cfg.deadline_interval
             for idx in [i for i in self._busy if now > self._all[i].deadline]:
                 env = self._all[idx]
+                if env.hc_slot is not None and env.hc_slot.state != "playing":
+                    self._hc_timeout_slot(env)
+                    continue
                 try:
                     env.host.expire()
                 except HostUnrecoverable as e:
@@ -2460,8 +4046,12 @@ class Actor:
                     self._fail_episode(env, "lost", e)
         if self.policy.refresh():
             self.counters.weight_loads += 1
+            if self._hc is not None:
+                self._hc_prune_stale()
         if self.gym is not None:
             self.gym.ctl.tick(now, self.gym.child_total, self.counters.decisions)
+        if self.store is not None and self.store.barrier is not None:
+            self.store.barrier.flush_expired(now)
         if now - self._t_report >= self.cfg.report_interval:
             self._report(now)
 
@@ -2510,6 +4100,8 @@ class Actor:
         }
         if self.taste is not None:
             rep["taste"] = self.taste.take()
+        if self.plan_stats is not None:
+            rep["plans"] = self.plan_stats.take()
         if self.rules_mode != "mask":
             rep["rules"] = {k: self.rules_counts[k] for k in RULES_KEYS}
             self.rules_counts.clear()
@@ -2518,6 +4110,20 @@ class Actor:
         if self.critic:  # CRIT of the trained frames (notes/critic/contract.md 4.4): rows seen / kept / truncated
             rep["critic"] = {k: self.critic_counts[k] for k in CRITIC_KEYS}
             self.critic_counts.clear()
+        if self._potion_explore_on:
+            rep["potion_explore"] = {"frames": self._potion_explore_frames, "uses": self._potion_explore_uses}
+            self._potion_explore_frames = 0
+            self._potion_explore_uses = 0
+        if self.random_ban_stats is not None:
+            rep["random_ban"] = self.random_ban_stats.take()
+        if self._hc is not None:
+            hc = self._hc
+            rep["hard_case"] = hc.stats.take(
+                seed_pool=hc.seed_pool,
+                fork_bank=hc.fork_bank,
+                rare_fork_bank=hc.rare_fork_bank,
+                pending_forks=hc.pending_count,
+            )
         self._throttled_ns = 0
         if emit and self.on_report is not None:
             self.on_report(rep)
@@ -2528,9 +4134,13 @@ class Actor:
         for env in self._all:
             if env.job is not None:
                 self._end_episode(env, "shutdown", "actor stopped", store_reason="shutdown")
+        if self.store is not None and self.store.barrier is not None:
+            self.store.barrier.flush_all()
         self.ready = []
         if self.gym is not None:
             self.gym.pool.close()
+        if self._hc is not None:
+            self._hc_shutdown()
         self._stopping = True
         if self.on_report is not None:
             self._report(time.monotonic())
@@ -2554,16 +4164,17 @@ def terminal_result_name(result: int, reason: int) -> str:
 
 _MSG_TERMINAL, _RES_LOSS, _DECISION_CAP = int(MsgType.TERMINAL), int(Result.LOSS), int(TerminalReason.DECISION_CAP)
 _S_PILES = [int(SeatCol.HAND_COUNT), int(SeatCol.DRAW_COUNT), int(SeatCol.DISCARD_COUNT), int(SeatCol.EXHAUST_COUNT)]
+_S_PILES_NO_EXHAUST = [int(SeatCol.HAND_COUNT), int(SeatCol.DRAW_COUNT), int(SeatCol.DISCARD_COUNT)]
 _S_SEAT, _S_VISIBLE = int(SeatCol.SEAT), int(SeatCol.PRIVATE_VISIBLE)
 _C_ZONE, _C_SEAT, _C_COUNT, _Z_PLAY = int(CardCol.ZONE), int(CardCol.SEAT), int(CardCol.COUNT), int(Zone.PLAY)
 
 
-def seat_pile_totals(frame: Frame) -> np.ndarray:
-    """Per SEATS row: the cards of that seat's own combat piles, HAND + DRAW + DISCARD + EXHAUST counts of its row
-    plus its PLAY rows of CARDS; -1 for a seat whose private piles the frame hides (a teammate in SEAT view)."""
+def seat_pile_totals(frame: Frame, *, include_exhaust: bool = True) -> np.ndarray:
+    """Per SEATS row: combat pile card counts (+ PLAY rows); optionally excludes EXHAUST_COUNT."""
     seats = frame.table(Table.SEATS)
     assert (seats[:, _S_SEAT] == np.arange(len(seats))).all(), "SEATS rows in seat order"
-    tot = seats[:, _S_PILES].sum(1, dtype=np.int64)
+    cols = _S_PILES if include_exhaust else _S_PILES_NO_EXHAUST
+    tot = seats[:, cols].sum(1, dtype=np.int64)
     cards = frame.table(Table.CARDS)
     play = cards[cards[:, _C_ZONE] == _Z_PLAY]
     np.add.at(tot, play[:, _C_SEAT], play[:, _C_COUNT])

@@ -62,7 +62,12 @@ from .actor import (
     validate_distribution,
 )
 from .advice import Advisor, parse_advice
+from .practice_config import ConstructedConfig
+from .unreleased import ConstructedActor
+from .distributions import DEFAULT_POTION_EXPLORATION_ROOMS, resolve_room_ids
+from .boss_doors import BOSS_DOOR_STAGES, BOSS_DOOR_SUM_KEYS, summarize_boss_doors
 from .gym import ASC_FIELDS, CLASS_FIELDS, GAME_CLASS_FIELDS, PracticeConfig
+from .hard_case import HardCaseAggregator, HardCaseConfig
 from .host import Host, HostConfig, HostProcess, real_host_spec
 from .inputs2_migration import KEYS as INPUTS2_KEYS, config_before
 from .ipc import Conn, RingSpec, ShmRing, take_ring_stats
@@ -86,19 +91,22 @@ from .metrics import (
 from .critic import CriticConfig, carries_hidden, training_reset_flags
 from .model import PRESETS, ModelConfig, SpireNet, model_config_dict
 from .pipes import new_mux
+from .plans import PlanLibrary, merge_plan_reports
+from .random_ban import RandomBanConfig, merge_random_ban_reports
 from .replica import normalize_replica_devices
 from .rewards import RewardConfig, RoomIds
-from .rollout import RolloutConfig, RolloutStore, Segment, SegmentRing
+from .rollout import RolloutConfig, RolloutStore, Segment, SegmentRing, SiblingBarrier
 from .schema import RESET_FLAGS_DEFAULT, Kind, ResetFlag
 from .synth import FakeHostConfig
 from .sysutil import apply_placement, cuda_blocking_sync, gc_policy, set_gpu_priority
 from .tokenize import Tokenizer, TokenizerConfig
 from .taste import Taste, TasteStats, load_table
+from .tactical_mech import require_localization_tables
 from .removal import CLASSES as REMOVAL_CLASSES, load_rule
 from .vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
 
 REPO = Path(__file__).resolve().parents[2]
-FAKE_HOST_SCRIPT = REPO / "py" / "scripts" / "fake_spirehost.py"
+FAKE_HOST_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "fake_spirehost.py"
 PANEL_DIR = REPO / "eval" / "panels"
 
 
@@ -141,10 +149,21 @@ class ModelSection:
     value_sigma: float = 0.05
     char_experts: int = 0  # p12: character-routed FFN experts per block (0 = off)
     char_expert_ff: int = 0
+    relic_mech: bool = False  # zero-gated auto-parsed relic mechanism & trigger-state encoder
+    class_mech: bool = False  # zero-gated class/card/var/potion mechanism encoder
+    tactical_mech: bool = False  # direct zero-init PowerMech + Forecast + Map DAG DP + Shop/Event encoder
+    plan_slots: int = 0  # plan-conditioned policy embedding slots (0 = off, omitted from config_dict)
+    structured_obs: bool = False  # zero-init AoE var binding + FORECAST candidate grouping + Table 20 STRUCT_REF
+    random_ban_input: bool = False  # zero-init per-episode random-ban card-set conditioning (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
         config = dataclasses.replace(config, seat_symmetry=True) if self.seat_symmetry else config
+        config = dataclasses.replace(config, relic_mech=True) if self.relic_mech else config
+        config = dataclasses.replace(config, class_mech=True) if self.class_mech else config
+        config = dataclasses.replace(config, tactical_mech=True) if self.tactical_mech else config
+        config = dataclasses.replace(config, structured_obs=True) if self.structured_obs else config
+        config = dataclasses.replace(config, random_ban_input=True) if self.random_ban_input else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -159,6 +178,10 @@ class ModelSection:
             assert self.override is None or self.override.char_experts == 0, \
                 "model.char_experts and model.override.char_experts: set one"
             config = dataclasses.replace(config, char_experts=self.char_experts, char_expert_ff=self.char_expert_ff)
+        if self.plan_slots != 0:
+            assert self.override is None or getattr(self.override, "plan_slots", 0) == 0, \
+                "model.plan_slots and model.override.plan_slots: set one"
+            config = dataclasses.replace(config, plan_slots=self.plan_slots)
         return config
 
 
@@ -178,6 +201,7 @@ class ActorSection:
     reset_flags: int = int(RESET_FLAGS_DEFAULT)
     max_episode_decisions: int = 0  # per seat; RESET word 14 receives this times n_seats (0 = host default)
     pile_cap: int = 0  # cards in one seat's combat piles that end the episode as "pile_cap" (ActorConfig; 0 = off)
+    pile_cap_exclude_exhaust: bool = False  # S53: count hand+draw+discard(+play) only, excluding exhaust pile
     priority: str = ""  # actor process priority class ("" = inherit; spire.sysutil.PRIORITY_CLASSES)
     cpus: str = ""  # actor CPU affinity ("" = any, "p" = performance cores, "0,1", spire.sysutil.parse_cpus)
     gpu_priority: str = ""  # WDDM GPU scheduling priority class of the actor process ("" = default "normal")
@@ -229,6 +253,8 @@ class LearnerSection:
     confident_keep: float = 1.0
     confident_tau: float = 0.95
     confident_exempt_kinds: tuple[int, ...] = ()  # p12: Kind ints always kept regardless of confident_keep
+    confident_policy_only: bool = False  # keep all rows for value/aux losses; subsample only policy terms
+    confident_unbiased_mode: Literal["off", "ipw_value", "state_only"] = "off"  # unbiased confident filter switch
 
     def __post_init__(self) -> None:
         devs = normalize_replica_devices(self.replica_device)
@@ -302,6 +328,13 @@ class TrainConfig:
     # copies of their games at the first decision of every fight (by measured difficulty); off with actors = 0.
     # Practice hosts: practice.host_config (a --search server of the dist of hosts.real_config), stdio transport
     practice: PracticeConfig = field(default_factory=PracticeConfig)
+    # constructed door-fight practice (spire.constructed, notes/next/fool-80-1123.md §6.5 / §6.6): the last
+    # constructed.actors actor slots run in-process Rust Cut #51 harvesters + CLONE_WITH_DECK sibling fights.
+    constructed: ConstructedConfig = field(default_factory=ConstructedConfig)
+    # hard-case loss replay & mid-run loss-fork (spire.hard_case, notes/next/review-1125.md §17): default OFF.
+    hard_case: HardCaseConfig = field(default_factory=HardCaseConfig)
+    # per-episode random card ban (spire.random_ban): default OFF (omitted from config_dict).
+    random_ban: RandomBanConfig = field(default_factory=RandomBanConfig)
     # live sampling weights: the supervisor re-reads this JSON file ({"lineups": [[name, w], ...], "ascensions":
     # [[asc, w], ...]}; relative paths are inside the run directory) every sampling_poll_s, validates it, logs the
     # change and publishes it to the actors (sampling.active.json); an invalid file is rejected and logged
@@ -323,6 +356,12 @@ class TrainConfig:
     # one-time critic migration (notes/critic/contract.md 5): adds the tower to a checkpoint without it; cleared in the
     # persisted resume config, and config.json has no such key (tree p4's)
     migrate_critic: bool = False
+    # one-time plan-conditioning migration: adds zero-init plan embedding weights; cleared in persisted resume config
+    migrate_plan: bool = False
+    # one-time structured_obs migration: adds zero-init AoE/FORECAST/STRUCT_REF weights; cleared in persisted resume config
+    migrate_structured_obs: bool = False
+    # one-time random-ban-input migration: adds zero-init ban_cond_proj weights; cleared in persisted resume config
+    migrate_random_ban_input: bool = False
 
     @property
     def run_dir(self) -> Path:
@@ -365,11 +404,16 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
     cfg = build(TrainConfig, raw)
     check_forecast_flags(cfg)
     check_practice(cfg)
+    check_constructed(cfg)
     check_critic(cfg)
     check_pipeline(cfg)
     check_dual(cfg)
     check_acting(cfg)
     check_confident(cfg)
+    check_plans(cfg)
+    check_hard_case(cfg)
+    check_random_ban(cfg)
+    check_potion_exploration(cfg)
     return cfg
 
 
@@ -381,17 +425,16 @@ def _card(name: str) -> int | None:
 
 def check_dual(cfg: TrainConfig) -> None:
     """``learner.replica_device`` (notes/next/dual-spec.md) is for the plain production configuration of the main line
-    (fast path, CUDA graphs, compile, any rules mode, inputs v2a, the pipelined prepare): it refuses, one message each,
-    what it was not built for and any replica card that duplicates another or collides with another part of the run."""
+    (fast path, CUDA graphs, compile, any rules mode, inputs v2a, kickstart, the pipelined prepare): it refuses, one
+    message each, what it was not built for and any replica card that duplicates another or collides with another part
+    of the run."""
     rds = normalize_replica_devices(cfg.learner.replica_device)
     if not rds:
         return
     p, ls = cfg.ppo, cfg.learner
-    assert not p.kickstart.on, "learner.replica_device refuses an active kickstart (ppo.kickstart.on)"
     assert p.critic is None and cfg.model.config().critic is None, \
         "learner.replica_device refuses the critic (ppo.critic / model.critic)"
     assert not p.taste.on, "learner.replica_device refuses ppo.taste.on"
-    assert not p.advice, "learner.replica_device refuses ppo.advice (advice and habit rules)"
     assert not p.recompute_values, "learner.replica_device refuses ppo.recompute_values"
     assert not p.decoupled_clip_anchor, "learner.replica_device refuses ppo.decoupled_clip_anchor"
     assert not p.normalize_returns, "learner.replica_device refuses ppo.normalize_returns"
@@ -445,6 +488,15 @@ def check_confident(cfg: TrainConfig) -> None:
     ls = cfg.learner
     assert 0.0 < ls.confident_keep <= 1.0, f"learner.confident_keep {ls.confident_keep}: 0 < keep <= 1"
     assert 0.0 < ls.confident_tau <= 1.0, f"learner.confident_tau {ls.confident_tau}: 0 < tau <= 1"
+    assert isinstance(ls.confident_policy_only, bool), \
+        f"learner.confident_policy_only {ls.confident_policy_only!r}: bool"
+    assert ls.confident_unbiased_mode in ("off", "ipw_value", "state_only"), (
+        f"learner.confident_unbiased_mode {ls.confident_unbiased_mode!r}: 'off', 'ipw_value' or 'state_only'"
+    )
+    assert not (ls.confident_policy_only and ls.confident_unbiased_mode == "ipw_value"), (
+        "learner.confident_policy_only keeps all value/aux rows; incompatible with "
+        "learner.confident_unbiased_mode='ipw_value'"
+    )
     max_kind = max(int(k) for k in Kind)
     for k in ls.confident_exempt_kinds:
         assert isinstance(k, int) and not isinstance(k, bool) and 0 <= k <= max_kind, \
@@ -456,6 +508,18 @@ def check_confident(cfg: TrainConfig) -> None:
     assert not p.recompute_values, "learner.confident_keep < 1 refuses ppo.recompute_values"
     assert p.critic is None and cfg.model.config().critic is None, \
         "learner.confident_keep < 1 refuses the critic (ppo.critic / model.critic)"
+
+
+def check_potion_exploration(cfg: TrainConfig, vocab: Vocab | None = None) -> tuple[int, ...]:
+    """Validate ``ppo.potion_exploration`` and resolve ``ppo.potion_exploration_rooms`` via vocab ``enum:RoomType``."""
+    p = cfg.ppo
+    if p.potion_exploration == 0.0 and p.potion_exploration_rooms == DEFAULT_POTION_EXPLORATION_ROOMS:
+        return ()
+    if p.potion_exploration > 0.0:
+        assert cfg.actor.temperature == 1.0, "ppo.potion_exploration > 0 requires actor.temperature = 1.0"
+    if vocab is None:
+        vocab, _ = load_vocab(cfg)
+    return resolve_room_ids(vocab, p.potion_exploration_rooms)
 
 
 def check_pipeline(cfg: TrainConfig) -> None:
@@ -470,7 +534,6 @@ def check_pipeline(cfg: TrainConfig) -> None:
     assert not p.normalize_returns, "learner.pipeline_prepare refuses ppo.normalize_returns"
     assert not p.kickstart.on, "learner.pipeline_prepare refuses an active kickstart (ppo.kickstart.on)"
     assert not p.taste.on, "learner.pipeline_prepare refuses ppo.taste.on"
-    assert not p.advice, "learner.pipeline_prepare refuses ppo.advice (advice and habit offsets)"
     assert cfg.learner.fast, "learner.pipeline_prepare refuses the slow path (learner.fast false)"
     assert cfg.learner.device != "cpu", "learner.pipeline_prepare refuses the slow path (learner.device cpu)"
     assert cfg.topology == "processes", f"learner.pipeline_prepare refuses topology {cfg.topology!r}"
@@ -499,31 +562,69 @@ def check_critic(cfg: TrainConfig) -> None:
 def check_practice(cfg: TrainConfig) -> None:
     """Start-up asserts of practice fights (spec 2.2, 2.3 (c), 6.7): the identity of a child's numbers needs the
     per-fight GAE (macro_micro) and the post-fight sample; stdio transport, complete first frames; the practice
-    hosts are the fork-capable launch spec of the same dist (same vocab / catalog files) as hosts.real_config."""
+    hosts are the fork-capable launch spec sharing the same vocab / catalog hashes as hosts.real_config."""
     pr = cfg.practice
     if not pr.enabled:
         assert pr.rloo_alpha == 0.0 and not pr.rloo_by_pair, \
             "practice.rloo_alpha / rloo_by_pair need practice.actors > 0"
+        assert not pr.fork_classes and pr.rloo_min_k == 0 and not pr.rloo_sibling_barrier, \
+            "practice.fork_classes / rloo_min_k / rloo_sibling_barrier need practice.actors > 0"
+        assert not pr.explorer.on and pr.neighbour_prob == 0.0 and not pr.train_scout_combats, \
+            "practice.explorer / neighbour_prob / train_scout_combats need practice.actors > 0"
         return
     assert cfg.ppo.gae.macro_micro, "practice requires ppo.gae.macro_micro"
+    assert not (pr.train_scout_combats and cfg.ppo.critic is not None), \
+        "practice.train_scout_combats is not supported with ppo.critic"
     # notes/next/p2: the teacher's games are not forked in this version
     assert not (cfg.ppo.kickstart.on and cfg.ppo.kickstart.phase == 0), "practice is refused in kickstart phase 0"
     assert cfg.rollout.keep_bootstrap_sample, "practice requires rollout.keep_bootstrap_sample"
     assert cfg.hosts.transport == "stdio", "practice requires the stdio host transport"
     assert not cfg.actor.reset_flags & int(ResetFlag.ELIDE_UNCHANGED), "practice requires complete frames"
     pr.q_target(cfg.actor.actors)  # asserts 1 <= practice.actors <= actor.actors and 0.2 <= q_a <= 0.6
-    # v1.2 B: a GAME child meets CARD_REWARD decisions; steering them is not specified
-    assert not pr.game_classes or not cfg.ppo.taste.on, "practice.game_classes needs a run without taste"
     if cfg.hosts.real:
         assert pr.host_config, "practice.host_config: the fork-capable launch spec of hosts.real_config's dist"
         a, b = real_host_spec(cfg.hosts.real_config or None), real_host_spec(pr.host_config)
         dist = lambda spec: {str(Path(c).parent) for c in spec.command if c.endswith(".dll")}  # noqa: E731
-        assert dist(a) == dist(b) and len(dist(a)) == 1, f"practice.host_config: another dist {dist(a)} {dist(b)}"
-        assert (a.vocab, a.catalog) == (b.vocab, b.catalog), "practice.host_config: another vocab / catalog"
+        assert len(dist(a)) == 1 and len(dist(b)) == 1, f"practice.host_config: invalid dist {dist(a)} {dist(b)}"
+        if dist(a) != dist(b) or (a.vocab, a.catalog) != (b.vocab, b.catalog):
+            va, vb = Vocab.load(a.vocab), Vocab.load(b.vocab)
+            ca, cb = Catalog.load(a.catalog, va), Catalog.load(b.catalog, vb)
+            assert (va.hash, ca.hash) == (vb.hash, cb.hash), "practice.host_config: another vocab / catalog"
         assert "--search" in b.command and "--search" not in a.command, "practice hosts fork, plain hosts do not"
         assert "--allow-debug-options" not in b.command, "practice hosts never allow EXACT"
     else:
         assert not pr.host_config, "practice.host_config is a real-host launch spec"
+
+
+def check_constructed(cfg: TrainConfig) -> None:
+    """Start-up asserts for constructed door-fight practice (spire.constructed, §6.5 / §6.6 / §10)."""
+    con = cfg.constructed
+    if not con.enabled:
+        return
+    assert bool(con.native_so) != bool(con.host_config), (
+        "constructed: set exactly one of constructed.native_so (Cut #51) or constructed.host_config (C# --search)"
+    )
+    if con.host_config:
+        b = real_host_spec(con.host_config)
+        assert "--search" in b.command, "constructed.host_config must be a --search host launch spec"
+        assert "--allow-debug-options" not in b.command, "constructed.host_config never allows --allow-debug-options"
+        if cfg.hosts.real:
+            a = real_host_spec(cfg.hosts.real_config or None)
+            if (a.vocab, a.catalog) != (b.vocab, b.catalog):
+                va, vb = Vocab.load(a.vocab), Vocab.load(b.vocab)
+                ca, cb = Catalog.load(a.catalog, va), Catalog.load(b.catalog, vb)
+                assert (va.hash, ca.hash) == (vb.hash, cb.hash), "constructed.host_config: another vocab / catalog"
+    assert cfg.ppo.gae.macro_micro, "constructed practice requires ppo.gae.macro_micro"
+    assert cfg.rollout.keep_bootstrap_sample, "constructed practice requires rollout.keep_bootstrap_sample"
+    assert cfg.ppo.critic is None and cfg.model.config().critic is None, \
+        "constructed practice is not supported with ppo.critic / model.critic"
+    assert not (cfg.ppo.kickstart.on and cfg.ppo.kickstart.phase == 0), \
+        "constructed practice is refused in kickstart phase 0"
+    assert not cfg.actor.reset_flags & int(ResetFlag.ELIDE_UNCHANGED), \
+        "constructed practice requires complete frames (no ELIDE_UNCHANGED)"
+    total_special = con.actors + (cfg.practice.actors if cfg.practice.enabled else 0)
+    assert total_special <= cfg.actor.actors, \
+        f"practice.actors ({cfg.practice.actors}) + constructed.actors ({con.actors}) > actor.actors ({cfg.actor.actors})"
 
 
 def check_forecast_flags(cfg: TrainConfig) -> None:
@@ -544,6 +645,90 @@ def check_forecast_flags(cfg: TrainConfig) -> None:
         "actor.reset_flags bit 2 (MAP_IN_COMBAT) needs tokenizer.map_tokens != 'frame'"
     assert bool(cfg.actor.reset_flags & int(ResetFlag.KNOWN_DRAW_POSITIONS)) == cfg.tokenizer.known_draw_positions, \
         "actor.reset_flags must include 2048 (KNOWN_DRAW_POSITIONS) iff tokenizer.known_draw_positions"
+    assert cfg.tokenizer.structured_obs or not (cfg.actor.reset_flags & int(ResetFlag.STRUCTURED_REFS)), \
+        "actor.reset_flags bit 12 (STRUCTURED_REFS) requires tokenizer.structured_obs = true"
+    assert not cfg.model.config().structured_obs or cfg.tokenizer.structured_obs, \
+        "model.structured_obs requires tokenizer.structured_obs = true"
+
+
+def check_plans(cfg: TrainConfig, vocab: Vocab | None = None, catalog: Catalog | None = None) -> PlanLibrary | None:
+    """Start-up asserts for plan-conditioned training (spire.plans): plan_slots >= K,
+    rollout.keep_bootstrap_sample=True (pivot truncation), external JSON loads cleanly, and
+    n_habit_rules + K <= 127 (int8 advice_rule limit)."""
+    pl = cfg.ppo.plans
+    plan_slots = getattr(cfg.model.config(), "plan_slots", cfg.model.plan_slots)
+    if not pl.on:
+        assert not cfg.migrate_plan or plan_slots > 0, "--migrate-plan requires model.plan_slots > 0"
+        return None
+    assert cfg.rollout.keep_bootstrap_sample, "ppo.plans requires rollout.keep_bootstrap_sample = true"
+    if vocab is None:
+        vocab, catalog = load_vocab(cfg)
+    lib = PlanLibrary.load(pl.file, vocab, catalog)
+    pure_fixed_ban = (
+        lib.has_ban_plans and all(p.mode == "ban" for p in lib.plans)
+        and pl.p_free == 0.0 and pl.p_pivot == 0.0 and not pl.teaching_on and not pl.commit_on
+    )
+    if not pure_fixed_ban:
+        assert plan_slots >= lib.k, f"model.plan_slots ({plan_slots}) < plans count K ({lib.k})"
+    if lib.has_ban_plans:
+        assert cfg.tokenizer.cycle_ban, "ban plans require tokenizer.cycle_ban = true"
+    _, habits = parse_advice(cfg.ppo.advice)
+    assert len(habits) + lib.k <= 127, \
+        f"habit rules ({len(habits)}) + plans ({lib.k}) exceed int8 advice_rule limit (127)"
+    return lib
+
+
+def check_hard_case(cfg: TrainConfig) -> None:
+    """Start-up asserts for hard-case loss replay & mid-run loss-fork (:mod:`spire.hard_case`)."""
+    hc = cfg.hard_case
+    if not hc.on:
+        return
+    if hc.uses_seeds:
+        assert cfg.episodes.seeds != "host", \
+            "hard_case seed_replay/mixed requires episodes.seeds != 'host' so seeds are known in Python"
+    if hc.uses_forks:
+        assert not cfg.practice.enabled, "hard_case midrun_fork/mixed cannot be combined with practice.enabled"
+        assert not (cfg.ppo.kickstart.on and cfg.ppo.kickstart.phase == 0), \
+            "hard_case midrun_fork/mixed is refused in kickstart phase 0"
+        assert cfg.hosts.transport == "stdio", "hard_case midrun_fork/mixed requires the stdio host transport"
+        assert not cfg.actor.reset_flags & int(ResetFlag.ELIDE_UNCHANGED), \
+            "hard_case midrun_fork/mixed requires complete frames (no ELIDE_UNCHANGED)"
+        if cfg.hosts.real:
+            assert hc.fork_actors <= cfg.actor.actors, (
+                f"hard_case.fork_actors ({hc.fork_actors}) > actor.actors ({cfg.actor.actors})"
+            )
+            if hc.fork_actors > 0:
+                assert not cfg.constructed.enabled, "hard_case.fork_actors > 0 cannot combine with constructed.enabled"
+                assert hc.host_config, (
+                    "hard_case.fork_actors > 0 requires hard_case.host_config (--search) separate from plain hosts.real_config"
+                )
+            spec_path = hc.host_config or cfg.hosts.real_config or None
+            b = real_host_spec(spec_path)
+            assert "--search" in b.command, \
+                "hard_case midrun_fork/mixed requires a --search host launch spec (hard_case.host_config or hosts.real_config)"
+            assert "--allow-debug-options" not in b.command, \
+                "hard_case hosts never allow --allow-debug-options"
+            if hc.host_config:
+                a = real_host_spec(cfg.hosts.real_config or None)
+                if (a.vocab, a.catalog) != (b.vocab, b.catalog):
+                    va, vb = Vocab.load(a.vocab), Vocab.load(b.vocab)
+                    ca, cb = Catalog.load(a.catalog, va), Catalog.load(b.catalog, vb)
+                    assert (va.hash, ca.hash) == (vb.hash, cb.hash), "hard_case.host_config: another vocab / catalog"
+            if cfg.ppo.critic is not None:
+                assert "--training-hidden" in b.command, \
+                    "a critic run's hard_case host spec must include --training-hidden"
+        else:
+            assert not hc.host_config, "hard_case.host_config is a real-host launch spec"
+
+
+def check_random_ban(cfg: TrainConfig) -> None:
+    """Start-up asserts for per-episode random card ban (:mod:`spire.random_ban`)."""
+    assert not cfg.migrate_random_ban_input or cfg.model.config().random_ban_input, (
+        "--migrate-random-ban-input requires model.random_ban_input = true"
+    )
+    if not cfg.random_ban.on:
+        return
+    assert cfg.tokenizer.cycle_ban, "random_ban requires tokenizer.cycle_ban = true"
 
 
 
@@ -552,10 +737,58 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
         del d["practice"]
     else:
-        if cfg.practice.rloo_alpha == 0.0:
+        pr = cfg.practice
+        if pr.rloo_alpha == 0.0:
             del d["practice"]["rloo_alpha"]
-        if not cfg.practice.rloo_by_pair:
+        if not pr.rloo_by_pair:
             del d["practice"]["rloo_by_pair"]
+        if not pr.fork_classes:
+            del d["practice"]["fork_classes"]
+        if pr.rloo_min_k == 0:
+            del d["practice"]["rloo_min_k"]
+        if not pr.rloo_sibling_barrier:
+            del d["practice"]["rloo_sibling_barrier"]
+        if pr.rloo_barrier_timeout_s == 30.0:
+            del d["practice"]["rloo_barrier_timeout_s"]
+        if not pr.explorer.on and pr.explorer == PracticeConfig().explorer:
+            del d["practice"]["explorer"]
+        for k, v in (("neighbour_prob", 0.0), ("neighbour_k", 1), ("neighbour_max_floors", 3),
+                     ("neighbour_max_steps", 40), ("neighbour_slot_cap", 0.35), ("train_scout_combats", False)):
+            if getattr(pr, k) == v:
+                del d["practice"][k]
+    if not cfg.constructed.enabled:
+        del d["constructed"]
+    else:
+        if not cfg.constructed.host_config:
+            del d["constructed"]["host_config"]
+        if cfg.constructed.socket_dir == "/tmp/spire-cdeck":
+            del d["constructed"]["socket_dir"]
+    if not cfg.hard_case.on:
+        del d["hard_case"]
+    else:
+        hc = cfg.hard_case
+        if not hc.free_plan_only:
+            del d["hard_case"]["free_plan_only"]
+        if hc.loss_fork_prob < 0.0:
+            del d["hard_case"]["loss_fork_prob"]
+        if not hc.uses_rare_forks:
+            for k in (
+                "rare_fork_prob",
+                "rare_fork_top_frac",
+                "rare_fork_bank_size",
+                "rare_fork_max_replays",
+                "rare_window",
+                "rare_min_samples",
+            ):
+                del d["hard_case"][k]
+        elif hc.rare_fork_max_replays is None:
+            del d["hard_case"]["rare_fork_max_replays"]
+        if hc.fork_actors == 0:
+            del d["hard_case"]["fork_actors"]
+        if hc.fork_actor_p_hard < 0.0:
+            del d["hard_case"]["fork_actor_p_hard"]
+    if not cfg.random_ban.on:
+        del d["random_ban"]
     if cfg.model.critic is None:  # a run without the critic has the config.json of tree p4
         del d["model"]["critic"]
     if cfg.model.value_bins == 0:
@@ -564,6 +797,18 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     if cfg.model.char_experts == 0:
         for k in ("char_experts", "char_expert_ff"):
             del d["model"][k]
+    if not cfg.model.relic_mech:
+        del d["model"]["relic_mech"]
+    if not cfg.model.class_mech:
+        del d["model"]["class_mech"]
+    if not cfg.model.tactical_mech:
+        del d["model"]["tactical_mech"]
+    if cfg.model.plan_slots == 0:
+        del d["model"]["plan_slots"]
+    if not cfg.model.structured_obs:
+        del d["model"]["structured_obs"]
+    if not cfg.model.random_ban_input:
+        del d["model"]["random_ban_input"]
     if cfg.model.override is not None:
         if cfg.model.override.critic is None:
             del d["model"]["override"]["critic"]
@@ -573,10 +818,42 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         if cfg.model.override.char_experts == 0:
             for k in ("char_experts", "char_expert_ff"):
                 del d["model"]["override"][k]
+        if not cfg.model.override.relic_mech:
+            del d["model"]["override"]["relic_mech"]
+        if not cfg.model.override.class_mech:
+            del d["model"]["override"]["class_mech"]
+        if not cfg.model.override.tactical_mech:
+            del d["model"]["override"]["tactical_mech"]
+        if getattr(cfg.model.override, "plan_slots", 0) == 0 and "plan_slots" in d["model"]["override"]:
+            del d["model"]["override"]["plan_slots"]
+        if not getattr(cfg.model.override, "structured_obs", False) and "structured_obs" in d["model"]["override"]:
+            del d["model"]["override"]["structured_obs"]
+        if not getattr(cfg.model.override, "random_ban_input", False) and "random_ban_input" in d["model"]["override"]:
+            del d["model"]["override"]["random_ban_input"]
+    if not cfg.tokenizer.mask_dominated_potion_discard:
+        del d["tokenizer"]["mask_dominated_potion_discard"]
+    if not cfg.tokenizer.mask_reward_relic_before_card:
+        del d["tokenizer"]["mask_reward_relic_before_card"]
+    if not cfg.tokenizer.known_draw_positions:
+        del d["tokenizer"]["known_draw_positions"]
+    if not cfg.tokenizer.structured_obs:
+        del d["tokenizer"]["structured_obs"]
+    if not cfg.actor.pile_cap_exclude_exhaust:
+        del d["actor"]["pile_cap_exclude_exhaust"]
+    if not cfg.ppo.exclude_discard_potion_uniform:
+        del d["ppo"]["exclude_discard_potion_uniform"]
     if cfg.ppo.critic is None:  # likewise ppo.critic and the critic migration flag
         del d["ppo"]["critic"]
     if not cfg.migrate_critic:
         del d["migrate_critic"]
+    if not cfg.migrate_plan:
+        del d["migrate_plan"]
+    if not cfg.migrate_structured_obs:
+        del d["migrate_structured_obs"]
+    if not cfg.migrate_random_ban_input:
+        del d["migrate_random_ban_input"]
+    if not cfg.ppo.plans.on:
+        del d["ppo"]["plans"]
     if not cfg.learner.pipeline_prepare:  # a run without the pipelined prepare has the config.json of tree p5
         del d["learner"]["pipeline_prepare"]
     if not cfg.learner.replica_device:  # a run on one learner card has the config.json of tree p7b
@@ -589,12 +866,20 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["learner"]["confident_tau"]
     if not cfg.learner.confident_exempt_kinds:
         del d["learner"]["confident_exempt_kinds"]
+    if not cfg.learner.confident_policy_only:
+        del d["learner"]["confident_policy_only"]
+    if cfg.learner.confident_unbiased_mode == "off":
+        del d["learner"]["confident_unbiased_mode"]
     if cfg.ppo.kickstart.floor == 0.0:  # a kickstart without a floor has the config.json of tree p6
         del d["ppo"]["kickstart"]["floor"]
     if cfg.ppo.shaping_end_scale == 1.0:
         del d["ppo"]["shaping_end_scale"]
     if cfg.ppo.shaping_fade_updates == 0:
         del d["ppo"]["shaping_fade_updates"]
+    if cfg.ppo.potion_exploration == 0.0:
+        del d["ppo"]["potion_exploration"]
+    if cfg.ppo.potion_exploration_rooms == DEFAULT_POTION_EXPLORATION_ROOMS:
+        del d["ppo"]["potion_exploration_rooms"]
     for k, v in _EXIT_CONFIG_DEFAULTS:
         if d["ppo"].get(k) == v:
             del d["ppo"][k]
@@ -602,6 +887,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
 
 
 GYM_ENV_ID_BASE = 1 << 20  # env ids of the practice child slots start here (hosts' envs: slot * envs_per_actor + i)
+HC_ENV_ID_BASE = 1 << 22  # env ids of hard-case midrun_fork child slots start here
+CONSTRUCTED_ENV_ID_BASE = 1 << 24  # env ids of constructed door-fight practice slots start here
 
 
 def gym_seed(cfg: TrainConfig, slot: int, incarnation: int) -> int:
@@ -614,21 +901,30 @@ def gym_seed(cfg: TrainConfig, slot: int, incarnation: int) -> int:
 
 @dataclass(frozen=True)
 class ActorLayout:
-    """What actor slot ``slot`` runs (spec 5): its host section and host count; for a practice actor (the last
-    ``practice.actors`` slots) the practice config, the children's target share and the child slots."""
+    """What actor slot ``slot`` runs (spec 5): its host section and host count; for a practice actor
+    the practice config, the children's target share and the child slots; for a constructed actor (the last
+    ``constructed.actors`` slots) ``n_hosts = 0`` and ``constructed = cfg.constructed``."""
 
     hosts: HostSection
     n_hosts: int
     practice: PracticeConfig | None = None
     q_a: float = 0.0
     children: int = 0
+    constructed: ConstructedConfig | None = None
 
 
 def actor_layout(cfg: TrainConfig, slot: int) -> ActorLayout:
-    pr, n = cfg.practice, cfg.actor.actors
+    pr, con, n = cfg.practice, cfg.constructed, cfg.actor.actors
     E = cfg.hosts.envs_per_actor
-    if not pr.enabled or slot < n - pr.actors:
-        return ActorLayout(cfg.hosts, E)
+    nc = con.actors if con.enabled else 0
+    if nc and slot >= n - nc:
+        return ActorLayout(cfg.hosts, 0, constructed=con)
+    np_ = pr.actors if pr.enabled else 0
+    if not np_ or slot < n - nc - np_:
+        slot_hc = cfg.hard_case.for_actor(slot, n) if cfg.hard_case.on else cfg.hard_case
+        sec = (dataclasses.replace(cfg.hosts, real_config=slot_hc.host_config)
+               if (slot_hc.uses_forks and cfg.hosts.real and slot_hc.host_config) else cfg.hosts)
+        return ActorLayout(sec, E)
     sec = dataclasses.replace(cfg.hosts, real_config=pr.host_config) if cfg.hosts.real else cfg.hosts
     return ActorLayout(sec, pr.parent_envs(E, n), pr, pr.q_target(n), pr.children_cap(E, n))
 
@@ -848,9 +1144,11 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
                        weights=FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
                        seed=(cfg.seed << 16) + (slot << 8) + incarnation,
                        high_priority=cfg.topology == "threads", exploration_by_kind=cfg.ppo.exploration_by_kind,
-                       exploration_choice_uniform=cfg.ppo.exploration_choice_uniform, compile_model=a.compile,
+                       exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
+                       exclude_discard_potion_uniform=cfg.ppo.exclude_discard_potion_uniform, compile_model=a.compile,
                        frozen=frozen, combat_temperature=cfg.ppo.combat_temperature,
-                       critic=cfg.ppo.critic is not None)
+                       critic=cfg.ppo.critic is not None, potion_exploration=cfg.ppo.potion_exploration,
+                       potion_exploration_rooms=cfg.ppo.potion_exploration_rooms)
 
 
 def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tuple[RingSpec, Conn] | SegmentRing,
@@ -858,7 +1156,9 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
     """One actor: E hosts, GPU inference, rollout recording -> learner (shm ring or shared ring)."""
     cfg = build(TrainConfig, cfg_d)
     check_practice(cfg)
+    check_constructed(cfg)
     check_critic(cfg)
+    check_hard_case(cfg)
     torch.set_num_threads(1)  # intra-op worker spinning slows the single-threaded loop by ~40% (measured)
     a = cfg.actor
     gcp = gc_policy() if cfg.topology == "processes" else None  # settled at the 200th inference round
@@ -867,14 +1167,15 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
         placed["gpu_priority"] = set_gpu_priority(a.gpu_priority)
     run_dir = cfg.run_dir
     vocab, catalog = load_vocab(cfg)
+    check_potion_exploration(cfg, vocab)
     tok = Tokenizer(vocab, cfg.tokenizer)
     # the critic tower (notes/critic/contract.md 1.2, 3): this training actor alone sets RESET bit 10, on hosts
     # made with training_hidden, and its tokenizer accepts (and never reads) the hidden table
     critic = cfg.ppo.critic is not None
-    reset_flags = a.reset_flags
+    reset_flags = a.reset_flags | (int(ResetFlag.STRUCTURED_REFS) if cfg.tokenizer.structured_obs else 0)
     if critic:
         assert cfg.ppo.critic is not None and cfg.model.config().critic is not None
-        reset_flags = training_reset_flags(a.reset_flags)
+        reset_flags = training_reset_flags(reset_flags)
         tok.allow_hidden = True
     device = select_device(a.devices[slot % len(a.devices)] if a.devices else a.device)
     torch.manual_seed(cfg.seed * 7919 + slot)
@@ -897,33 +1198,42 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                 put(seg)
         E = cfg.hosts.envs_per_actor
         lay = actor_layout(cfg, slot)
-        hosts = make_hosts(lay.hosts, lay.n_hosts, seed=(cfg.seed * 100 + slot) * 100 + incarnation,
-                           log_dir=run_dir / "host-logs", name=f"a{slot}",
-                           expected_hashes=(vocab.hash, catalog.hash if catalog is not None else 0)
-                           if cfg.hosts.real else None, training_hidden=critic)
         old_advice, habit_advice = parse_advice(cfg.ppo.advice)
+        plan_lib = check_plans(cfg, vocab, catalog) if cfg.ppo.plans.on else None
+        plan_teach_on = cfg.ppo.plans.teaching_on
+        if lay.constructed is not None and plan_teach_on and not habit_advice:
+            # ConstructedActor runs plan-free; pad neutral judged arrays so build_batch stays uniform across actors.
+            raw_sink = sink
+
+            def sink(seg: Segment) -> None:
+                if seg.advice_rule is None:
+                    seg.advice_rule = np.full(len(seg), -1, np.int8)
+                    seg.advice_sign = np.zeros(len(seg), np.int8)
+                raw_sink(seg)
         crit_cfg = cfg.model.config().critic
+        barrier: SiblingBarrier | None = None
+        if lay.practice is not None and lay.practice.rloo_sibling_barrier:
+            barrier = SiblingBarrier(sink, max_wait_s=lay.practice.rloo_barrier_timeout_s)
+        elif lay.constructed is not None and lay.constructed.rloo_sibling_barrier:
+            barrier = SiblingBarrier(sink, max_wait_s=lay.constructed.rloo_barrier_timeout_s)
+        store_judged = bool(habit_advice) if lay.constructed is not None else (bool(habit_advice) or plan_teach_on)
         store = RolloutStore(sink, RoomIds.from_vocab(vocab), config=cfg.rollout,
                              rewards=dataclasses.replace(cfg.rewards, gamma=cfg.ppo.gae.gamma),
-                             advice=bool(old_advice), judged=bool(habit_advice), taste=cfg.ppo.taste.on,
-                             beh_temp=True, critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
-                             record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0)
-        # its own generator (the policy's random stream stays the one of a run without taste)
-        # the taste hash key: with the env id and the env's episode count it names every episode of the run uniquely
-        taste = (Taste(cfg.ppo.taste, vocab, (cfg.ppo.taste.seed, cfg.seed, cfg.run_start, slot, incarnation))
-                 if cfg.ppo.taste.on else None)
+                             advice=bool(old_advice), judged=store_judged,
+                             taste=cfg.ppo.taste.on or cfg.ppo.plans.commit_on,
+                             beh_temp=True,
+                             beh_max_prob=(cfg.learner.confident_keep < 1.0
+                                           and cfg.learner.confident_unbiased_mode == "state_only"),
+                             critic_k=crit_cfg.draw_k if critic and crit_cfg is not None else 0,
+                             record_prog=cfg.ppo.shaping_fade_updates > 0 and cfg.ppo.shaping_end_scale != 1.0,
+                             barrier=barrier)
         # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
         # start (py-review 5.6)
+        excluded_seeds = panel_seeds() | eval_panel_seeds(cfg)
         sampler = EpisodeSampler(cfg.episodes, vocab, seed=(cfg.seed, slot, incarnation, cfg.run_start),
-                                 exclude=panel_seeds() | eval_panel_seeds(cfg),
+                                 exclude=excluded_seeds,
                                  weights_file=run_dir / "sampling.active.json",
                                  poll_s=min(10.0, cfg.sampling_poll_s))
-        acfg = ActorConfig(mode="train", max_batch=a.max_batch, max_wait_ms=a.max_wait_ms, min_group=a.min_group,
-                           max_inflight=a.max_inflight,
-                           reset_flags=reset_flags, report_interval=a.report_interval, env_id_base=slot * E,
-                           max_episode_decisions=a.max_episode_decisions, yield_gil=cfg.topology == "threads",
-                           pile_cap=a.pile_cap, gym_env_id_base=GYM_ENV_ID_BASE + slot * lay.children)
-        assert not critic or acfg.mode == "train", "RESET bit 10 is a training actor's only"
 
         def on_report(rep: dict[str, Any]) -> None:
             rep["weight_loads"] = policy.weight_loads
@@ -938,13 +1248,76 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                 rep["gc"] = {"frozen": gcp.frozen, **gcp.counters()}
             msg_q.put(("actor", slot, rep))
 
+        if lay.constructed is not None:
+            removal = load_rule(vocab, cfg.tokenizer.removal_ratings) if cfg.tokenizer.removal_rule else None
+            c_actor = ConstructedActor(
+                lay.constructed, policy, tok, sampler, store, vocab, catalog,
+                slot=slot,
+                env_id_base=CONSTRUCTED_ENV_ID_BASE + slot * lay.constructed.active_fights,
+                seed=gym_seed(cfg, slot, incarnation),
+                reset_flags=reset_flags,
+                max_batch=a.max_batch,
+                pile_cap=a.pile_cap,
+                pile_cap_exclude_exhaust=a.pile_cap_exclude_exhaust,
+                report_interval=a.report_interval,
+                advice=cfg.ppo.advice,
+                removal_rule=removal,
+                throttle=make_throttle(cfg, backlog) if backlog is not None else None,
+                on_report=on_report,
+                on_error=lambda d: msg_q.put(("error", slot, d)),
+                archive_path=run_dir / f"constructed_archive_a{slot}.json",
+                expected_hashes=(vocab.hash, catalog.hash if catalog is not None else 0) if cfg.hosts.real else None,
+            )
+            t_check = [0.0]
+
+            def should_stop_constructed() -> bool:
+                now = time.time()
+                beat.value = now
+                if gcp is not None and gcp.pending and c_actor.counters.batches >= 200:
+                    gcp.settle()
+                if now - t_check[0] > 1.0:
+                    t_check[0] = now
+                    if not _parent_alive():
+                        return True
+                return stop.is_set()
+
+            c_actor.run(should_stop_constructed)
+            return
+
+        hosts = make_hosts(lay.hosts, lay.n_hosts, seed=(cfg.seed * 100 + slot) * 100 + incarnation,
+                           log_dir=run_dir / "host-logs", name=f"a{slot}",
+                           expected_hashes=(vocab.hash, catalog.hash if catalog is not None else 0)
+                           if cfg.hosts.real else None, training_hidden=critic)
+        # its own generator (the policy's random stream stays the one of a run without taste)
+        # the taste hash key: with the env id and the env's episode count it names every episode of the run uniquely
+        taste = (Taste(cfg.ppo.taste, vocab, (cfg.ppo.taste.seed, cfg.seed, cfg.run_start, slot, incarnation))
+                 if cfg.ppo.taste.on else None)
+        slot_hc = cfg.hard_case.for_actor(slot, cfg.actor.actors) if (cfg.hard_case.on and lay.practice is None) else None
+        hc_on = slot_hc is not None and slot_hc.on
+        hc_stride = slot_hc.slot_count(E) if (hc_on and slot_hc.uses_forks) else 0
+        acfg = ActorConfig(mode="train", max_batch=a.max_batch, max_wait_ms=a.max_wait_ms, min_group=a.min_group,
+                           max_inflight=a.max_inflight,
+                           reset_flags=reset_flags, report_interval=a.report_interval, env_id_base=slot * E,
+                           max_episode_decisions=a.max_episode_decisions, yield_gil=cfg.topology == "threads",
+                           pile_cap=a.pile_cap, gym_env_id_base=GYM_ENV_ID_BASE + slot * lay.children,
+                           hc_env_id_base=HC_ENV_ID_BASE + slot * hc_stride if hc_stride else 0)
+        assert not critic or acfg.mode == "train", "RESET bit 10 is a training actor's only"
+
         actor = Actor(hosts, policy, tok, sampler, acfg, store=store,
                       on_episode=lambda r: msg_q.put(("episode", slot, r.as_dict())),
                       on_error=lambda d: msg_q.put(("error", slot, d)), on_report=on_report,
                       throttle=make_throttle(cfg, backlog) if backlog is not None else None, advice=cfg.ppo.advice,
                       catalog=catalog, taste=taste, practice=lay.practice, practice_q=lay.q_a,
                       practice_children=lay.children,
-                      gym_seed=gym_seed(cfg, slot, incarnation) if lay.practice is not None else 0)
+                      gym_seed=gym_seed(cfg, slot, incarnation) if lay.practice is not None else 0,
+                      plans=cfg.ppo.plans if cfg.ppo.plans.on else None, plan_library=plan_lib,
+                      pack_plan_cond_flag=(getattr(cfg.model.config(), 'plan_slots', cfg.model.plan_slots) > 0),
+                      plan_seed=(cfg.ppo.plans.seed, cfg.seed, cfg.run_start, slot, incarnation),
+                      hard_case=slot_hc if hc_on else None,
+                      hard_case_seed=(cfg.hard_case.seed, cfg.seed, cfg.run_start, slot, incarnation),
+                      hard_case_exclude=excluded_seeds,
+                      random_ban=cfg.random_ban if cfg.random_ban.on else None,
+                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation))
         t_check = [0.0]
 
         def should_stop() -> bool:
@@ -1018,6 +1391,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         placed["blocking_sync"] = cuda_blocking_sync(torch.device(ls.device).index or 0)  # before the CUDA context exists
     run_dir = cfg.run_dir
     vocab, catalog = load_vocab(cfg)
+    check_potion_exploration(cfg, vocab)
+    plan_lib = check_plans(cfg, vocab, catalog) if cfg.ppo.plans.on else None
     tok = Tokenizer(vocab, cfg.tokenizer)
     torch.manual_seed(cfg.seed)
     device = select_device(ls.device)
@@ -1039,7 +1414,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       replica_device=ls.replica_device or None, acting_weights=ls.acting_weights,
                       confident_keep=ls.confident_keep, confident_tau=ls.confident_tau, confident_seed=cfg.seed,
                       confident_exempt_kinds=ls.confident_exempt_kinds,
-                      rloo_alpha=cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0)
+                      confident_policy_only=ls.confident_policy_only,
+                      confident_unbiased_mode=ls.confident_unbiased_mode,
+                      rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
+                                     cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
+                      plan_k=plan_lib.k if plan_lib is not None else 0)
     ckpt = run_dir / "ckpt" / "latest.pt"
     src = Path(cfg.resume_from) if cfg.resume_from else ckpt
     if resume and cfg.resume_from and not src.exists():
@@ -1060,6 +1439,12 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         assert resume and src.is_file(), "a rules-mode change requires an existing resume checkpoint"
     if cfg.migrate_critic:
         assert resume and src.is_file(), "critic migration requires an existing resume checkpoint"
+    if cfg.migrate_plan:
+        assert resume and src.is_file(), "plan migration requires an existing resume checkpoint"
+    if cfg.migrate_structured_obs:
+        assert resume and src.is_file(), "structured_obs migration requires an existing resume checkpoint"
+    if cfg.migrate_random_ban_input:
+        assert resume and src.is_file(), "random-ban-input migration requires an existing resume checkpoint"
     if resume and src.exists():
         ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
                                 migrate_public_history=cfg.migrate_public_history,
@@ -1069,7 +1454,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                                 migrate_inputs2=cfg.migrate_inputs2, migrate_rules=cfg.migrate_rules,
                                 rules_free=cfg.rules_free,
                                 reset_seat_symmetry_optimizer=cfg.reset_seat_symmetry_optimizer,
-                                migrate_critic=cfg.migrate_critic)
+                                migrate_critic=cfg.migrate_critic, migrate_plan=cfg.migrate_plan,
+                                migrate_structured_obs=cfg.migrate_structured_obs,
+                                migrate_random_ban_input=cfg.migrate_random_ban_input)
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -1347,7 +1734,8 @@ class Aggregator:
 
     def __init__(self, cfg: TrainConfig, metrics: MetricsWriter, episodes: JsonlWriter, errors: JsonlWriter,
                  totals: Mapping[str, Any], practice_episodes: JsonlWriter | None = None,
-                 scout_episodes: JsonlWriter | None = None) -> None:
+                 scout_episodes: JsonlWriter | None = None,
+                 scout_boss_doors: JsonlWriter | None = None) -> None:
         """``practice_episodes`` / ``scout_episodes``: where the records of practice children / scouts go (given
         iff practice is on / with scouts) - they are not training games, so ``episodes.jsonl``, the outcome
         windows and every games / episode counter never see them."""
@@ -1356,6 +1744,7 @@ class Aggregator:
         self.cfg = cfg
         self.metrics, self.episodes, self.errors = metrics, episodes, errors
         self.practice_episodes, self.scout_episodes = practice_episodes, scout_episodes
+        self.scout_boss_doors = scout_boss_doors
         # cumulative practice totals (spec 8): per class CLASS_FIELDS; results of the children; scout results
         self.practice: dict[str, Any] = {"classes": {}, "results": {}, "scout_results": {}, "forks": 0,
                                          "children": 0, "fork_failures": 0, "capped": 0, "trimmed": 0, "lost": 0,
@@ -1366,6 +1755,12 @@ class Aggregator:
             assert not missing or missing == set(GAME_CLASS_FIELDS), f"practice totals: class fields {missing}"
             c.update(dict.fromkeys(missing, 0))
         self.practice_tables: dict[str, Any] = {}  # actor slot -> its last difficulty table
+        self.constructed: dict[str, Any] = {
+            "fights": 0, "wins": 0, "losses": 0, "capped": 0, "errors": 0,
+            "decisions": 0, "harvester_decisions": 0, "doors_harvested": 0,
+            "archive_promotions": 0, "by_source": {},
+        }
+        self.constructed.update(totals.get("constructed", {}))
         self.outcomes = OutcomeTracker(cfg.outcome_window)
         self.totals: dict[str, Any] = {"decisions": 0, "games": 0, "episodes_ended": 0, "version": 0, "updates": 0,
                                        "samples_seen": 0, "actor_restarts": 0, "actor_lost_episodes": 0, "starts": 0,
@@ -1382,6 +1777,11 @@ class Aggregator:
         self.last_eval: dict[str, Any] = {}
         self.eval_decisions = int(totals.get("eval_decisions", 0))
         self.taste = TasteStats(cfg.outcome_window) if cfg.ppo.taste.on else None  # spire.taste train-row table
+        self.plans_totals: dict[str, Any] = dict(totals.get("plans", {})) if cfg.ppo.plans.on else {}
+        self.random_ban_totals: dict[str, Any] = dict(totals.get("random_ban", {})) if cfg.random_ban.on else {}
+        self.hard_case: HardCaseAggregator | None = (
+            HardCaseAggregator(totals.get("hard_case")) if cfg.hard_case.on else None
+        )
         # removal rule: lineup -> [finished episodes, rule steps, removed curse / strike / defend / other]
         self.removal: dict[str, list[int]] | None = {} if cfg.tokenizer.removal_rule else None
 
@@ -1395,14 +1795,18 @@ class Aggregator:
             r = self.practice["scout_results"]
             r[payload["result"]] = r.get(payload["result"], 0) + 1
         elif kind == "episode":
-            rec = EpisodeRecord(**{**payload, "enemies": tuple(payload["enemies"])})
-            self.outcomes.add(rec)
+            ep_fields = {k: v for k, v in payload.items() if k not in ("plan_init", "plan_final", "pivoted")}
+            rec = EpisodeRecord(**{**ep_fields, "enemies": tuple(payload["enemies"])})
+            if rec.ep_source in ("", "normal"):
+                self.outcomes.add(rec)
+            if self.hard_case is not None:
+                self.hard_case.add_episode(rec.ep_source or "normal", rec.result, fork_floor=rec.fork_floor)
             self.episodes.write({"t": round(time.time(), 3), "actor": slot, **payload})
             t["episodes_ended"] += 1
             t["episode_decisions"] += rec.decisions
             if rec.decisions > LONG_EPISODE_DECISIONS:
                 t["long_episode_decisions"] += rec.decisions
-            if rec.result == "win":
+            if rec.result == "win" and rec.ep_source not in ("hard_fork", "rare_fork"):
                 lengths = t["win_decision_counts"]
                 length = str(rec.decisions)
                 lengths[length] = lengths.get(length, 0) + 1
@@ -1416,9 +1820,14 @@ class Aggregator:
                     r[i] += x
         elif kind == "actor":
             payload["slot"] = slot
+            if "practice" in payload and "explorer_boss_door_events" in payload["practice"]:
+                bd_events = payload["practice"].pop("explorer_boss_door_events")
+                if self.scout_boss_doors is not None:
+                    for ev in bd_events:
+                        self.scout_boss_doors.write({"actor": slot, **ev})
             self._reports.append(payload)
             t["decisions"] += payload["decisions"]
-            if self.taste is not None:
+            if self.taste is not None and "taste" in payload:
                 self.taste.add(payload["taste"])
             for c in self.COUNTERS:
                 t[c] += payload["host"].get(c, 0)
@@ -1522,8 +1931,45 @@ class Aggregator:
 
         child = sum(x["decisions"] for x in q)
         scout = sum(x["scout_decisions"] for x in q)
+        scout_combat = sum(x.get("scout_combats", {}).get("decisions", 0) for x in q)
         forks = sum(x["forks"] for x in q)
-        return {"practice_decision_share": child / (dec - scout) if dec - scout > 0 else None,
+        extra_pr: dict[str, Any] = {}
+        if any("neighbour" in x for x in q):
+            nb_keys = ("forks", "children", "fights", "expired", "refused", "decisions")
+            nb_tot = {k: sum(x.get("neighbour", {}).get(k, 0) for x in q) for k in nb_keys}
+            nb_tot["alive"] = sum(r["practice"].get("neighbour", {}).get("alive", 0) for r in latest)
+            extra_pr["neighbour"] = nb_tot
+        if any("explorer" in x for x in q):
+            ex_keys = ("episodes", "active_episodes", "group_episodes", "concentrated_episodes",
+                       "broad_episodes", "prefer_steps", "avoid_steps", "thin_skips", "deck_cap_skips",
+                       "shop_prefer_buys", "shop_avoid_blocks", "removal_steers", "removal_prefer_saved",
+                       "upgrade_prefer_steps", "upgrade_avoid_blocks")
+            ex_tot = {k: sum(x.get("explorer", {}).get(k, 0) for x in q) for k in ex_keys}
+            ex_tot["unique_cards_picked_max"] = max((x.get("explorer", {}).get("unique_cards_picked", 0) for x in q),
+                                                    default=0)
+            ex_tot["mechanic_groups"] = max((x.get("explorer", {}).get("mechanic_groups", 0) for x in q), default=0)
+            extra_pr["explorer"] = ex_tot
+        if any("explorer_boss_doors" in x for x in q):
+            bd_tot = {st: dict.fromkeys(BOSS_DOOR_SUM_KEYS, 0) for st in BOSS_DOOR_STAGES}
+            for x in q:
+                bd = x.get("explorer_boss_doors")
+                if not bd:
+                    continue
+                for st in BOSS_DOOR_STAGES:
+                    src = bd.get(st)
+                    if src:
+                        dst = bd_tot[st]
+                        for k in BOSS_DOOR_SUM_KEYS:
+                            dst[k] += int(src.get(k, 0))
+            bd_sum = summarize_boss_doors(bd_tot)
+            if bd_sum:
+                extra_pr["explorer_boss_doors"] = bd_sum
+        if any("scout_combats" in x for x in q):
+            sc_keys = ("started", "won_truncated", "terminal", "aborted", "decisions")
+            extra_pr["scout_combats"] = {k: sum(x.get("scout_combats", {}).get(k, 0) for x in q) for k in sc_keys}
+        con_harv = sum(r["constructed"]["harvester_decisions"] for r in reps if "constructed" in r)
+        trained_dec = dec - scout + scout_combat - con_harv
+        return {"practice_decision_share": (child + scout_combat) / trained_dec if trained_dec > 0 else None,
                 "practice_forks_per_hour": forks / span * 3600 if span > 0 else 0.0,
                 "practice_fork_failures": sum(x["fork_failures"] for x in q),
                 "practice_capped": sum(x["capped"] for x in q), "practice_trimmed": sum(x["trimmed"] for x in q),
@@ -1541,7 +1987,59 @@ class Aggregator:
                                                           "lost", "decisions", "scout_decisions")},
                              "results": P["results"], "scout_results": P["scout_results"],
                              "classes": classes, "classes_asc": dict(sorted(P["classes_asc"].items())),
-                             "top": top_rows}}
+                             "top": top_rows, **extra_pr}}
+
+    def _constructed_fields(self, reps: list[dict[str, Any]], dec: int, span: float) -> dict[str, Any]:
+        """Constructed door-fight practice telemetry (§6.5 / §6.6): fights, wins/losses, door bank, archive."""
+        crs = [r for r in reps if "constructed" in r]
+        C = self.constructed
+        q = [r["constructed"] for r in crs]
+        for x in q:
+            for k in ("fights", "wins", "losses", "capped", "errors", "decisions",
+                      "harvester_decisions", "doors_harvested", "archive_promotions"):
+                C[k] += int(x.get(k, 0))
+            for src, cnt in x.get("by_source", {}).items():
+                C["by_source"][src] = C["by_source"].get(src, 0) + int(cnt)
+        latest = [r for r in _latest_per_slot(reps) if "constructed" in r]
+        roll: dict[str, int] = {}
+        for x in q:
+            for k, v in x.get("rollout", {}).items():
+                roll[k] = roll.get(k, 0) + int(v)
+        iv_fights = sum(int(x.get("fights", 0)) for x in q)
+        iv_wins = sum(int(x.get("wins", 0)) for x in q)
+        iv_losses = sum(int(x.get("losses", 0)) for x in q)
+        iv_dec = sum(int(x.get("decisions", 0)) for x in q)
+        iv_harv = sum(int(x.get("harvester_decisions", 0)) for x in q)
+        iv_src: dict[str, int] = {}
+        for x in q:
+            for src, cnt in x.get("by_source", {}).items():
+                iv_src[src] = iv_src.get(src, 0) + int(cnt)
+        tot_fights = C["fights"]
+        return {
+            "constructed": {
+                "fights": iv_fights,
+                "wins": iv_wins,
+                "losses": iv_losses,
+                "win_rate": iv_wins / iv_fights if iv_fights else None,
+                "capped": sum(int(x.get("capped", 0)) for x in q),
+                "errors": sum(int(x.get("errors", 0)) for x in q),
+                "decisions": iv_dec,
+                "harvester_decisions": iv_harv,
+                "door_bank": sum(int(r["constructed"].get("door_bank", 0)) for r in latest),
+                "doors_harvested": sum(int(x.get("doors_harvested", 0)) for x in q),
+                "archive_promotions": sum(int(x.get("archive_promotions", 0)) for x in q),
+                "archive_size": max((int(r["constructed"].get("archive_size", 0)) for r in latest), default=0),
+                "by_source": iv_src,
+                "fights_per_hour": iv_fights / span * 3600 if span > 0 else 0.0,
+                "rollout": roll,
+                "totals": {
+                    **{k: C[k] for k in ("fights", "wins", "losses", "capped", "errors", "decisions",
+                                         "harvester_decisions", "doors_harvested", "archive_promotions")},
+                    "win_rate": C["wins"] / tot_fights if tot_fights else None,
+                    "by_source": dict(sorted(C["by_source"].items())),
+                },
+            }
+        }
 
     def actor_restarted(self, slot: int, reason: str, lost_envs: int) -> None:
         self.totals["actor_restarts"] += 1
@@ -1579,13 +2077,28 @@ class Aggregator:
         steer = {k: sum(r["counters"][k] for r in reps)
                  for k in ("combat_steps", "combat_nonargmax", "noncombat_steps", "noncombat_nonargmax")}
         practice = self._practice_fields(reps, dec, span) if self.cfg.practice.enabled else {}
-        # R09b: the interval's decisions by origin: plain games, practice children, scouts (never trained)
+        constructed = self._constructed_fields(reps, dec, span) if self.cfg.constructed.enabled else {}
+        # R09b: the interval's decisions by origin: plain games, practice children, scout combats (trained),
+        # scouts (untrained), constructed fights (trained), harvesters (untrained)
         child = sum(r["practice"]["decisions"] for r in reps if "practice" in r)
         scout = sum(r["practice"]["scout_decisions"] for r in reps if "practice" in r)
-        by_origin = {"plain": dec - child - scout, "child": child, "scout": scout}
-        assert by_origin["plain"] >= 0, by_origin
-        released = roll.get("steps_released", 0) + \
-            (practice["practice"]["rollout"].get("steps_released", 0) if practice else 0)
+        scout_combat = sum(r["practice"].get("scout_combats", {}).get("decisions", 0) for r in reps if "practice" in r)
+        con_dec = sum(r["constructed"]["decisions"] for r in reps if "constructed" in r)
+        con_harv = sum(r["constructed"]["harvester_decisions"] for r in reps if "constructed" in r)
+        by_origin = {
+            "plain": dec - child - scout - con_dec - con_harv,
+            "child": child,
+            "scout": scout - scout_combat,
+            **({"scout_combat": scout_combat} if scout_combat else {}),
+            **({"constructed": con_dec, "harvester": con_harv}
+               if (con_dec or con_harv or self.cfg.constructed.enabled) else {}),
+        }
+        assert by_origin["plain"] >= 0 and by_origin["scout"] >= 0, by_origin
+        released = (
+            roll.get("steps_released", 0)
+            + (practice["practice"]["rollout"].get("steps_released", 0) if practice else 0)
+            + (constructed["constructed"]["rollout"].get("steps_released", 0) if constructed else 0)
+        )
 
         def p(name: str, i: int) -> float | None:
             vals = [r[name][i] for r in reps if r.get(name) and r[name][i] is not None]
@@ -1607,7 +2120,7 @@ class Aggregator:
             version=t["version"], updates=t["updates"], samples_seen=t["samples_seen"],
             decisions_per_s=dec / span if span > 0 else 0.0, games_per_hour=games / span * 3600 if span > 0 else 0.0,
             decisions_by_origin=by_origin,
-            decisions_per_s_trained=(dec - scout) / span if span > 0 else 0.0,
+            decisions_per_s_trained=(dec - scout + scout_combat - con_harv) / span if span > 0 else 0.0,
             stage_us=stage_us_per_decision(stage, dec) if dec else {},
             actor_latency_ms_p50=p("actor_latency_ms", 0), actor_latency_ms_p99=p("actor_latency_ms", 1),
             host_latency_ms_p50=p("host_latency_ms", 0), host_latency_ms_p99=p("host_latency_ms", 1),
@@ -1636,11 +2149,17 @@ class Aggregator:
             eval_fraction=self.eval_decisions / max(1, t["decisions"]),
             **merge_action_stats([r["actions"] for r in reps]),
             **({"taste": self.taste.summary()} if self.taste is not None else {}),
-            **({"removal": self.removal_summary()} if self.removal is not None else {}), **practice,
+            **({"plans": merge_plan_reports(reps, self.plans_totals)} if self.cfg.ppo.plans.on else {}),
+            **({"random_ban": merge_random_ban_reports(reps, self.random_ban_totals)} if self.cfg.random_ban.on else {}),
+            **({"hard_case": self.hard_case.emit(reps)} if self.hard_case is not None else {}),
+            **({"removal": self.removal_summary()} if self.removal is not None else {}), **practice, **constructed,
             **(rules_train_fields(reps) if self.cfg.tokenizer.rules_mode == "free" else {}),
             **(critic_train_fields(reps) if self.cfg.ppo.critic is not None else {}),
             **({"acting": "teacher" if self.cfg.ppo.kickstart.phase == 0 else "student"}
                if self.cfg.ppo.kickstart.on else {}),
+            **({"potion_explore_frames": sum(r.get("potion_explore", {}).get("frames", 0) for r in reps),
+                "potion_explore_uses": sum(r.get("potion_explore", {}).get("uses", 0) for r in reps)}
+               if self.cfg.ppo.potion_exploration > 0.0 else {}),
         )
 
     def removal_summary(self) -> dict[str, Any]:
@@ -1654,7 +2173,11 @@ class Aggregator:
     def write_state(self) -> None:
         state = {**self.totals, "elapsed": self.metrics.elapsed(), "t": time.time(),
                  "eval_decisions": self.eval_decisions,
-                 **({"practice": self.practice} if self.cfg.practice.enabled else {})}
+                 **({"practice": self.practice} if self.cfg.practice.enabled else {}),
+                 **({"constructed": self.constructed} if self.cfg.constructed.enabled else {}),
+                 **({"plans": self.plans_totals} if self.cfg.ppo.plans.on else {}),
+                 **({"random_ban": self.random_ban_totals} if self.cfg.random_ban.on else {}),
+                 **({"hard_case": self.hard_case.state_dict()} if self.hard_case is not None else {})}
         tmp = self.cfg.run_dir / "train_state.json.tmp"
         tmp.write_text(json.dumps(state), encoding="utf-8")
         os.replace(tmp, self.cfg.run_dir / "train_state.json")
@@ -1663,7 +2186,7 @@ class Aggregator:
 def rules_train_fields(reps: list[dict[str, Any]]) -> dict[str, Any]:
     """rules_mode "free" (spire.rules): the interval's removal prompts and those whose sampled action was not the
     rule's row, split into another card / CANCEL / fewer than allowed (spire.actor.RULES_KEYS)."""
-    tot = {k: sum(r["rules"][k] for r in reps) for k in RULES_KEYS}
+    tot = {k: sum(r["rules"][k] for r in reps if "rules" in r) for k in RULES_KEYS}
     return {"rules_removal_prompts": tot["removal_prompts"], "rules_removal_other": tot["removal_other"],
             "rules_removal_cancel": tot["removal_cancel"], "rules_removal_fewer": tot["removal_fewer"]}
 
@@ -1710,22 +2233,32 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "beh_temp_mean", "entropy_beh_combat", "entropy_base_combat", "combat_policy_samples", "rules", "critic",
             "pipeline", "prep_wait_s", "handoff_wait_s", "dual", "cuda_mem_mb_replica", "cuda_mem_mb_replicas", "gc", "acting_weights",
             "conf_keep", "conf_tau", "conf_taken", "conf_dropped", "kept", "conf_share_by_kind",
-            "conf_exempt_kept", "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale",
+            "conf_exempt_kept", "conf_policy_only", "conf_pol_kept",
+            "conf_unbiased_mode", "conf_ipw_weight_mean",
+            "potion_explore_frames", "potion_explore_uses", "potion_explore_share",
+            "rloo_groups", "rloo_children", "rloo_shift_std", "shaping_scale",
             "exit_loss", "exit_buffer_n", "exit_ingested", "exit_evicted", "exit_corrupt_skipped",
             "exit_target_prob_mean", "exit_top1_acc", "exit_step_kl", "exit_grad_norm", "exit_lr_scale",
             "exit_step_ms", "exit_live_n", "exit_legacy_n", "exit_live_share", "exit_live_top1_acc",
-            "exit_active_frac")
+            "exit_active_frac",
+            "plan_v_mean", "plan_v_spread", "plan_teach_bonus_cur", "plan_samples", "plan_teach",
+            "plan_lr", "plan_follow_ema", "plan_follow_judged", "plan_teach_released_at", "plan_commit_steps")
     return {k: m[k] for k in keep if k in m}
 
 
 class Supervisor:
     def __init__(self, cfg: TrainConfig, *, resume: bool = False) -> None:
         check_practice(cfg)
+        check_constructed(cfg)
         check_critic(cfg)
         check_pipeline(cfg)
         check_dual(cfg)
         check_acting(cfg)
         check_confident(cfg)
+        plan_lib = check_plans(cfg)
+        check_hard_case(cfg)
+        check_random_ban(cfg)
+        check_potion_exploration(cfg)
         self.cfg = cfg
         self.resume = resume
         self.run_dir = cfg.run_dir
@@ -1739,8 +2272,11 @@ class Supervisor:
         state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
         if not resume:
             for name in ("metrics.jsonl", "episodes.jsonl", "errors.jsonl", "train_state.json", "sampling.active.json",
-                         "practice_episodes.jsonl", "scout_episodes.jsonl", "practice_table.json"):
+                         "practice_episodes.jsonl", "scout_episodes.jsonl", "scout_boss_doors.jsonl",
+                         "practice_table.json"):
                 (self.run_dir / name).unlink(missing_ok=True)
+            for p in self.run_dir.glob("constructed_archive*.json"):
+                p.unlink(missing_ok=True)
         (self.run_dir / "STOP").unlink(missing_ok=True)
         (self.run_dir / "FAILED.json").unlink(missing_ok=True)
         # every start of the run gets its own episode seed streams (cfg.run_start), recorded before anything runs
@@ -1750,14 +2286,17 @@ class Supervisor:
         (self.run_dir / "config.json").write_text(json.dumps(config_dict(dataclasses.replace(
             cfg, resume_from="", migrate_public_history=False, migrate_seat_symmetry=False,
             migrate_coop_features=False, migrate_forecast=False, migrate_calc=False, migrate_inputs2=False,
-            migrate_rules=False, rules_free=False, reset_seat_symmetry_optimizer=False, migrate_critic=False)),
+            migrate_rules=False, rules_free=False, reset_seat_symmetry_optimizer=False, migrate_critic=False,
+            migrate_plan=False, migrate_structured_obs=False, migrate_random_ban_input=False)),
                                                              indent=1), encoding="utf-8")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl", elapsed_offset=float(state.get("elapsed", 0.0)))
         self.agg = Aggregator(cfg, self.metrics, JsonlWriter(self.run_dir / "episodes.jsonl"),
                               JsonlWriter(self.run_dir / "errors.jsonl"), state,
                               JsonlWriter(self.run_dir / "practice_episodes.jsonl") if cfg.practice.enabled else None,
                               JsonlWriter(self.run_dir / "scout_episodes.jsonl")
-                              if cfg.practice.enabled and cfg.practice.scouts else None)
+                              if cfg.practice.enabled and cfg.practice.scouts else None,
+                              JsonlWriter(self.run_dir / "scout_boss_doors.jsonl")
+                              if cfg.practice.enabled and cfg.practice.scouts and cfg.practice.explorer.on else None)
         self.agg.totals["starts"] = self.starts
         self.agg.write_state()
         self.stop_reason = ""
@@ -1770,11 +2309,21 @@ class Supervisor:
             self.metrics.emit("event", what="taste_table", file=cfg.ppo.taste.file, version=version,
                               families={self.sampling.vocab["character"].entries[c]: [f.name for f in fams]
                                         for c, fams in table.items()})
+        if plan_lib is not None:
+            self.metrics.emit("event", what="plans", file=cfg.ppo.plans.file, character=plan_lib.character,
+                              plans={p.name: len(p.card_ids) for p in plan_lib.plans})
         if cfg.tokenizer.removal_rule:  # a table of another vocabulary or without starter cards fails at start-up
             rule = load_rule(self.sampling.vocab, cfg.tokenizer.removal_ratings)
             self.metrics.emit("event", what="removal_rule", file=cfg.tokenizer.removal_ratings,
                               rated=int((rule.rating >= 0).sum()),
                               characters=sorted(rule.char_names[c] for c in rule.classes))
+        if cfg.constructed.enabled and cfg.constructed.seed_decks_file:
+            from .unreleased import load_seed_decks_file
+            v_con, c_con = load_vocab(cfg)
+            s_decks = load_seed_decks_file(cfg.constructed.seed_decks_file, v_con, c_con)
+            self.metrics.emit("event", what="constructed_seeds", file=cfg.constructed.seed_decks_file,
+                              decks={v_con["character"].entries[ch]: [lbl for lbl, _ in pairs]
+                                     for ch, pairs in s_decks.items()})
         self.agg.sampling = self.sampling.active
         self.failed: dict[str, Any] | None = None
         self._t_dash = time.monotonic()
@@ -1784,6 +2333,8 @@ class Supervisor:
 
     def run(self) -> int:
         cfg = self.cfg
+        if cfg.hosts.real and cfg.model.config().tactical_mech:
+            require_localization_tables()
         self.metrics.emit("event", what="start", resume=self.resume, topology=cfg.topology, pid=os.getpid(),
                           actors=cfg.actor.actors, envs_per_actor=cfg.hosts.envs_per_actor)
         gpu = GpuSampler(lambda rows: void(self.metrics.emit("gpu", gpus=rows)), cfg.gpu_interval_s).start()
@@ -1801,7 +2352,7 @@ class Supervisor:
             self._write_failure(code)
         self.metrics.emit("event", what="stop", reason=self.stop_reason, code=code)
         for w in (self.metrics, self.agg.episodes, self.agg.errors, self.agg.practice_episodes,
-                  self.agg.scout_episodes):
+                  self.agg.scout_episodes, self.agg.scout_boss_doors):
             if w is not None:
                 w.close()
         if self.cfg.dashboard_interval_s > 0:
@@ -2118,6 +2669,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--migrate-critic", action="store_true",
                     help="once, with --resume: add the critic tower (notes/critic/contract.md 5; model.critic and "
                          "ppo.critic set) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-plan", action="store_true",
+                    help="once, with --resume: add zero-init plan conditioning weights (model.plan_slots > 0) "
+                         "and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-structured-obs", action="store_true",
+                    help="once, with --resume: add zero-init structured_obs weights (AoE var binding, FORECAST "
+                         "candidate grouping, Table 20 STRUCT_REF) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-random-ban-input", action="store_true",
+                    help="once, with --resume: add zero-init random-ban set conditioning weights "
+                         "(model.random_ban_input = true) and preserve every old weight and Adam state")
     ap.add_argument("--reset-seat-symmetry-optimizer", action="store_true",
                     help="with --migrate-seat-symmetry: discard all Adam moments and steps")
     ap.add_argument("--duration", type=float, default=None, help="override duration_s")
@@ -2160,6 +2720,18 @@ def main(argv: list[str] | None = None) -> int:
         if not a.resume or cfg.ppo.critic is None or cfg.model.config().critic is None:
             ap.error("--migrate-critic needs --resume, model.critic and ppo.critic")
         cfg = dataclasses.replace(cfg, migrate_critic=True)
+    if a.migrate_plan:
+        if not a.resume or getattr(cfg.model.config(), "plan_slots", cfg.model.plan_slots) <= 0:
+            ap.error("--migrate-plan needs --resume and model.plan_slots > 0")
+        cfg = dataclasses.replace(cfg, migrate_plan=True)
+    if a.migrate_structured_obs:
+        if not a.resume or not cfg.tokenizer.structured_obs or not cfg.model.config().structured_obs:
+            ap.error("--migrate-structured-obs needs --resume, tokenizer.structured_obs=true and model.structured_obs=true")
+        cfg = dataclasses.replace(cfg, migrate_structured_obs=True)
+    if a.migrate_random_ban_input:
+        if not a.resume or not cfg.model.config().random_ban_input:
+            ap.error("--migrate-random-ban-input needs --resume and model.random_ban_input=true")
+        cfg = dataclasses.replace(cfg, migrate_random_ban_input=True)
     if a.reset_seat_symmetry_optimizer:
         if not a.migrate_seat_symmetry:
             ap.error("--reset-seat-symmetry-optimizer needs --migrate-seat-symmetry")

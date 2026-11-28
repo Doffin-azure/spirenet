@@ -28,7 +28,7 @@ import json
 import math
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
@@ -50,6 +50,7 @@ from .actor import (
 from .host import Host, real_host_spec
 from .metrics import EpisodeRecord, JsonlWriter, canonical_lineup, lineup_key, read_jsonl, wilson_interval, wilson_lower
 from .model import ModelConfig, SpireNet
+from .tactical_mech import require_localization_tables
 from .proto import Frame
 from .schema import reset_flags_for
 from .synth import FakeHost, FakeHostConfig
@@ -309,7 +310,10 @@ def load_policy_net(checkpoint: str | Path, *, device: str = "cuda", weights: Li
         assert (0 if catalog is None else catalog.hash) == extra["catalog_hash"], \
             "catalog override differs from the checkpoint catalog"
     tok = Tokenizer(vocab, build(TokenizerConfig, extra["tokenizer"]))
-    net = SpireNet(tok.layout, build(ModelConfig, extra["model_config"]), catalog)
+    model_config = build(ModelConfig, extra["model_config"])
+    if model_config.tactical_mech and catalog is not None:
+        require_localization_tables()
+    net = SpireNet(tok.layout, model_config, catalog)
     net.load_state_dict(ck["ema" if weights == "ema" else "model"])
     return net.to(torch.device(device)).eval(), tok, int(ck["counters"]["version"]), extra
 
@@ -355,7 +359,10 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
              stop: Callable[[], bool] | None = None,
              on_decision: Callable[[int, Frame, int], None] | None = None,
              override: Any = None,
-             on_job: Callable[[int, EpisodeJob | None], None] | None = None) -> tuple[EvalResult, Path]:
+             on_job: Callable[[int, EpisodeJob | None], None] | None = None,
+             reset_flags: int | None = None,
+             episode_extra: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None
+             ) -> tuple[EvalResult, Path]:
     """Play the panel up to ``round_budget_s`` or ``stop()`` (polled by the actor loop); ``on_decision`` is
     :class:`~spire.actor.Actor`'s per-decision callback (env id, frame, chosen action row); ``override`` its
     evaluation-only action override (:data:`spire.actor.Override`); ``on_job(env_id, job)`` is told which job an env
@@ -374,6 +381,10 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
 
     def on_episode(rec: EpisodeRecord) -> None:
         d = rec.as_dict()
+        if episode_extra is not None:
+            extra_fields = episode_extra(d)
+            if extra_fields:
+                d.update(extra_fields)
         if rec.result != "shutdown":
             episodes.append(d)
         ep_log.write(d)
@@ -393,11 +404,16 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
             return True
         return False
 
+    flags = (
+        reset_flags_for(tokenizer.config.forecast, calc=tokenizer.config.calc,
+                        map_in_combat=tokenizer.config.route_summary,
+                        known_draw_positions=tokenizer.config.known_draw_positions,
+                        structured_obs=tokenizer.config.structured_obs)
+        if reset_flags is None else int(reset_flags)
+    )
     actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),
                   ActorConfig(mode="eval", max_batch=max_batch, max_episode_decisions=max_episode_decisions,
-                              reset_flags=reset_flags_for(tokenizer.config.forecast, calc=tokenizer.config.calc,
-                                                          map_in_combat=tokenizer.config.route_summary,
-                                                          known_draw_positions=tokenizer.config.known_draw_positions)),
+                              reset_flags=flags),
                   on_episode=on_episode, on_decision=on_decision, override=override)
     try:
         counters = actor.run(round_stopped)
@@ -546,6 +562,9 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--device", default="cuda")
     ev.add_argument("--max-episode-decisions", type=int, default=0, help="RESET decision cap (0 = host default)")
     ev.add_argument("--round-budget-s", type=float, default=1200.0, help="wall-clock limit; report a partial round")
+    ev.add_argument("--mask-reward-relic-before-card", choices=("on", "off"), default=None,
+                    help="override tokenizer.mask_reward_relic_before_card for this evaluation "
+                         "(default: checkpoint tokenizer setting)")
     cp = sub.add_parser("compare", help="paired McNemar comparison of two results on one panel")
     cp.add_argument("a")
     cp.add_argument("b")
@@ -585,11 +604,15 @@ def main(argv: list[str] | None = None) -> int:
         if a.checkpoint is None:
             ap.error("--checkpoint or --uniform is required")
         net, tok, version, extra = load_policy_net(a.checkpoint, device=a.device, weights=a.weights)
+        if a.mask_reward_relic_before_card is not None:
+            tok.config = replace(tok.config, mask_reward_relic_before_card=(a.mask_reward_relic_before_card == "on"))
         mode: Literal["sample", "greedy"] = "greedy" if a.temperature <= 0 else "sample"
         policy = TorchPolicy(net, tok, mode=mode, temperature=a.temperature if a.temperature > 0 else 1.0,
                              version=version)
         info = {"kind": "checkpoint", "checkpoint": str(a.checkpoint), "version": version, "weights": a.weights,
                 "mode": mode, "temperature": a.temperature, "run": extra.get("run")}
+        if tok.config.mask_reward_relic_before_card or a.mask_reward_relic_before_card is not None:
+            info["mask_reward_relic_before_card"] = tok.config.mask_reward_relic_before_card
         tag = a.tag or f"{extra.get('run')}-v{version}-{a.weights}-{mode}"
     fake = FakeHostConfig(learnable=a.fake_learnable, mean_decisions=a.fake_mean_decisions, hashes=False)
     if a.host_cmd:

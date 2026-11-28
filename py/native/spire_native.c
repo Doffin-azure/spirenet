@@ -21,11 +21,11 @@
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #include <numpy/arrayobject.h> /* concat_into reads ndarray data pointers directly (headers only) */
 
-#define NATIVE_VERSION 6
+#define NATIVE_VERSION 7
 #define N_TABLES 16 /* v1 tables (references name only these) */
-#define N_TAB 21    /* + the FORECAST trailer (16), the calc trailers TURN FOE ROUTE (17-19) and the AHEAD row (20) */
-#define N_SEG 20 /* token tables (10) + kids (POWERS INTENTS REFS FORECAST TURN FOE ROUTE AHEAD) + VARS + ACTIONS */
-#define N_KID_END 18 /* segments [10, 18) are kids */
+#define N_TAB 22    /* + FORECAST (16), calc TURN FOE ROUTE (17-19), AHEAD (20), STRUCT_REF (21) */
+#define N_SEG 21 /* token tables (10) + kids (POWERS INTENTS REFS FORECAST TURN FOE ROUTE AHEAD SREF) + VARS + ACTIONS */
+#define N_KID_END 19 /* segments [10, 19) are kids */
 #define N_CALC 3
 #define N_AH_PAIRS 10 /* AHEAD: ROUTE columns with a MIN and a MAX slot */
 #define N_AH_TYPES 6  /* AHEAD: room types counted in slots 1-6 */
@@ -74,6 +74,8 @@ enum {
     /* version 6 (notes/critic/contract.md 1.2-1.3): the frames carry the HDRAW trailer iff NP_HIDDEN (its entry is
        checked, its rows are never read); encode_fill writes each frame's card_base */
     NP_HIDDEN = NP_PT_IDS + N_AH_TYPES, NP_T_HDRAW, NP_HD_NCOLS,
+    /* version 7 (STRUCTURED_OBS_CONTRACT.md): opt-in AoE rel1 binding + Table 20 STRUCT_REF kids */
+    NP_STRUCTURED_OBS, NP_T_SREF, NP_WIRE_SREF, NP_SR_NCOLS, NP_SR_MAX_ROWS, NP_SR_OT, NP_SR_OR,
     NP__END
 };
 
@@ -129,10 +131,17 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
         PyErr_SetString(PyExc_ValueError, "frame outside the word buffer");
         return -1;
     }
-    if (W[fb + P[NP_H_N_TABLES]] !=
-        N_TABLES + (P[NP_FORECAST] ? 1 : 0) + (P[NP_CALC] ? N_CALC : 0) + (P[NP_HIDDEN] ? 1 : 0)) {
-        PyErr_Format(PyExc_AssertionError, "frame has N_TABLES %d, tokenizer.forecast=%d calc=%d allow_hidden=%d",
-                     (int)W[fb + P[NP_H_N_TABLES]], (int)P[NP_FORECAST], (int)P[NP_CALC], (int)P[NP_HIDDEN]);
+    int64_t base_ntab =
+        N_TABLES + (P[NP_FORECAST] ? 1 : 0) + (P[NP_CALC] ? N_CALC : 0) + (P[NP_HIDDEN] ? 1 : 0);
+    int64_t hdr_ntab = W[fb + P[NP_H_N_TABLES]];
+    int has_sr = 0;
+    if (P[NP_STRUCTURED_OBS] && hdr_ntab == base_ntab + 1) {
+        has_sr = 1;
+    } else if (hdr_ntab != base_ntab) {
+        PyErr_Format(PyExc_AssertionError,
+                     "frame has N_TABLES %d, tokenizer.forecast=%d calc=%d allow_hidden=%d structured_obs=%d",
+                     (int)hdr_ntab, (int)P[NP_FORECAST], (int)P[NP_CALC], (int)P[NP_HIDDEN],
+                     (int)P[NP_STRUCTURED_OBS]);
         return -1;
     }
     const int32_t *d = W + fb + P[NP_DIR_W0];
@@ -189,8 +198,32 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
             o[tc] = fb + off;
             x0 = off + rows * nc;
         }
-        if (!P[NP_HIDDEN] && x0 != len) {
+        if (!has_sr && !P[NP_HIDDEN] && x0 != len) {
             PyErr_SetString(PyExc_ValueError, "calc trailer chain does not end at the frame end");
+            return -1;
+        }
+    }
+    const int64_t tsr = P[NP_T_SREF];
+    n[tsr] = 0;
+    o[tsr] = fb;
+    if (has_sr) {
+        const int64_t nc = P[NP_SR_NCOLS];
+        if (x0 + P[NP_DIR_STRIDE] > len) {
+            PyErr_SetString(PyExc_ValueError, "STRUCT_REF entry beyond the frame");
+            return -1;
+        }
+        const int32_t *e = W + fb + x0;
+        int64_t rows = e[1], off = e[3] >> 2;
+        if (e[0] != P[NP_WIRE_SREF] || e[2] != nc || rows < 0 || rows > P[NP_SR_MAX_ROWS] ||
+            off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+            PyErr_SetString(PyExc_ValueError, "STRUCT_REF entry of a frame is malformed or out of bounds");
+            return -1;
+        }
+        n[tsr] = rows;
+        o[tsr] = fb + off;
+        x0 = off + rows * nc;
+        if (!P[NP_HIDDEN] && x0 != len) {
+            PyErr_SetString(PyExc_ValueError, "STRUCT_REF trailer chain does not end at the frame end");
             return -1;
         }
     }
@@ -605,6 +638,19 @@ static PyObject *encode_fill(PyObject *self, PyObject *args) {
             }
             /* AHEAD: the kid of the sample's GLOBAL token (row 0) */
             if (n[T_AHEAD]) rl0[base[T_AHEAD] * 3] = 0;
+            /* STRUCT_REF: kids of their owning entity (OPTION / POWER / RELIC) */
+            {
+                const int64_t tsr = P[NP_T_SREF];
+                const int32_t *c = W + o[tsr];
+                int64_t nc = P[NP_NCOLS + tsr], b0 = base[tsr];
+                for (int64_t r = 0; r < n[tsr]; r++) {
+                    int64_t ot = c[r * nc + P[NP_SR_OT]], orow = c[r * nc + P[NP_SR_OR]];
+                    int64_t dst = (ot >= 0 && ot < N_TABLES && base[ot] >= 0 && orow >= 0 && orow < n[ot])
+                                      ? base[ot] + orow
+                                      : -1;
+                    rl0[(b0 + r) * 3] = wrap16(dst);
+                }
+            }
             /* REFS */
             {
                 const int32_t *c = W + o[T_REFS];
@@ -623,6 +669,7 @@ static PyObject *encode_fill(PyObject *self, PyObject *args) {
                 for (int64_t r = 0; r < n[T_VARS]; r++, c += nc) {
                     int64_t ot = c[P[NP_V_OT]], orow = c[P[NP_V_OR]], vt = c[P[NP_V_TGT]];
                     int64_t dst = ref(base, ot, orow);
+                    int matched = 0;
                     if (vt >= 0) {
                         int64_t vkey = (ot * 4096 + orow) * 64 + vt;
                         for (int64_t a = 0; a < na; a++) {
@@ -631,11 +678,14 @@ static PyObject *encode_fill(PyObject *self, PyObject *args) {
                             int64_t akey = (st >= 0 && tg >= 0) ? (st * 4096 + ar[P[NP_A_SRC_R]]) * 64 + tg : -1;
                             if (akey == vkey) {
                                 dst = act_base + a;
+                                matched = 1;
                                 break;
                             }
                         }
                     }
                     rl0[(var_base + r) * 3] = wrap16(dst);
+                    if (P[NP_STRUCTURED_OBS] && !matched && ot == T_CARDS && vt >= 0 && vt < ncre)
+                        rl0[(var_base + r) * 3 + 1] = wrap16(bcr + vt);
                 }
             }
             /* ACTIONS */

@@ -83,6 +83,8 @@ from .schema import (
     Result,
     SeatCol,
     Table,
+    TurnCol,
+    TurnFlag,
     Verb,
     reset_flags_for,
 )
@@ -166,6 +168,7 @@ class ExitTeacherConfig:
     emergency_hallway: bool = False  # True: also trigger on hallway/event fights with door_pwin < emergency_pwin
     emergency_pwin: float = 0.45
     combat_max_child_steps: int = 1200  # Anti-stalemate cap per forked combat child (0 = MAX_DECISIONS)
+    joint_double_boss: bool = False  # True: A10 A3-BA forks GAME_FLAGS through A3-BB to exact TERMINAL win/loss
     # p13.2 optional fair-play Macro ExIt (default False = bit-identical to Combat-only workers)
     enable_macro: bool = False
     macro_m1: int = 6
@@ -204,6 +207,138 @@ class ExitTeacherConfig:
     macro_v3_t_hi: float = 3.0
     macro_v3_max_child_steps: int = 2500
     macro_v3_max_per_episode: int = 40
+    # p13.4 empty-search elimination, Boss-3-only door focus, adaptive danger, Stage-3 confirmation
+    # (all defaults preserve exact p13/p13.1/p13.2/p13.3 behavior!)
+    boss3_only: bool = False             # True: search ONLY Act-3 Boss A/B (skip all Act-1/2 & Act-3 non-boss fights!)
+    min_act: int = 0                     # Minimum 0-indexed Act eligible for combat search (0=all, 1=Act2+, 2=Act3)
+    min_door_pwin: float = 0.0
+    min_pwin: float = 0.0
+    max_top1_prob: float = 0.0
+    min_entropy: float = 0.0
+    max_combat_decs_ep: int = 0
+    skip_non_boss3_end_turn: bool = False
+    reserve_end_turn_non_boss3: bool = True
+    m3: int = 0
+    s3_t_lo: float = 1.15
+    adaptive_danger: bool = False
+    adaptive_danger_hi: float = 0.10
+    adaptive_danger_act1_off: float = 0.14
+    adaptive_skip_hi: float = 0.24
+    macro_kinds: frozenset[int] = MACRO_ELIGIBLE_KINDS
+    macro_min_pwin: float = 0.0
+    macro_horizon_mode: str = "floors"  # "floors" | "act3_terminal" | "act3_boss_b" | "act_boss"
+    macro_m3: int = 0
+    macro_s3_t_lo: float = 1.15
+    # Focused boss-door paired feasibility benchmarking (defaults = OFF, 100% backward-compatible)
+    only_boss_act: int = 0               # 0=off; 1=Act-1 Boss (act_idx=0), 2=Act-2 Boss (act_idx=1), 3=Act-3 Boss A/B (act_idx=2)
+    stop_after_target_boss: bool = False  # Stop episode immediately after target Act-1/2 boss ends (Act-3 runs A->B to terminal)
+
+
+def parse_macro_kinds(spec: str) -> tuple[frozenset[int], bool]:
+    """Parse comma-separated macro kind names (e.g. ``CARD_REWARD,SHOP,REST,EVENT,MAP``).
+
+    STRICT FAIR-PLAY: ``CRYSTAL`` and ``REWARD`` are unconditionally forbidden.
+    Returns ``(allowed_kinds, map_explicitly_included)``.
+    """
+    names = [tok.strip().upper() for tok in spec.split(",") if tok.strip()]
+    if not names:
+        raise ValueError("--macro-kinds cannot be empty")
+    allowed: set[int] = set()
+    for name in names:
+        if name in ("CRYSTAL", "REWARD"):
+            raise ValueError(f"FORBIDDEN macro kind {name!r}: hidden state leak (fair-play ban)")
+        try:
+            k = Kind[name]
+        except KeyError as exc:
+            valid = ", ".join(sorted(Kind(int(x)).name for x in MACRO_ELIGIBLE_KINDS))
+            raise ValueError(f"unknown macro kind {name!r}; eligible: {valid}") from exc
+        if int(k) not in MACRO_ELIGIBLE_KINDS:
+            valid = ", ".join(sorted(Kind(int(x)).name for x in MACRO_ELIGIBLE_KINDS))
+            raise ValueError(f"ineligible macro kind {name!r}; eligible: {valid}")
+        allowed.add(int(k))
+    return frozenset(allowed), (int(Kind.MAP) in allowed)
+
+
+def compute_adaptive_cfg(base: ExitTeacherConfig, rolling_wr: float | None) -> ExitTeacherConfig:
+    """Adapt combat/macro danger & skip pwin thresholds to rolling observed scout win rate.
+
+    Prevents both 54%-WR over-triggering (searching 200+ decs/game) and 87%-WR saturation.
+    Returns ``base`` unchanged when ``adaptive_danger`` is False or ``rolling_wr`` is None.
+    """
+    if (not base.adaptive_danger) or rolling_wr is None or (not math.isfinite(rolling_wr)):
+        return base
+    wr = max(0.15, min(0.95, float(rolling_wr)))
+    eff_skip = max(0.72, min(base.skip_pwin, wr + base.adaptive_skip_hi))
+    eff_danger = max(0.45, min(eff_skip - 0.04, wr + base.adaptive_danger_hi))
+    eff_act1 = max(base.min_door_pwin + 0.10, min(eff_danger - 0.05, eff_danger - base.adaptive_danger_act1_off))
+    eff_boss3_risk = max(0.60, min(base.boss3_risk_pwin, eff_skip - 0.05))
+    eff_emerg = max(base.min_door_pwin + 0.08, min(base.emergency_pwin, wr - 0.12))
+    eff_macro_skip = max(0.78, min(base.macro_skip_pwin, wr + 0.28))
+    eff_macro_card_pwin = min(base.macro_card_pwin, eff_danger)
+    eff_macro_shop_pwin = min(base.macro_shop_pwin, eff_danger)
+    return dataclasses.replace(
+        base,
+        skip_pwin=round(eff_skip, 4),
+        danger_pwin=round(eff_danger, 4),
+        act1_danger_pwin=round(eff_act1, 4),
+        boss3_risk_pwin=round(eff_boss3_risk, 4),
+        emergency_pwin=round(eff_emerg, 4),
+        macro_skip_pwin=round(eff_macro_skip, 4),
+        macro_card_pwin=round(eff_macro_card_pwin, 4),
+        macro_shop_pwin=round(eff_macro_shop_pwin, 4),
+    )
+
+
+def action_entropy(reps: list[dict[str, Any]]) -> float:
+    """Shannon entropy (nats) over canonical action ``group_prob``s."""
+    h = 0.0
+    for r in reps:
+        p = float(r.get("group_prob", 0.0))
+        if p > 1e-12:
+            h -= p * math.log(p)
+    return h
+
+
+def combat_turn_threat(f: Frame) -> tuple[bool, float]:
+    """Public-info combat threat check: lethal/heavy unblocked incoming damage or low HP (<45%)."""
+    hp = 0
+    max_hp = 0
+    creatures = f.table(Table.CREATURES)
+    for row in creatures:
+        if int(row[CreatureCol.KIND]) == int(CreatureKind.PLAYER):
+            hp = int(row[CreatureCol.HP])
+            max_hp = int(row[CreatureCol.MAX_HP])
+            break
+    hp_frac = (hp / max_hp) if max_hp > 0 else 1.0
+    turn_tbl = f.turn
+    if turn_tbl is not None and len(turn_tbl) > 0:
+        t0 = turn_tbl[0]
+        t_hp = int(t0[TurnCol.HP])
+        hp_loss_now = int(t0[TurnCol.HP_LOSS_NOW])
+        flags = int(t0[TurnCol.FLAGS])
+        lethal_now = bool(flags & int(TurnFlag.LETHAL_NOW))
+        ref_hp = t_hp if t_hp > 0 else hp
+        heavy_hit = (ref_hp > 0) and (hp_loss_now >= max(10, int(0.25 * ref_hp)))
+        return (lethal_now or heavy_hit or (hp_frac < 0.45)), hp_frac
+    return (hp_frac < 0.45), hp_frac
+
+
+def _is_boss_b_or_post_ba(act: int, bosses_won: int, ascension: int) -> bool:
+    """True at A10+ Act-3 Boss-B door / post-Boss-A transition or inside Boss-B combat (raw pwin Brier=0.03)."""
+    return (act >= 2) and (ascension >= 10) and (bosses_won >= 3)
+
+
+def _predict_pwin(
+    act: int,
+    bosses_won: int,
+    ascension: int,
+    vh: dict[str, float],
+    calibrator: OnlinePwinCalibrator | None,
+) -> float:
+    """Calibrated pwin for Acts 1-2 & Act-3 pre-Boss-B; sharp raw pwin at A10+ Boss-B / post-Boss-A."""
+    if calibrator is None or _is_boss_b_or_post_ba(act, bosses_won, ascension):
+        return float(vh["pwin"])
+    return calibrator.predict(act, vh["pwin_logit"])
 
 
 def should_trigger_fight(
@@ -214,14 +349,24 @@ def should_trigger_fight(
 ) -> tuple[bool, str]:
     """High-yield fight filter: Act-3 Bosses (BA/BB), Act-1/2 Bosses, Act-1/2/3 Elites, optional emergency hallways."""
     is_boss = room_name == "Boss"
+    if cfg.only_boss_act > 0:
+        if not (is_boss and act_idx == (cfg.only_boss_act - 1)):
+            return False, ""
+    if cfg.min_act > 0 and act_idx < cfg.min_act:
+        return False, ""
+    if cfg.boss3_only and not (act_idx == 2 and is_boss):
+        return False, ""
+    if cfg.min_door_pwin > 0.0 and door_pwin < cfg.min_door_pwin:
+        if not (act_idx == 2 and is_boss and door_pwin >= 0.5 * cfg.min_door_pwin):
+            return False, "skip_low_door_pwin"
     if act_idx == 2 and is_boss:
         return True, "boss3"
     if act_idx in (0, 1) and is_boss:
         thr = cfg.act1_danger_pwin if act_idx == 0 else cfg.danger_pwin
-        return (door_pwin < thr), f"boss_act{act_idx + 1}"
+        return (thr >= 1.0 or door_pwin < thr), f"boss_act{act_idx + 1}"
     if room_name == "Elite":
         thr = cfg.act1_danger_pwin if act_idx == 0 else cfg.danger_pwin
-        return (door_pwin < thr), f"danger_act{act_idx + 1}_elite"
+        return (thr >= 1.0 or door_pwin < thr), f"danger_act{act_idx + 1}_elite"
     if cfg.emergency_hallway and door_pwin < cfg.emergency_pwin:
         return True, f"emerg_act{act_idx + 1}_{room_name.lower()}"
     return False, ""
@@ -243,41 +388,86 @@ def should_trigger_decision(
     checked_potion_turn: bool,
     checked_end_turn_turn: bool,
     cfg: ExitTeacherConfig,
+    ep_combat_decs: int = 0,
+    entropy: float | None = None,
+    is_threatened: bool = False,
 ) -> tuple[bool, str]:
-    """Per-turn budgeted trigger (<= max_decs_per_turn per round, skipping cur_pwin >= skip_pwin)."""
+    """Per-turn budgeted trigger (<= max_decs_per_turn per round) with optional empty-search pre-filters
+    that protect p < 0.001 combat blind spots (Boss-3 END_TURN/potion, CARD_SELECT, threatened potion)."""
+    if cfg.max_combat_decs_ep > 0 and ep_combat_decs >= cfg.max_combat_decs_ep:
+        return False, "ep_cap"
     fight_cap = cfg.boss3_max_decs if is_boss3 else cfg.other_max_decs
     if fight_decs_searched >= fight_cap:
         return False, ""
     if turn_decs_searched >= cfg.max_decs_per_turn:
         return False, ""
-    if cur_pwin >= cfg.skip_pwin:
-        return False, ""
+    if cur_pwin >= cfg.skip_pwin and not (cfg.only_boss_act > 0 and cfg.skip_pwin >= 1.0):
+        return False, "skip_high_pwin"
+    if cfg.min_pwin > 0.0:
+        eff_min = (0.5 * cfg.min_pwin) if has_potion else cfg.min_pwin
+        if cur_pwin < eff_min:
+            return False, "skip_low_pwin"
+
+    is_confident = (cfg.max_top1_prob > 0.0 and greedy_gp >= cfg.max_top1_prob) or (
+        cfg.min_entropy > 0.0 and entropy is not None and entropy < cfg.min_entropy
+    )
+    skipped_conf = False
 
     if is_boss3:
+        eff_b3_risk = math.inf if (cfg.only_boss_act == 3 and cfg.boss3_risk_pwin >= 1.0) else cfg.boss3_risk_pwin
+        eff_b3_safety = math.inf if (cfg.only_boss_act == 3 and cfg.boss3_safety_pwin >= 1.0) else cfg.boss3_safety_pwin
         if is_turn_start:
-            return True, "turn_start"
-        if is_card_select and (not checked_card_select_turn) and cur_pwin < cfg.boss3_safety_pwin:
+            if (not is_confident) or (cur_pwin < eff_b3_risk) or is_threatened:
+                return True, "turn_start"
+            skipped_conf = True
+        if is_card_select and (not checked_card_select_turn) and cur_pwin < eff_b3_safety:
             return True, "card_select"
         if greedy_gp < cfg.greedy_uncertain:
-            return True, "uncertain"
-        if has_potion and (not checked_potion_turn) and cur_pwin < cfg.boss3_safety_pwin:
-            return True, "potion_check"
-        if has_end_turn and (not greedy_is_end) and (not checked_end_turn_turn) and cur_pwin < cfg.boss3_risk_pwin:
+            if not is_confident:
+                return True, "uncertain"
+            skipped_conf = True
+        if has_potion and (not checked_potion_turn) and cur_pwin < eff_b3_safety:
+            if (not is_confident) or (cur_pwin < eff_b3_risk) or is_threatened:
+                return True, "potion_check"
+            skipped_conf = True
+        if has_end_turn and (not greedy_is_end) and (not checked_end_turn_turn) and cur_pwin < eff_b3_risk:
             return True, "end_turn_check"
-        return False, ""
+        return False, ("skip_conf" if skipped_conf else "")
 
     # Non-Boss-3 danger fight (Act-1/2 Boss or Act-1/2/3 Elite)
-    if is_turn_start and cur_pwin < cfg.danger_pwin:
-        return True, "turn_start"
-    if is_card_select and (not checked_card_select_turn) and cur_pwin < cfg.danger_pwin:
+    eff_danger = cfg.danger_pwin
+    eff_risk = cfg.boss3_risk_pwin
+    if cfg.only_boss_act in (1, 2):
+        if cfg.only_boss_act == 1:
+            eff_danger = max(eff_danger, cfg.act1_danger_pwin)
+        if eff_danger >= 1.0:
+            eff_danger = math.inf
+        eff_risk = max(eff_risk, eff_danger)
+    if is_turn_start and cur_pwin < eff_danger:
+        if (not is_confident) or is_threatened:
+            return True, "turn_start"
+        skipped_conf = True
+    if is_card_select and (not checked_card_select_turn) and cur_pwin < eff_danger:
         return True, "card_select"
-    if greedy_gp < cfg.other_uncertain and cur_pwin < cfg.boss3_risk_pwin:
-        return True, "uncertain"
-    if has_potion and (not checked_potion_turn) and cur_pwin < cfg.danger_pwin:
-        return True, "potion_check"
-    if has_end_turn and (not greedy_is_end) and (not checked_end_turn_turn) and cur_pwin < cfg.danger_pwin:
-        return True, "end_turn_check"
-    return False, ""
+    if greedy_gp < cfg.other_uncertain and cur_pwin < eff_risk:
+        if not is_confident:
+            return True, "uncertain"
+        skipped_conf = True
+    if has_potion and (not checked_potion_turn) and cur_pwin < eff_danger:
+        if (not is_confident) or is_threatened:
+            return True, "potion_check"
+        skipped_conf = True
+    if (
+        (not cfg.skip_non_boss3_end_turn)
+        and has_end_turn
+        and (not greedy_is_end)
+        and (not checked_end_turn_turn)
+        and cur_pwin < eff_danger
+    ):
+        if not is_confident:
+            return True, "end_turn_check"
+        skipped_conf = True
+    return False, ("skip_conf" if skipped_conf else "")
 
 
 def passes_emission_filter(
@@ -295,6 +485,36 @@ def passes_emission_filter(
     if is_boss3:
         return (gain_all > cfg.boss3_min_gain) and (t_all >= cfg.boss3_min_t) and (gain_s2 > cfg.boss3_min_s2)
     return (gain_all > cfg.other_min_gain) and (t_all >= cfg.other_min_t) and (gain_s2 > cfg.other_min_s2)
+
+
+def should_expand_s3(
+    *,
+    is_boss3: bool,
+    gain_all: float,
+    t_all: float,
+    gain_s2: float,
+    dv_after: float,
+    cfg: ExitTeacherConfig,
+    is_macro: bool = False,
+) -> bool:
+    """Borderline Stage-3 CRN expansion when Stage-2 shows positive gain & dv>0 but t_lo <= t < min_t."""
+    if is_macro:
+        if cfg.macro_m3 <= 0 or not (dv_after > 0.0):
+            return False
+        min_gain, min_t, min_s2, t_lo = cfg.macro_min_gain, cfg.macro_min_t, cfg.macro_min_s2, cfg.macro_s3_t_lo
+    else:
+        if cfg.m3 <= 0:
+            return False
+        if cfg.require_dv_positive and not (dv_after > 0.0):
+            return False
+        t_lo = cfg.s3_t_lo
+        if is_boss3:
+            min_gain, min_t, min_s2 = cfg.boss3_min_gain, cfg.boss3_min_t, cfg.boss3_min_s2
+        else:
+            min_gain, min_t, min_s2 = cfg.other_min_gain, cfg.other_min_t, cfg.other_min_s2
+    if math.isnan(gain_all) or math.isnan(t_all) or math.isnan(gain_s2):
+        return False
+    return (gain_all > min_gain) and (gain_s2 > min_s2) and (t_lo <= t_all < min_t)
 
 
 def should_trigger_macro(
@@ -317,7 +537,7 @@ def should_trigger_macro(
     """Fair-play Macro ExIt trigger (excludes CRYSTAL/REWARD; MAP triggers ONLY on greedy_gp < 0.70)."""
     if not (cfg.enable_macro or cfg.macro_v3) or n_unique <= 1:
         return False, ""
-    if kind not in MACRO_ELIGIBLE_KINDS:
+    if kind not in MACRO_ELIGIBLE_KINDS or kind not in cfg.macro_kinds:
         return False, ""
     max_ep = cfg.macro_v3_max_per_episode if cfg.macro_v3 else cfg.macro_max_per_episode
     if macro_decs_episode >= max_ep:
@@ -341,6 +561,8 @@ def should_trigger_macro(
                 return False, ""
 
     if cur_pwin >= cfg.macro_skip_pwin:
+        return False, ""
+    if cfg.macro_min_pwin > 0.0 and cur_pwin < cfg.macro_min_pwin:
         return False, ""
 
     if kind == Kind.EVENT:
@@ -453,10 +675,18 @@ def is_macro_horizon_reached(
     start_floor: int,
     steps: int,
     cfg: ExitTeacherConfig,
+    ascension: int = 10,
 ) -> bool:
-    """True once a GAME_FLAGS macro rollout reaches a clean non-combat valuation horizon."""
+    """True once a GAME_FLAGS macro rollout reaches a clean valuation horizon."""
     if not fr.is_obs:
         return True
+    mode = cfg.macro_horizon_mode
+    if mode == "act_boss":
+        return is_macro_v3_horizon_reached(fr, start_act=start_act, ascension=ascension, steps=steps, cfg=cfg)
+    if mode == "act3_terminal" and start_act >= 2:
+        return False
+    if mode == "act3_boss_b" and start_act >= 2:
+        return is_macro_v3_horizon_reached(fr, start_act=start_act, ascension=ascension, steps=steps, cfg=cfg)
     if int(fr.gvals[G.IN_COMBAT]) != 0:
         return False
     act = int(fr.gvals[G.ACT_INDEX])
@@ -507,7 +737,7 @@ def _is_macro_v3_boss_b_door(
     cfg: ExitTeacherConfig,
 ) -> bool:
     return (
-        cfg.macro_v3
+        (cfg.macro_v3 or cfg.macro_horizon_mode in ("act3_boss_b", "act_boss"))
         and start_act >= 2
         and ascension >= 10
         and fr.is_obs
@@ -531,12 +761,12 @@ def _is_macro_horizon_hit(
             fr, start_act=start_act, ascension=ascension, steps=steps, cfg=cfg
         )
     return is_macro_horizon_reached(
-        fr, start_act=start_act, start_floor=start_floor, steps=steps, cfg=cfg
+        fr, start_act=start_act, start_floor=start_floor, steps=steps, cfg=cfg, ascension=ascension
     )
 
 
 def _macro_step_cap(cfg: ExitTeacherConfig) -> int:
-    if cfg.macro_v3:
+    if cfg.macro_v3 or cfg.macro_horizon_mode != "floors":
         return cfg.macro_v3_max_child_steps
     return (
         cfg.combat_max_child_steps + cfg.macro_max_child_steps
@@ -557,9 +787,7 @@ def _score_macro_horizon_frame(
     """Score a Macro horizon frame: raw pwin at Act-3 A10 Boss-B door (Brier 0.03), else calibrated if enabled."""
     if _is_macro_v3_boss_b_door(fr, start_act=start_act, ascension=ascension, cfg=cfg):
         return float(vh["pwin"])
-    if calibrator is not None:
-        return calibrator.predict(int(fr.gvals[G.ACT_INDEX]), vh["pwin_logit"])
-    return float(vh["pwin"])
+    return _predict_pwin(int(fr.gvals[G.ACT_INDEX]), int(fr.gvals[G.BOSSES_WON]), ascension, vh, calibrator)
 
 
 def should_expand_macro_v3_stage(
@@ -755,7 +983,9 @@ class Player:
         if ctx is not None:
             c = ctx.tok.config
             history = PublicHistory(ctx.tok.width) if c.public_history else None
-            cycle = CycleBan(ctx.tok.vocab, commit_select=c.commit_select, removal=ctx.removal, mode=c.rules_mode)
+            cycle = CycleBan(ctx.tok.vocab, commit_select=c.commit_select, removal=ctx.removal, mode=c.rules_mode,
+                             mask_dominated_potion_discard=c.mask_dominated_potion_discard,
+                             mask_reward_relic_before_card=c.mask_reward_relic_before_card)
         self.history, self.cycle = history, cycle
 
     def fork(self) -> "Player":
@@ -954,8 +1184,10 @@ def legal_action_stats(
     return reps, greedy_gp, has_end_turn, has_potion, finite.astype(np.bool_)
 
 
-def select_candidates(reps: list[dict[str, Any]], max_k: int) -> list[dict[str, Any]]:
-    """Select up to ``max_k`` canonical candidates: greedy, top-1 alt, END_TURN, best_potion, then fill."""
+def select_candidates(
+    reps: list[dict[str, Any]], max_k: int, *, reserve_end_turn: bool = True
+) -> list[dict[str, Any]]:
+    """Select up to ``max_k`` canonical candidates: greedy, top-1 alt, optional END_TURN, best_potion, then fill."""
     chosen: dict[int, dict[str, Any]] = {}
 
     def add(rep: dict[str, Any], reason: str) -> None:
@@ -969,14 +1201,15 @@ def select_candidates(reps: list[dict[str, Any]], max_k: int) -> list[dict[str, 
         [x for x in reps if (not x["is_greedy"]) and x["verb"] != Verb.DISCARD_POTION],
         key=lambda x: (-x["group_prob"], -x["prob"], x["row"]),
     )
-    n_top = 2 if max_k >= 5 else 1
+    n_top = 2 if (max_k >= 5 or not reserve_end_turn) else 1
     for rep in non_greedy[:n_top]:
         if len(chosen) < max_k:
             add(rep, "top_policy")
-    for rep in non_greedy:
-        if rep["verb"] == Verb.END_TURN and rep["row"] not in chosen and len(chosen) < max_k:
-            add(rep, "end_turn")
-            break
+    if reserve_end_turn:
+        for rep in non_greedy:
+            if rep["verb"] == Verb.END_TURN and rep["row"] not in chosen and len(chosen) < max_k:
+                add(rep, "end_turn")
+                break
     pot_reps = sorted(
         [x for x in non_greedy if x["verb"] == Verb.USE_POTION and x["row"] not in chosen],
         key=lambda x: (-x["logit"], x["row"]),
@@ -1125,7 +1358,9 @@ def _is_final_boss_win_obs(fr: Frame, ascension: int) -> bool:
     if not fr.is_obs or int(fr.gvals[G.IN_COMBAT]) != 0:
         return False
     bosses_needed = 4 if ascension >= 10 else 3
-    return int(fr.gvals[G.BOSSES_WON]) >= bosses_needed or int(fr.gvals[G.TOTAL_FLOOR]) >= 49
+    if int(fr.gvals[G.BOSSES_WON]) >= bosses_needed:
+        return True
+    return ascension < 10 and int(fr.gvals[G.TOTAL_FLOOR]) >= 49
 
 
 class _ChildAbortedError(RuntimeError):
@@ -1149,19 +1384,28 @@ def eval_candidates_on_seeds(
     pids: list[int],
     calibrator: OnlinePwinCalibrator | None = None,
     max_child_steps: int = 1200,
+    joint_double_boss: bool = False,
 ) -> dict[int, list[dict[str, float]]]:
     assert f.is_obs and int(f.gvals[G.IN_COMBAT]) == 1
     if isinstance(host, NativeBatchHost):
         return _eval_candidates_native_batch(
-            ctx, host, f, player, cand_rows, seeds, ascension, calibrator=calibrator, max_child_steps=max_child_steps
+            ctx, host, f, player, cand_rows, seeds, ascension, calibrator=calibrator,
+            max_child_steps=max_child_steps, joint_double_boss=joint_double_boss,
         )
     assert listener is not None
+    eff_step_cap = (max_child_steps * 2) if (joint_double_boss and max_child_steps > 0) else max_child_steps
     out: dict[int, list[dict[str, float]]] = {r: [] for r in cand_rows}
     jobs = [(r, w) for r in cand_rows for w in range(len(seeds))]
     for lo in range(0, len(jobs), CHUNK_FORK):
         chunk = jobs[lo : lo + CHUNK_FORK]
         tag_box[0] += 1
-        got = fork_fight_kids(host, f, [seeds[w] for _, w in chunk], tag_box[0], listener, sock_path)
+        if joint_double_boss:
+            got_opt = fork_macro_kids(host, f, [seeds[w] for _, w in chunk], tag_box[0], listener, sock_path)
+            if got_opt is None:
+                raise _ChildAbortedError("joint_double_boss GAME_FLAGS fork refused")
+            got = got_opt
+        else:
+            got = fork_fight_kids(host, f, [seeds[w] for _, w in chunk], tag_box[0], listener, sock_path)
         batch: list[dict[str, Any]] = []
         for (row, w), (s, pid, first) in zip(chunk, got):
             pids.append(pid)
@@ -1233,18 +1477,39 @@ def eval_candidates_on_seeds(
                             need_pwin.append((rec, final_fr, e["player"]))
                     else:
                         fr = parse_frame(raw)
-                        if fr.is_terminal and fr.result not in (Result.WIN, Result.LOSS):
-                            raise _ChildAbortedError(f"combat child {e['pid']} aborted terminal: {fr.result}")
-                        if not fr.is_obs:
+                        if fr.is_terminal:
+                            e["sock"].close()
+                            if fr.result not in (Result.WIN, Result.LOSS):
+                                raise _ChildAbortedError(f"combat child {e['pid']} aborted terminal: {fr.result}")
+                            if not joint_double_boss:
+                                raise _ChildAbortedError(
+                                    f"combat child {e['pid']} unexpected terminal without MSG_FIGHT_END: {fr.result}"
+                                )
+                            won = bool(fr.result == Result.WIN)
+                            done_recs.append(
+                                {
+                                    "cand_row": e["cand_row"],
+                                    "w": e["w"],
+                                    "score": 1.0 if won else 0.0,
+                                    "v_after": 1.0 if won else 0.0,
+                                }
+                            )
+                        elif joint_double_boss and _is_final_boss_win_obs(fr, ascension):
+                            e["sock"].close()
+                            done_recs.append(
+                                {"cand_row": e["cand_row"], "w": e["w"], "score": 1.0, "v_after": 1.0}
+                            )
+                        elif not fr.is_obs:
                             raise _ChildAbortedError(
                                 f"combat child {e['pid']} non-obs frame: msg={fr.msg_type} result={fr.result}"
                             )
-                        if max_child_steps > 0 and e["steps"] >= max_child_steps:
-                            raise _ChildAbortedError(
-                                f"combat child {e['pid']} exceeded max_child_steps={max_child_steps}"
-                            )
-                        e["frame"] = fr
-                        nxt_batch.append(e)
+                        else:
+                            if eff_step_cap > 0 and e["steps"] >= eff_step_cap:
+                                raise _ChildAbortedError(
+                                    f"combat child {e['pid']} exceeded max_child_steps={eff_step_cap}"
+                                )
+                            e["frame"] = fr
+                            nxt_batch.append(e)
                 batch = nxt_batch
         finally:
             for e in batch:
@@ -1252,10 +1517,9 @@ def eval_candidates_on_seeds(
         if need_pwin:
             heads = eval_heads_batch(ctx, [(fr, pl) for _, fr, pl in need_pwin])
             for (rec, fr, _), vh in zip(need_pwin, heads):
-                if calibrator is not None:
-                    rec["score"] = calibrator.predict(int(fr.gvals[G.ACT_INDEX]), vh["pwin_logit"])
-                else:
-                    rec["score"] = vh["pwin"]
+                rec["score"] = _predict_pwin(
+                    int(fr.gvals[G.ACT_INDEX]), int(fr.gvals[G.BOSSES_WON]), ascension, vh, calibrator
+                )
                 rec["v_after"] = vh["value"]
                 done_recs.append(rec)
         for rec in done_recs:
@@ -1346,15 +1610,18 @@ def _eval_candidates_native_batch(
     ascension: int,
     calibrator: OnlinePwinCalibrator | None = None,
     max_child_steps: int = 1200,
+    joint_double_boss: bool = False,
 ) -> dict[int, list[dict[str, float]]]:
     """Option B in-process parallel ``NativeBatch`` combat rollout (zero fork/socket IPC)."""
     start_combats = int(f.gvals[G.COMBATS_WON])
+    eff_step_cap = (max_child_steps * 2) if (joint_double_boss and max_child_steps > 0) else max_child_steps
+    fork_flags = 1 if joint_double_boss else 0
     out: dict[int, list[dict[str, float]]] = {r: [] for r in cand_rows}
     jobs = [(r, w) for r in cand_rows for w in range(len(seeds))]
     for lo in range(0, len(jobs), CHUNK_FORK):
         chunk = jobs[lo : lo + CHUNK_FORK]
         try:
-            kids = host.fork_resample(f, [seeds[w] for _, w in chunk], flags=0)
+            kids = host.fork_resample(f, [seeds[w] for _, w in chunk], flags=fork_flags)
         except NativeTransportError as exc:
             raise _ChildAbortedError(f"native combat fork error: {exc}") from exc
         all_handles = [h for h, _ in kids]
@@ -1425,19 +1692,23 @@ def _eval_candidates_native_batch(
                         rec["score"] = 1.0 if won else 0.0
                         rec["v_after"] = 1.0 if won else 0.0
                         done_recs.append(rec)
-                    elif fr.is_obs and (int(fr.gvals[G.IN_COMBAT]) == 0 or int(fr.gvals[G.COMBATS_WON]) > start_combats):
+                    elif (not joint_double_boss) and fr.is_obs and (int(fr.gvals[G.IN_COMBAT]) == 0 or int(fr.gvals[G.COMBATS_WON]) > start_combats):
                         if _is_final_boss_win_obs(fr, ascension):
                             rec["score"] = 1.0
                             rec["v_after"] = 1.0
                             done_recs.append(rec)
                         else:
                             need_pwin.append((rec, fr, e["player"]))
+                    elif joint_double_boss and _is_final_boss_win_obs(fr, ascension):
+                        rec["score"] = 1.0
+                        rec["v_after"] = 1.0
+                        done_recs.append(rec)
                     elif not fr.is_obs:
                         raise _ChildAbortedError(f"native combat child non-obs frame: msg={fr.msg_type} res={fr.result}")
                     else:
-                        if max_child_steps > 0 and e["steps"] >= max_child_steps:
+                        if eff_step_cap > 0 and e["steps"] >= eff_step_cap:
                             raise _ChildAbortedError(
-                                f"native combat child {e['handle']} exceeded max_child_steps={max_child_steps}"
+                                f"native combat child {e['handle']} exceeded max_child_steps={eff_step_cap}"
                             )
                         e["frame"] = fr
                         nxt_batch.append(e)
@@ -1447,10 +1718,9 @@ def _eval_candidates_native_batch(
         if need_pwin:
             heads = eval_heads_batch(ctx, [(fr, pl) for _, fr, pl in need_pwin])
             for (rec, fr, _), vh in zip(need_pwin, heads):
-                if calibrator is not None:
-                    rec["score"] = calibrator.predict(int(fr.gvals[G.ACT_INDEX]), vh["pwin_logit"])
-                else:
-                    rec["score"] = vh["pwin"]
+                rec["score"] = _predict_pwin(
+                    int(fr.gvals[G.ACT_INDEX]), int(fr.gvals[G.BOSSES_WON]), ascension, vh, calibrator
+                )
                 rec["v_after"] = vh["value"]
                 done_recs.append(rec)
         for rec in done_recs:
@@ -1680,6 +1950,219 @@ def eval_macro_candidates_on_seeds(
     return out
 
 
+# =========================================================================== target boss door tracking
+
+
+def _seat0_hp_max(fr: Frame) -> tuple[int, int]:
+    """Return ``(hp, max_hp)`` for seat 0 from ``Table.SEATS`` (fallback to player row in ``Table.CREATURES``)."""
+    seats = fr.table(Table.SEATS)
+    if seats is not None and len(seats) > 0:
+        return int(seats[0, SeatCol.HP]), int(seats[0, SeatCol.MAX_HP])
+    creatures = fr.table(Table.CREATURES)
+    if creatures is not None and len(creatures) > 0:
+        for row in creatures:
+            if int(row[CreatureCol.KIND]) == int(CreatureKind.PLAYER):
+                return int(row[CreatureCol.HP]), int(row[CreatureCol.MAX_HP])
+    return 0, 0
+
+
+def _extract_boss_name(
+    fr: Frame,
+    vocab: Any,
+    *,
+    second: bool = False,
+    allow_creatures_fallback: bool = True,
+) -> str:
+    """Extract boss encounter name from ``G.BOSS_ENCOUNTER`` / ``G.SECOND_BOSS_ENCOUNTER``,
+    falling back to the first enemy monster in ``Table.CREATURES`` when allowed."""
+    gv = fr.gvals
+    eid = int(gv[G.SECOND_BOSS_ENCOUNTER] if second else gv[G.BOSS_ENCOUNTER])
+    if eid > 1 and "encounter" in vocab and eid < vocab.size("encounter"):
+        nm = vocab.name("encounter", eid)
+        if nm not in ("<PAD>", "<UNK>"):
+            return nm
+    if allow_creatures_fallback:
+        creatures = fr.table(Table.CREATURES)
+        if creatures is not None and len(creatures) > 0 and "monster" in vocab:
+            m_size = vocab.size("monster")
+            for row in creatures:
+                if int(row[CreatureCol.KIND]) == int(CreatureKind.ENEMY):
+                    mid = int(row[CreatureCol.MODEL_ID])
+                    if 1 < mid < m_size:
+                        nm = vocab.name("monster", mid)
+                        if nm not in ("<PAD>", "<UNK>"):
+                            return nm
+    return "" if not allow_creatures_fallback else "UNKNOWN"
+
+
+class TargetBossTracker:
+    """Per-episode boss-door tracker for focused Act-1 / Act-2 / Act-3 (A->B) paired feasibility benchmarks."""
+
+    def __init__(
+        self,
+        *,
+        only_boss_act: int,
+        ascension: int,
+        stop_after_target_boss: bool,
+        vocab: Any,
+    ) -> None:
+        self.only_boss_act = int(only_boss_act)
+        self.target_act = self.only_boss_act - 1
+        self.ascension = int(ascension)
+        self.stop_after_target_boss = bool(stop_after_target_boss)
+        self.vocab = vocab
+
+        self.door_reached: bool = False
+        self.door_finished: bool = False
+        self.stopped_early: bool = False
+        self.door_start_hp: int | None = None
+        self.door_max_hp: int | None = None
+        self.door_start_combats: int | None = None
+        self.door_boss_name: str = ""
+        self.boss_b_name: str = ""
+        self.door_won: bool = False
+        self.door_hp_end: int | None = None
+        self.door_hp_lost: int | None = None
+
+        self.boss_a_won: bool = False
+        self.boss_a_hp_end: int | None = None
+        self.boss_a_hp_lost: int | None = None
+        self.boss_b_hp_end: int | None = None
+        self.boss_b_hp_lost: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.only_boss_act in (1, 2, 3)
+
+    def observe_obs(
+        self,
+        f: Frame,
+        *,
+        act: int,
+        rname: str,
+        in_combat: bool,
+        combats_won: int,
+    ) -> bool:
+        """Observe an OBS frame. Returns True iff the episode loop should stop immediately."""
+        if (not self.enabled) or self.door_finished:
+            return False
+        if not self.door_reached:
+            if act == self.target_act and rname == "Boss" and in_combat:
+                hp, max_hp = _seat0_hp_max(f)
+                self.door_reached = True
+                self.door_start_hp = hp
+                self.door_max_hp = max_hp
+                self.door_start_combats = combats_won
+                self.door_boss_name = _extract_boss_name(f, self.vocab, second=False, allow_creatures_fallback=True)
+                if self.only_boss_act == 3 and self.ascension >= 10:
+                    b2 = _extract_boss_name(f, self.vocab, second=True, allow_creatures_fallback=False)
+                    if b2 and b2 != "UNKNOWN":
+                        self.boss_b_name = b2
+            return False
+
+        assert self.door_start_combats is not None and self.door_start_hp is not None
+        if self.only_boss_act in (1, 2):
+            if combats_won > self.door_start_combats or (not in_combat):
+                cur_hp, _ = _seat0_hp_max(f)
+                self.door_finished = True
+                self.door_won = True
+                self.door_hp_end = cur_hp
+                self.door_hp_lost = max(0, self.door_start_hp - cur_hp)
+                if self.stop_after_target_boss:
+                    self.stopped_early = True
+                    return True
+            return False
+
+        # only_boss_act == 3: track Boss A -> Boss B transition on A10+; run through to TERMINAL.
+        if self.ascension >= 10:
+            if (not self.boss_a_won) and combats_won >= self.door_start_combats + 1:
+                cur_hp, _ = _seat0_hp_max(f)
+                self.boss_a_won = True
+                self.boss_a_hp_end = cur_hp
+                self.boss_a_hp_lost = max(0, self.door_start_hp - cur_hp)
+                if (not self.boss_b_name) or self.boss_b_name == "UNKNOWN":
+                    b2 = _extract_boss_name(f, self.vocab, second=True, allow_creatures_fallback=in_combat)
+                    if b2 and b2 != "UNKNOWN":
+                        self.boss_b_name = b2
+            elif self.boss_a_won and in_combat and ((not self.boss_b_name) or self.boss_b_name == "UNKNOWN"):
+                b2 = _extract_boss_name(f, self.vocab, second=True, allow_creatures_fallback=True)
+                if b2 and b2 != "UNKNOWN":
+                    self.boss_b_name = b2
+        return False
+
+    def observe_terminal(self, f: Frame) -> None:
+        """Finalize boss-door metrics on a TERMINAL frame."""
+        if (not self.enabled) or (not self.door_reached) or self.door_finished:
+            return
+        assert self.door_start_hp is not None
+        self.door_finished = True
+        won = bool(f.result == Result.WIN)
+        cur_hp, _ = _seat0_hp_max(f)
+        if self.only_boss_act in (1, 2):
+            self.door_won = won
+            self.door_hp_end = cur_hp if won else 0
+            self.door_hp_lost = max(0, self.door_start_hp - self.door_hp_end) if won else self.door_start_hp
+            return
+
+        # only_boss_act == 3
+        self.door_won = won
+        if self.ascension >= 10:
+            if not self.boss_a_won:
+                if won:
+                    self.boss_a_won = True
+                    self.boss_a_hp_end = cur_hp
+                    self.boss_a_hp_lost = max(0, self.door_start_hp - cur_hp)
+                    self.boss_b_hp_end = cur_hp
+                    self.boss_b_hp_lost = 0
+                else:
+                    self.boss_a_won = False
+                    self.boss_a_hp_end = 0
+                    self.boss_a_hp_lost = self.door_start_hp
+                    self.boss_b_hp_end = None
+                    self.boss_b_hp_lost = None
+            else:
+                assert self.boss_a_hp_end is not None
+                self.boss_b_hp_end = cur_hp if won else 0
+                self.boss_b_hp_lost = max(0, self.boss_a_hp_end - self.boss_b_hp_end)
+            self.door_hp_end = cur_hp if won else 0
+            self.door_hp_lost = max(0, self.door_start_hp - self.door_hp_end) if won else self.door_start_hp
+        else:
+            self.boss_a_won = won
+            self.boss_a_hp_end = cur_hp if won else 0
+            self.boss_a_hp_lost = max(0, self.door_start_hp - self.boss_a_hp_end) if won else self.door_start_hp
+            self.boss_b_hp_end = None
+            self.boss_b_hp_lost = None
+            self.door_hp_end = self.boss_a_hp_end
+            self.door_hp_lost = self.boss_a_hp_lost
+
+    def to_stats(self) -> dict[str, Any]:
+        if not self.enabled:
+            return {}
+        out: dict[str, Any] = {
+            "only_boss_act": self.only_boss_act,
+            "door_reached": self.door_reached,
+            "door_boss_name": self.door_boss_name,
+            "boss_b_name": self.boss_b_name,
+            "door_start_hp": self.door_start_hp,
+            "door_max_hp": self.door_max_hp,
+            "door_won": self.door_won,
+            "door_hp_end": self.door_hp_end,
+            "door_hp_lost": self.door_hp_lost,
+            "stopped_early": self.stopped_early,
+        }
+        if self.only_boss_act == 3:
+            out.update(
+                {
+                    "boss_a_won": self.boss_a_won,
+                    "boss_a_hp_end": self.boss_a_hp_end,
+                    "boss_a_hp_lost": self.boss_a_hp_lost,
+                    "boss_b_hp_end": self.boss_b_hp_end,
+                    "boss_b_hp_lost": self.boss_b_hp_lost,
+                }
+            )
+        return out
+
+
 # =========================================================================== scout episode loop
 
 
@@ -1721,18 +2204,36 @@ def run_scout_episode(
 
     total_decs = 0
     searched_decs = 0
+    overrides = 0
     s2_decs = 0
+    s3_decs = 0
+    skip_pwin_hi = 0
+    skip_pwin_lo = 0
+    skip_conf = 0
+    s1_zero_var = 0
+    s2_rej_gain = 0
+    s2_rej_t = 0
+    s2_rej_dv = 0
     macro_supported = bool(cfg.enable_macro or cfg.macro_v3)
     macro_decs_ep = 0
     macro_s2_ep = 0
+    macro_s3_ep = 0
     macro_v3_s3_ep = 0
     macro_v3_worlds_ep = 0
     macro_emitted_ep = 0
     macro_bs_probed_ep = 0
     macro_bs_emitted_ep = 0
+    macro_skip_pwin = 0
+    macro_s1_zero_var = 0
     child_aborts_ep = 0
     cur_shop_key: tuple[int, int] | None = None
     shop_decs_visit = 0
+    tracker = TargetBossTracker(
+        only_boss_act=cfg.only_boss_act,
+        ascension=ascension,
+        stop_after_target_boss=cfg.stop_after_target_boss,
+        vocab=ctx.tok.vocab,
+    )
 
     while f.is_obs:
         gv = f.gvals
@@ -1743,6 +2244,9 @@ def run_scout_episode(
         bosses_won = int(gv[G.BOSSES_WON])
         rid = int(gv[G.ROOM_TYPE])
         rname = ctx.room_names[rid] if 0 <= rid < len(ctx.room_names) else f"Room({rid})"
+
+        if tracker.observe_obs(f, act=act, rname=rname, in_combat=in_combat, combats_won=combats_won):
+            break
 
         if not in_combat:
             cur_fight_key = None
@@ -1766,13 +2270,20 @@ def run_scout_episode(
                     cur_fight_stage = "A3-BB" if (ascension >= 10 and (bosses_won >= 3 or floor >= 49)) else "A3-BA"
                 else:
                     cur_fight_stage = f"A{act + 1}-{rname}"
-                need_door_eval = cfg.enable_combat_search or (calibrator is not None and observe_calibrator)
+                might_trigger_fight = (
+                    cfg.enable_combat_search
+                    and (cfg.min_act <= 0 or act >= cfg.min_act)
+                    and ((not cfg.boss3_only) or is_boss3)
+                    and (cfg.only_boss_act <= 0 or (rname == "Boss" and act == (cfg.only_boss_act - 1)))
+                )
+                need_door_eval = might_trigger_fight or (calibrator is not None and observe_calibrator)
                 if need_door_eval:
                     vh_door = eval_heads_one(ctx, f, player)
-                    door_logits.append((act, vh_door["pwin_logit"]))
-                    door_p = calibrator.predict(act, vh_door["pwin_logit"]) if calibrator is not None else vh_door["pwin"]
+                    if not _is_boss_b_or_post_ba(act, bosses_won, ascension):
+                        door_logits.append((act, vh_door["pwin_logit"]))
+                    door_p = _predict_pwin(act, bosses_won, ascension, vh_door, calibrator)
                     cur_fight_triggered, _ = (
-                        should_trigger_fight(act, rname, door_p, cfg) if cfg.enable_combat_search else (False, "")
+                        should_trigger_fight(act, rname, door_p, cfg) if might_trigger_fight else (False, "")
                     )
                 else:
                     cur_fight_triggered = False
@@ -1795,11 +2306,15 @@ def run_scout_episode(
 
             if len(reps) > 1:
                 vh_cur = probe_heads[0]
-                cur_pwin = calibrator.predict(act, vh_cur["pwin_logit"]) if calibrator is not None else vh_cur["pwin"]
+                cur_pwin = _predict_pwin(act, bosses_won, ascension, vh_cur, calibrator)
                 greedy_is_end = any(x["is_greedy"] and x["verb"] == Verb.END_TURN for x in reps)
                 is_sel = f.kind == Kind.CARD_SELECT
+                ent = action_entropy(reps) if cfg.min_entropy > 0.0 else None
+                is_threatened = (
+                    combat_turn_threat(f)[0] if (cfg.max_top1_prob > 0.0 or cfg.min_entropy > 0.0) else False
+                )
 
-                do_search, _ = should_trigger_decision(
+                do_search, trig_reason = should_trigger_decision(
                     is_boss3=cur_fight_is_boss3,
                     cur_pwin=cur_pwin,
                     greedy_gp=greedy_gp,
@@ -1814,32 +2329,47 @@ def run_scout_episode(
                     checked_potion_turn=(r_num in checked_pot_round),
                     checked_end_turn_turn=(r_num in checked_end_round),
                     cfg=cfg,
+                    ep_combat_decs=searched_decs,
+                    entropy=ent,
+                    is_threatened=is_threatened,
                 )
+                if not do_search:
+                    if trig_reason == "skip_high_pwin":
+                        skip_pwin_hi += 1
+                    elif trig_reason == "skip_low_pwin":
+                        skip_pwin_lo += 1
+                    elif trig_reason == "skip_conf":
+                        skip_conf += 1
 
                 if do_search:
-                    turn_decs[r_num] = turn_decs.get(r_num, 0) + 1
-                    fight_decs_searched += 1
-                    searched_decs += 1
-                    if is_sel:
-                        checked_sel_round.add(r_num)
-                    if has_potion:
-                        checked_pot_round.add(r_num)
-                    if has_end_turn and (not greedy_is_end) and (not is_turn_start):
-                        checked_end_round.add(r_num)
-
                     eff_k = cfg.max_k_card_select if (is_sel and cfg.max_k_card_select > 0) else cfg.max_k
-                    cands = select_candidates(reps, eff_k)
+                    cands = select_candidates(
+                        reps, eff_k, reserve_end_turn=(cur_fight_is_boss3 or cfg.reserve_end_turn_non_boss3)
+                    )
                     cand_rows = [c["row"] for c in cands]
                     if len(cand_rows) < 2:
                         cands = []
+                    if cands:
+                        turn_decs[r_num] = turn_decs.get(r_num, 0) + 1
+                        fight_decs_searched += 1
+                        searched_decs += 1
+                        if is_sel:
+                            checked_sel_round.add(r_num)
+                        if has_potion:
+                            checked_pot_round.add(r_num)
+                        if has_end_turn and (not greedy_is_end) and (not is_turn_start):
+                            checked_end_round.add(r_num)
+
                     best_cand = None
                     best_s1_diff = -1e9
+                    use_jdb = bool(cfg.joint_double_boss and ascension >= 10 and cur_fight_stage == "A3-BA")
                     if cands:
                         seeds_s1 = [fork_stream.next() for _ in range(cfg.m1)]
                         try:
                             res_s1 = eval_candidates_on_seeds(
                                 ctx, host, f, player, cand_rows, seeds_s1, ascension, listener, sock_path, tag_box, pids,
                                 calibrator=calibrator, max_child_steps=cfg.combat_max_child_steps,
+                                joint_double_boss=use_jdb,
                             )
                         except _ChildAbortedError:
                             child_aborts_ep += 1
@@ -1847,12 +2377,16 @@ def run_scout_episode(
                         if res_s1 is not None:
                             base_s1 = [x["score"] for x in res_s1[greedy_row]]
                             base_s1_mean = float(np.mean(base_s1))
+                            all_s1_scores = list(base_s1)
                             for c in cands[1:]:
                                 alt_s1 = [x["score"] for x in res_s1[c["row"]]]
+                                all_s1_scores.extend(alt_s1)
                                 d1 = float(np.mean(alt_s1)) - base_s1_mean
                                 if d1 > best_s1_diff:
                                     best_s1_diff = d1
                                     best_cand = c
+                            if max(all_s1_scores) - min(all_s1_scores) < 1e-9:
+                                s1_zero_var += 1
 
                     if best_cand is not None and best_s1_diff > cfg.s1_gate and cfg.m2 > 0:
                         s2_decs += 1
@@ -1862,6 +2396,7 @@ def run_scout_episode(
                                 ctx, host, f, player, [greedy_row, best_cand["row"]], seeds_s2, ascension,
                                 listener, sock_path, tag_box, pids, calibrator=calibrator,
                                 max_child_steps=cfg.combat_max_child_steps,
+                                joint_double_boss=use_jdb,
                             )
                         except _ChildAbortedError:
                             child_aborts_ep += 1
@@ -1881,7 +2416,45 @@ def run_scout_episode(
                         alt_v = [x["v_after"] for x in res_s1[best_cand["row"]]] + [x["v_after"] for x in res_s2[best_cand["row"]]]
                         dv_all = float(np.mean(alt_v) - np.mean(base_v))
 
-                        if passes_emission_filter(
+                        # Optional Stage-3 borderline CRN confirmation (recovers A3-BB +15-20pp binary & noisy rescues)
+                        s3_aborted = False
+                        if should_expand_s3(
+                            is_boss3=cur_fight_is_boss3,
+                            gain_all=d_all,
+                            t_all=t_all,
+                            gain_s2=d2_mean,
+                            dv_after=dv_all,
+                            cfg=cfg,
+                            is_macro=False,
+                        ):
+                            s3_decs += 1
+                            seeds_s3 = [fork_stream.next() for _ in range(cfg.m3)]
+                            try:
+                                res_s3 = eval_candidates_on_seeds(
+                                    ctx, host, f, player, [greedy_row, best_cand["row"]], seeds_s3, ascension,
+                                    listener, sock_path, tag_box, pids, calibrator=calibrator,
+                                    max_child_steps=cfg.combat_max_child_steps,
+                                    joint_double_boss=use_jdb,
+                                )
+                            except _ChildAbortedError:
+                                child_aborts_ep += 1
+                                res_s3 = None
+                            if res_s3 is None:
+                                s3_aborted = True
+                            else:
+                                base_s3 = [x["score"] for x in res_s3[greedy_row]]
+                                alt_s3 = [x["score"] for x in res_s3[best_cand["row"]]]
+                                base_s2 = base_s2 + base_s3
+                                alt_s2 = alt_s2 + alt_s3
+                                d2_mean, _, _ = paired_stats(alt_s2, base_s2)
+                                base_all = base_s1 + base_s2
+                                alt_all = [x["score"] for x in res_s1[best_cand["row"]]] + alt_s2
+                                d_all, _, t_all = paired_stats(alt_all, base_all)
+                                base_v = base_v + [x["v_after"] for x in res_s3[greedy_row]]
+                                alt_v = alt_v + [x["v_after"] for x in res_s3[best_cand["row"]]]
+                                dv_all = float(np.mean(alt_v) - np.mean(base_v))
+
+                        if (not s3_aborted) and passes_emission_filter(
                             is_boss3=cur_fight_is_boss3,
                             gain_all=d_all,
                             t_all=t_all,
@@ -1929,11 +2502,29 @@ def run_scout_episode(
                                     cand_p_old=cand_p_old,
                                 )
                             )
+                        elif not s3_aborted:
+                            min_g = cfg.boss3_min_gain if cur_fight_is_boss3 else cfg.other_min_gain
+                            min_s2 = cfg.boss3_min_s2 if cur_fight_is_boss3 else cfg.other_min_s2
+                            min_t = cfg.boss3_min_t if cur_fight_is_boss3 else cfg.other_min_t
+                            if cfg.require_dv_positive and not (dv_all > 0.0):
+                                s2_rej_dv += 1
+                            elif not (d_all > min_g and d2_mean > min_s2):
+                                s2_rej_gain += 1
+                            elif not (t_all >= min_t):
+                                s2_rej_t += 1
 
+            if chosen_row != greedy_row:
+                overrides += 1
             probe_player.record(f, probe_samp[0], chosen_row)
             player = probe_player
             f = host.step(chosen_row)
-        elif (not in_combat) and macro_supported and f.n_actions > 1 and f.kind in MACRO_ELIGIBLE_KINDS:
+        elif (
+            (not in_combat)
+            and macro_supported
+            and f.n_actions > 1
+            and f.kind in MACRO_ELIGIBLE_KINDS
+            and f.kind in cfg.macro_kinds
+        ):
             if f.kind == Kind.SHOP:
                 skey = (act, floor)
                 if skey != cur_shop_key:
@@ -1950,7 +2541,7 @@ def run_scout_episode(
                 seats_tbl = f.table(Table.SEATS)
                 gold = int(seats_tbl[0, SeatCol.GOLD]) if len(seats_tbl) > 0 else 0
                 vh_cur = probe_heads[0]
-                cur_pwin = calibrator.predict(act, vh_cur["pwin_logit"]) if calibrator is not None else vh_cur["pwin"]
+                cur_pwin = _predict_pwin(act, bosses_won, ascension, vh_cur, calibrator)
                 has_bs = (
                     f.kind == Kind.CARD_REWARD
                     and cfg.macro_blindspot_prob > 0.0
@@ -1978,6 +2569,8 @@ def run_scout_episode(
                     probe_u=probe_u,
                     act_idx=act,
                 )
+                if (not do_macro) and (cur_pwin >= cfg.macro_skip_pwin or (cfg.macro_min_pwin > 0.0 and cur_pwin < cfg.macro_min_pwin)):
+                    macro_skip_pwin += 1
                 if do_macro:
                     if macro_reason == "card_reward_blindspot":
                         macro_bs_probed_ep += 1
@@ -2016,14 +2609,18 @@ def run_scout_episode(
                                 shop_decs_visit += 1
                             base_s1 = [x["score"] for x in res_s1[greedy_row]]
                             base_s1_mean = float(np.mean(base_s1))
+                            all_ms1 = list(base_s1)
                             best_cand = None
                             best_s1_diff = -1e9
                             for c in cands[1:]:
                                 alt_s1 = [x["score"] for x in res_s1[c["row"]]]
+                                all_ms1.extend(alt_s1)
                                 d1 = float(np.mean(alt_s1)) - base_s1_mean
                                 if d1 > best_s1_diff:
                                     best_s1_diff = d1
                                     best_cand = c
+                            if max(all_ms1) - min(all_ms1) < 1e-9:
+                                macro_s1_zero_var += 1
 
                             if best_cand is not None:
                                 base_all = list(base_s1)
@@ -2146,14 +2743,18 @@ def run_scout_episode(
                                 shop_decs_visit += 1
                             base_s1 = [x["score"] for x in res_s1[greedy_row]]
                             base_s1_mean = float(np.mean(base_s1))
+                            all_ms1 = list(base_s1)
                             best_cand = None
                             best_s1_diff = -1e9
                             for c in cands[1:]:
                                 alt_s1 = [x["score"] for x in res_s1[c["row"]]]
+                                all_ms1.extend(alt_s1)
                                 d1 = float(np.mean(alt_s1)) - base_s1_mean
                                 if d1 > best_s1_diff:
                                     best_s1_diff = d1
                                     best_cand = c
+                            if max(all_ms1) - min(all_ms1) < 1e-9:
+                                macro_s1_zero_var += 1
 
                             if best_cand is not None and best_s1_diff > cfg.macro_s1_gate and cfg.macro_m2 > 0:
                                 macro_s2_ep += 1
@@ -2180,7 +2781,41 @@ def run_scout_episode(
                                     dv_all = float(np.mean(alt_v) - np.mean(base_v))
                                     is_anc = f.kind == Kind.EVENT and bool(int(gv[G.EVENT_FLAGS]) & int(EventFlag.ANCIENT))
 
-                                    if passes_macro_emission_filter(
+                                    # Optional Macro Stage-3 borderline CRN confirmation
+                                    m3_aborted = False
+                                    if should_expand_s3(
+                                        is_boss3=False,
+                                        gain_all=d_all,
+                                        t_all=t_all,
+                                        gain_s2=d2_mean,
+                                        dv_after=dv_all,
+                                        cfg=cfg,
+                                        is_macro=True,
+                                    ):
+                                        macro_s3_ep += 1
+                                        seeds_s3 = [fork_stream.next() for _ in range(cfg.macro_m3)]
+                                        try:
+                                            res_s3 = eval_macro_candidates_on_seeds(
+                                                ctx, host, f, player, [greedy_row, best_cand["row"]], seeds_s3,
+                                                ascension, cfg, listener, sock_path, tag_box, pids, calibrator=calibrator,
+                                            )
+                                        except _ChildAbortedError:
+                                            child_aborts_ep += 1
+                                            res_s3 = None
+                                        if res_s3 is None:
+                                            m3_aborted = True
+                                        else:
+                                            base_s2 = base_s2 + [x["score"] for x in res_s3[greedy_row]]
+                                            alt_s2 = alt_s2 + [x["score"] for x in res_s3[best_cand["row"]]]
+                                            d2_mean, _, _ = paired_stats(alt_s2, base_s2)
+                                            base_all = base_s1 + base_s2
+                                            alt_all = [x["score"] for x in res_s1[best_cand["row"]]] + alt_s2
+                                            d_all, _, t_all = paired_stats(alt_all, base_all)
+                                            base_v = base_v + [x["v_after"] for x in res_s3[greedy_row]]
+                                            alt_v = alt_v + [x["v_after"] for x in res_s3[best_cand["row"]]]
+                                            dv_all = float(np.mean(alt_v) - np.mean(base_v))
+
+                                    if (not m3_aborted) and passes_macro_emission_filter(
                                         is_ancient=is_anc,
                                         gain_all=d_all,
                                         t_all=t_all,
@@ -2232,6 +2867,8 @@ def run_scout_episode(
                                             )
                                         )
 
+            if chosen_row != greedy_row:
+                overrides += 1
             probe_player.record(f, probe_samp[0], chosen_row)
             player = probe_player
             f = host.step(chosen_row)
@@ -2244,9 +2881,11 @@ def run_scout_episode(
         total_decs += 1
         assert total_decs <= MAX_DECISIONS + 5
 
-    assert f.is_terminal
-    won = bool(f.result == Result.WIN)
-    if calibrator is not None and observe_calibrator and f.result in (Result.WIN, Result.LOSS):
+    if not tracker.stopped_early:
+        assert f.is_terminal
+        tracker.observe_terminal(f)
+    won = bool(f.is_terminal and f.result == Result.WIN)
+    if calibrator is not None and observe_calibrator and f.is_terminal and f.result in (Result.WIN, Result.LOSS):
         for d_act, d_logit in door_logits:
             calibrator.observe(d_act, d_logit, won)
     stats: dict[str, Any] = {
@@ -2258,12 +2897,24 @@ def run_scout_episode(
         "b3a": entered_b3a,
         "decisions": total_decs,
         "searched_decs": searched_decs,
+        "overrides": overrides,
         "s2_decs": s2_decs,
         "emitted": len(emitted),
         "child_aborts": child_aborts_ep,
         "version": ctx.version,
         "wall_s": round(time.monotonic() - t0, 2),
+        "skip_pwin_hi": skip_pwin_hi,
+        "skip_pwin_lo": skip_pwin_lo,
+        "skip_conf": skip_conf,
+        "s1_zero_var": s1_zero_var,
+        "s2_rej_gain": s2_rej_gain,
+        "s2_rej_t": s2_rej_t,
+        "s2_rej_dv": s2_rej_dv,
     }
+    if tracker.enabled:
+        stats.update(tracker.to_stats())
+    if cfg.m3 > 0:
+        stats["s3_decs"] = s3_decs
     if cfg.enable_macro or cfg.macro_v3:
         stats.update(
             {
@@ -2271,8 +2922,12 @@ def run_scout_episode(
                 "macro_searched": macro_decs_ep,
                 "macro_s2": macro_s2_ep,
                 "macro_emitted": macro_emitted_ep,
+                "macro_skip_pwin": macro_skip_pwin,
+                "macro_s1_zero_var": macro_s1_zero_var,
             }
         )
+        if cfg.macro_m3 > 0 and not cfg.macro_v3:
+            stats["macro_s3"] = macro_s3_ep
         if cfg.macro_v3:
             stats.update(
                 {
@@ -2298,6 +2953,8 @@ def run_greedy_control_episode(
     ascension: int,
     run_seed: str,
     collect_door_logits: bool = False,
+    only_boss_act: int = 0,
+    stop_after_target_boss: bool = False,
 ) -> tuple[dict[str, Any], list[tuple[int, float]]]:
     """Pure greedy 0-fork Control episode on ``run_seed`` for paired A/B lift measurement.
 
@@ -2312,6 +2969,12 @@ def run_greedy_control_episode(
     cur_fight_key: tuple[int, int] | None = None
     entered_b3a = False
     total_decs = 0
+    tracker = TargetBossTracker(
+        only_boss_act=only_boss_act,
+        ascension=ascension,
+        stop_after_target_boss=stop_after_target_boss,
+        vocab=ctx.tok.vocab,
+    )
 
     while f.is_obs:
         gv = f.gvals
@@ -2322,6 +2985,9 @@ def run_greedy_control_episode(
         rid = int(gv[G.ROOM_TYPE])
         rname = ctx.room_names[rid] if 0 <= rid < len(ctx.room_names) else f"Room({rid})"
         is_new_fight = False
+
+        if tracker.observe_obs(f, act=act, rname=rname, in_combat=in_combat, combats_won=combats_won):
+            break
 
         if not in_combat:
             cur_fight_key = None
@@ -2334,7 +3000,7 @@ def run_greedy_control_episode(
                     entered_b3a = True
 
         acts, _, samp, heads = decide_with_heads(ctx, [(f, player)])
-        if is_new_fight and collect_door_logits:
+        if is_new_fight and collect_door_logits and not _is_boss_b_or_post_ba(act, int(gv[G.BOSSES_WON]), ascension):
             door_logits.append((act, heads[0]["pwin_logit"]))
         a_row = acts[0]
         player.record(f, samp[0], a_row)
@@ -2342,20 +3008,24 @@ def run_greedy_control_episode(
         total_decs += 1
         assert total_decs <= MAX_DECISIONS + 5
 
-    assert f.is_terminal
-    won = bool(f.result == Result.WIN)
+    if not tracker.stopped_early:
+        assert f.is_terminal
+        tracker.observe_terminal(f)
+    won = bool(f.is_terminal and f.result == Result.WIN)
     stats: dict[str, Any] = {
         "seed": run_seed,
         "char": char,
         "ascension": ascension,
         "won": won,
-        "wl_valid": f.result in (Result.WIN, Result.LOSS),
+        "wl_valid": bool(f.is_terminal and f.result in (Result.WIN, Result.LOSS)),
         "floor": int(f.gvals[G.TOTAL_FLOOR]),
         "b3a": entered_b3a,
         "decisions": total_decs,
         "version": ctx.version,
         "wall_s": round(time.monotonic() - t0, 2),
     }
+    if tracker.enabled:
+        stats.update(tracker.to_stats())
     return stats, door_logits
 
 
@@ -2371,6 +3041,7 @@ def format_ab_pair_event(
     cum_on: int,
     cum_gained: int,
     cum_lost: int,
+    only_boss_act: int = 0,
 ) -> dict[str, Any]:
     """Build structured ``ab_pair`` telemetry with exact paired McNemar z-stat."""
     won_off = bool(off_stats["won"])
@@ -2379,7 +3050,7 @@ def format_ab_pair_event(
     n_pairs = max(1, int(pair_idx))
     lift_pp = 100.0 * (cum_gained - cum_lost) / n_pairs
     cum_z = (cum_gained - cum_lost) / math.sqrt(max(1, cum_gained + cum_lost))
-    return {
+    ev: dict[str, Any] = {
         "event": "ab_pair",
         "worker": worker_id,
         "pair": int(pair_idx),
@@ -2403,6 +3074,160 @@ def format_ab_pair_event(
         "wall_s_off": float(off_stats["wall_s"]),
         "wall_s_on": float(on_stats["wall_s"]),
     }
+    eff_boss_act = int(only_boss_act or off_stats.get("only_boss_act", 0) or on_stats.get("only_boss_act", 0))
+    if eff_boss_act > 0:
+        door_won_off = bool(off_stats.get("door_won", False))
+        door_won_on = bool(on_stats.get("door_won", False))
+        hp_lost_off = off_stats.get("door_hp_lost")
+        hp_lost_on = on_stats.get("door_hp_lost")
+        door_hp_saved = (
+            int(hp_lost_off) - int(hp_lost_on)
+            if (door_won_off and door_won_on and hp_lost_off is not None and hp_lost_on is not None)
+            else None
+        )
+        ev.update(
+            {
+                "only_boss_act": eff_boss_act,
+                "boss_name": str(off_stats.get("door_boss_name") or on_stats.get("door_boss_name") or ""),
+                "boss_b_name": str(on_stats.get("boss_b_name") or off_stats.get("boss_b_name") or ""),
+                "start_hp": off_stats.get("door_start_hp"),
+                "max_hp": off_stats.get("door_max_hp"),
+                "door_won_off": door_won_off,
+                "door_won_on": door_won_on,
+                "door_diff": int(door_won_on) - int(door_won_off),
+                "door_hp_lost_off": hp_lost_off,
+                "door_hp_lost_on": hp_lost_on,
+                "door_hp_saved": door_hp_saved,
+                "searched_decs": int(on_stats.get("searched_decs", 0)),
+                "overrides": int(on_stats.get("overrides", on_stats.get("emitted", 0))),
+            }
+        )
+        if eff_boss_act == 3:
+            ev.update(
+                {
+                    "boss_a_won_off": bool(off_stats.get("boss_a_won", False)),
+                    "boss_a_won_on": bool(on_stats.get("boss_a_won", False)),
+                    "boss_a_hp_lost_off": off_stats.get("boss_a_hp_lost"),
+                    "boss_a_hp_lost_on": on_stats.get("boss_a_hp_lost"),
+                    "boss_b_hp_lost_off": off_stats.get("boss_b_hp_lost"),
+                    "boss_b_hp_lost_on": on_stats.get("boss_b_hp_lost"),
+                }
+            )
+    return ev
+
+
+def format_ab_boss_summary(
+    *,
+    worker_id: str,
+    only_boss_act: int,
+    seeds_tried: int,
+    pairs: list[dict[str, Any]],
+    version: int,
+) -> dict[str, Any]:
+    """Aggregate paired boss-door feasibility telemetry: exact won-back/lost, z, and ON-OFF HP-lost deltas."""
+    n = len(pairs)
+    off_w = sum(1 for p in pairs if p.get("door_won_off"))
+    on_w = sum(1 for p in pairs if p.get("door_won_on"))
+    gained = sum(1 for p in pairs if p.get("door_won_on") and not p.get("door_won_off"))
+    lost = sum(1 for p in pairs if p.get("door_won_off") and not p.get("door_won_on"))
+    z = (gained - lost) / math.sqrt(max(1, gained + lost))
+    lift_pp = (100.0 * (gained - lost) / n) if n > 0 else 0.0
+
+    hp_off_all = [float(p["door_hp_lost_off"]) for p in pairs if p.get("door_hp_lost_off") is not None]
+    hp_on_all = [float(p["door_hp_lost_on"]) for p in pairs if p.get("door_hp_lost_on") is not None]
+    both_won = [
+        p for p in pairs
+        if p.get("door_won_off") and p.get("door_won_on")
+        and p.get("door_hp_lost_off") is not None and p.get("door_hp_lost_on") is not None
+    ]
+    mean_off = (sum(hp_off_all) / len(hp_off_all)) if hp_off_all else None
+    mean_on = (sum(hp_on_all) / len(hp_on_all)) if hp_on_all else None
+    delta_all = (mean_on - mean_off) if (mean_off is not None and mean_on is not None) else None
+
+    bw_off = (sum(float(p["door_hp_lost_off"]) for p in both_won) / len(both_won)) if both_won else None
+    bw_on = (sum(float(p["door_hp_lost_on"]) for p in both_won) / len(both_won)) if both_won else None
+    bw_delta = (bw_on - bw_off) if (bw_off is not None and bw_on is not None) else None
+
+    out: dict[str, Any] = {
+        "event": "ab_boss_summary",
+        "worker": str(worker_id),
+        "only_boss_act": int(only_boss_act),
+        "version": int(version),
+        "doors": n,
+        "seeds_tried": int(seeds_tried),
+        "door_won_off": off_w,
+        "door_won_on": on_w,
+        "gained": gained,
+        "lost": lost,
+        "lift_pp": round(lift_pp, 3),
+        "z": round(z, 3),
+        "mean_hp_lost_off": round(mean_off, 3) if mean_off is not None else None,
+        "mean_hp_lost_on": round(mean_on, 3) if mean_on is not None else None,
+        "hp_lost_delta_on_minus_off": round(delta_all, 3) if delta_all is not None else None,
+        "both_won_n": len(both_won),
+        "both_won_mean_hp_lost_off": round(bw_off, 3) if bw_off is not None else None,
+        "both_won_mean_hp_lost_on": round(bw_on, 3) if bw_on is not None else None,
+        "both_won_hp_lost_delta_on_minus_off": round(bw_delta, 3) if bw_delta is not None else None,
+    }
+    if int(only_boss_act) == 3:
+        ba_off = sum(1 for p in pairs if p.get("boss_a_won_off"))
+        ba_on = sum(1 for p in pairs if p.get("boss_a_won_on"))
+        ba_gained = sum(1 for p in pairs if p.get("boss_a_won_on") and not p.get("boss_a_won_off"))
+        ba_lost = sum(1 for p in pairs if p.get("boss_a_won_off") and not p.get("boss_a_won_on"))
+        ba_z = (ba_gained - ba_lost) / math.sqrt(max(1, ba_gained + ba_lost))
+        ba_hp_off = [float(p["boss_a_hp_lost_off"]) for p in pairs if p.get("boss_a_hp_lost_off") is not None]
+        ba_hp_on = [float(p["boss_a_hp_lost_on"]) for p in pairs if p.get("boss_a_hp_lost_on") is not None]
+        ba_bw = [
+            p for p in pairs
+            if p.get("boss_a_won_off") and p.get("boss_a_won_on")
+            and p.get("boss_a_hp_lost_off") is not None and p.get("boss_a_hp_lost_on") is not None
+        ]
+        ba_m_off = (sum(ba_hp_off) / len(ba_hp_off)) if ba_hp_off else None
+        ba_m_on = (sum(ba_hp_on) / len(ba_hp_on)) if ba_hp_on else None
+        ba_bw_off = (sum(float(p["boss_a_hp_lost_off"]) for p in ba_bw) / len(ba_bw)) if ba_bw else None
+        ba_bw_on = (sum(float(p["boss_a_hp_lost_on"]) for p in ba_bw) / len(ba_bw)) if ba_bw else None
+        out.update(
+            {
+                "boss_a_won_off": ba_off,
+                "boss_a_won_on": ba_on,
+                "boss_a_gained": ba_gained,
+                "boss_a_lost": ba_lost,
+                "boss_a_lift_pp": round((100.0 * (ba_gained - ba_lost) / n) if n > 0 else 0.0, 3),
+                "boss_a_z": round(ba_z, 3),
+                "boss_a_hp_lost_delta_on_minus_off": round(ba_m_on - ba_m_off, 3) if (ba_m_off is not None and ba_m_on is not None) else None,
+                "boss_a_both_won_n": len(ba_bw),
+                "boss_a_both_won_hp_lost_delta_on_minus_off": round(ba_bw_on - ba_bw_off, 3) if (ba_bw_off is not None and ba_bw_on is not None) else None,
+            }
+        )
+    return out
+
+
+def format_worker_summary(
+    *,
+    worker_id: str,
+    games: int,
+    b3a: int,
+    cum_emitted: int,
+    cum_searched: int,
+    elapsed_s: float,
+    version: int,
+    cum_macro_emitted: int = 0,
+) -> dict[str, Any]:
+    """Structured worker throughput telemetry including exact emitted labels per worker-hour."""
+    elapsed_h = max(float(elapsed_s) / 3600.0, 1e-6)
+    return {
+        "event": "summary",
+        "worker": str(worker_id),
+        "games": int(games),
+        "b3a": int(b3a),
+        "cum_emitted": int(cum_emitted),
+        "cum_macro_emitted": int(cum_macro_emitted),
+        "cum_searched": int(cum_searched),
+        "elapsed_h": round(float(elapsed_s) / 3600.0, 4),
+        "emitted_per_worker_h": round(cum_emitted / elapsed_h, 2),
+        "games_per_worker_h": round(games / elapsed_h, 2),
+        "version": int(version),
+    }
 
 
 # =========================================================================== CLI entrypoint
@@ -2410,7 +3235,8 @@ def format_ab_pair_event(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Async ExIt Search Teacher Worker (py-stage-p13)")
-    ap.add_argument("--run-dir", type=Path, required=True, help="PPO training run directory (polls ckpt/latest.pt & weights/LATEST)")
+    ap.add_argument("--run-dir", type=Path, default=None, help="PPO training run directory (polls ckpt/latest.pt & weights/LATEST; optional when --checkpoint is set)")
+    ap.add_argument("--checkpoint", "--checkpoint-fixed", dest="checkpoint", type=Path, default=None, help="Frozen checkpoint path (disables live weight polling; does not require --run-dir)")
     ap.add_argument("--init-ckpt", type=Path, default=None, help="Fallback initial checkpoint if ckpt/latest.pt does not exist yet")
     ap.add_argument("--host-config", required=True, help="Search-capable host TOML (--search, no --allow-debug-options)")
     ap.add_argument("--removal-ratings", required=True, help="removal-ratings.json path")
@@ -2430,13 +3256,62 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sock-dir", type=Path, default=Path("/dev/shm/exit-teacher"))
     ap.add_argument("--max-k", type=int, default=4, help="Candidate count per searched decision (default 4)")
     ap.add_argument("--max-k-select", type=int, default=0, help="Wider candidate count on CARD_SELECT (0 = same as --max-k)")
+    ap.add_argument("--m1", type=int, default=4, help="Combat Stage-1 CRN world count (default 4)")
+    ap.add_argument("--m2", type=int, default=8, help="Combat Stage-2 CRN world count (default 8)")
+    ap.add_argument("--m3", type=int, default=0, help="Optional Combat Stage-3 borderline CRN worlds (default 0=off; rec 12)")
+    ap.add_argument("--s1-gate", type=float, default=0.015, help="Combat Stage-1 -> Stage-2 progression margin (default 0.015)")
+    ap.add_argument("--s3-t-lo", type=float, default=1.15, help="Lower t-stat bound for Stage-3 borderline expansion (default 1.15)")
+    ap.add_argument("--skip-pwin", type=float, default=0.94, help="Skip combat search when cur_pwin >= skip_pwin (default 0.94)")
+    ap.add_argument("--min-door-pwin", type=float, default=0.0, help="Skip hopeless fights with door_pwin < min_door_pwin (default 0.0=off; rec 0.06)")
+    ap.add_argument("--min-pwin", type=float, default=0.0, help="Skip hopeless turns with cur_pwin < min_pwin (default 0.0=off; rec 0.06; halved if holding potion)")
+    ap.add_argument("--max-top1-prob", type=float, default=0.0, help="Fast-skip routine confident turns >= max_top1_prob BEFORE FORK (default 0.0=off; rec 0.92; protects Boss-3 risk, CARD_SELECT, threatened potion)")
+    ap.add_argument("--min-entropy", type=float, default=0.0, help="Optional Shannon entropy floor (nats) on routine turns (default 0.0=off)")
+    ap.add_argument("--act1-danger-pwin", type=float, default=0.55, help="Act-1 Boss/Elite door_pwin trigger threshold (default 0.55)")
+    ap.add_argument("--danger-pwin", type=float, default=0.72, help="Act-2/3 Elite & Act-2 Boss door_pwin trigger threshold (default 0.72)")
+    ap.add_argument("--boss3-risk-pwin", type=float, default=0.85, help="Boss-3 mid-turn END_TURN & confident-turn protection threshold (default 0.85)")
+    ap.add_argument("--boss3-safety-pwin", type=float, default=0.92, help="Boss-3 potion & CARD_SELECT trigger ceiling (default 0.92)")
+    ap.add_argument("--emergency-pwin", type=float, default=0.45, help="Hallway/event emergency door_pwin threshold when --emergency-hallway is set (default 0.45)")
+    ap.add_argument("--max-decs-per-turn", type=int, default=3, help="Max searched combat decisions per turn (default 3)")
+    ap.add_argument("--boss3-max-decs", type=int, default=60, help="Max searched decisions per Act-3 Boss fight (default 60)")
+    ap.add_argument("--other-max-decs", type=int, default=25, help="Max searched decisions per non-Boss-3 danger fight (default 25)")
+    ap.add_argument("--max-combat-decs-ep", type=int, default=0, help="Hard per-episode combat search cap (default 0=unlimited; rec 36-48)")
+    ap.add_argument("--skip-non-boss3-end-turn", action="store_true", help="Skip mid-turn end_turn_check on non-Boss-3 fights (eliminates redundant 2nd-dec-per-turn forks)")
+    ap.add_argument("--no-reserve-end-turn-non-boss3", action="store_true", help="Do not reserve an END_TURN candidate slot on non-Boss-3 fights (frees slot for 2nd alt card)")
+    ap.add_argument("--boss3-min-gain", type=float, default=0.025, help="Boss-3 emission min gain (default 0.025)")
+    ap.add_argument("--boss3-min-t", type=float, default=1.8, help="Boss-3 emission min paired t-stat (default 1.8)")
+    ap.add_argument("--boss3-min-s2", type=float, default=0.015, help="Boss-3 emission min fresh Stage-2/3 gain (default 0.015)")
+    ap.add_argument("--other-min-gain", type=float, default=0.040, help="Non-Boss-3 emission min gain (default 0.040)")
+    ap.add_argument("--other-min-t", type=float, default=2.0, help="Non-Boss-3 emission min paired t-stat (default 2.0)")
+    ap.add_argument("--other-min-s2", type=float, default=0.020, help="Non-Boss-3 emission min fresh Stage-2/3 gain (default 0.020)")
+    ap.add_argument("--adaptive-danger", action="store_true", help="Adapt danger_pwin/act1_danger_pwin/skip_pwin/macro pwin thresholds from rolling observed scout win rate")
+    ap.add_argument("--adaptive-danger-hi", type=float, default=0.10, help="Offset above rolling WR for adaptive danger_pwin (default 0.10)")
+    ap.add_argument("--adaptive-skip-hi", type=float, default=0.24, help="Offset above rolling WR for adaptive skip_pwin (default 0.24)")
+    ap.add_argument("--init-wr", type=float, default=0.0, help="Optional initial WR prior in (0, 1) for --adaptive-danger before 10 scout games finish (default 0.0)")
+    ap.add_argument("--boss3-only", action="store_true", help="Search ONLY Act-3 Boss A/B fights (skip all Act-1/2 & Act-3 non-boss fights; pair with --joint-double-boss)")
+    ap.add_argument("--only-boss-act", type=int, default=0, choices=(0, 1, 2, 3), help="Focus combat search & door-level A/B telemetry ONLY on Act-N Boss (0=off, 1=Act-1 Boss, 2=Act-2 Boss, 3=Act-3 Boss A/B)")
+    ap.add_argument("--stop-after-target-boss", action="store_true", help="When --only-boss-act is 1 or 2, stop each episode as soon as the target boss finishes (Act-3 runs A->B to terminal)")
+    ap.add_argument("--min-act", type=int, default=0, help="Minimum 0-indexed Act eligible for combat search (default 0=all, 1=Act2+, 2=Act3)")
+    ap.add_argument("--joint-double-boss", action="store_true", help="Roll A10 A3-BA search children through A3-BB via GAME_FLAGS to exact TERMINAL win/loss")
     ap.add_argument("--calibrate-pwin", action="store_true", help="Enable online per-Act Platt pwin calibration from greedy scouts")
-    ap.add_argument("--emergency-hallway", action="store_true", help="Also search hallway/event fights with door_pwin < 0.45")
+    ap.add_argument("--emergency-hallway", action="store_true", help="Also search hallway/event fights with door_pwin < --emergency-pwin")
     ap.add_argument("--combat-max-child-steps", type=int, default=1200, help="Anti-stalemate step cap per forked combat child (default 1200; 0 = unlimited)")
-    ap.add_argument("--enable-macro", action="store_true", help="Enable fair-play Macro ExIt (requires macro-fork host dist; default False)")
+    ap.add_argument("--enable-macro", action="store_true", help="EXPERIMENTAL: opt-in fair-play Macro ExIt (validate with --ab-paired-lift --no-shards first; do NOT enable in production training without positive paired lift)")
+    ap.add_argument("--macro-kinds", type=str, default=None, help="EXPERIMENTAL: comma-separated macro kinds (e.g. CARD_REWARD,SHOP,REST,EVENT,MAP; CRYSTAL/REWARD forbidden; auto-enables --enable-macro; validate with --ab-paired-lift --no-shards first)")
+    ap.add_argument("--macro-enable-map", action="store_true", help="Allow Kind.MAP in Macro ExIt (default False; auto-enabled if MAP is in --macro-kinds)")
+    ap.add_argument("--macro-max-k", type=int, default=5, help="Max candidates per Macro v2 decision (default 5)")
     ap.add_argument("--macro-m1", type=int, default=6, help="Macro Stage-1 CRN world count (default 6)")
     ap.add_argument("--macro-m2", type=int, default=6, help="Macro Stage-2 CRN world count (default 6)")
-    ap.add_argument("--macro-horizon-floors", type=int, default=4, help="Macro truncated rollout horizon in floors (default 4)")
+    ap.add_argument("--macro-m3", type=int, default=0, help="Optional Macro Stage-3 borderline CRN worlds (default 0=off; rec 8-12)")
+    ap.add_argument("--macro-horizon-floors", type=int, default=4, help="Macro truncated rollout horizon in floors for Acts 1-2 / floors mode (default 4)")
+    ap.add_argument("--macro-horizon-mode", choices=("floors", "act3_terminal", "act3_boss_b", "act_boss"), default="floors", help="Macro rollout horizon mode (default floors; act3_terminal rolls Act 3 to exact terminal; act3_boss_b stops at Boss-B door; act_boss rolls Acts 1-2 to next Act)")
+    ap.add_argument("--macro-skip-pwin", type=float, default=0.95, help="Skip macro search when cur_pwin >= macro_skip_pwin (default 0.95)")
+    ap.add_argument("--macro-min-pwin", type=float, default=0.0, help="Skip macro search on hopeless runs cur_pwin < macro_min_pwin (default 0.0=off; rec 0.08)")
+    ap.add_argument("--macro-card-pwin", type=float, default=0.78, help="CARD_REWARD cur_pwin trigger ceiling (default 0.78)")
+    ap.add_argument("--macro-shop-pwin", type=float, default=0.82, help="SHOP cur_pwin trigger ceiling (default 0.82)")
+    ap.add_argument("--macro-s1-gate", type=float, default=0.020, help="Macro Stage-1 -> Stage-2 progression margin (default 0.020)")
+    ap.add_argument("--macro-min-gain", type=float, default=0.035, help="Macro emission min gain (default 0.035)")
+    ap.add_argument("--macro-min-t", type=float, default=2.00, help="Macro emission min paired t-stat (default 2.00)")
+    ap.add_argument("--macro-min-s2", type=float, default=0.020, help="Macro emission min fresh Stage-2/3 gain (default 0.020)")
     ap.add_argument("--macro-max-per-episode", type=int, default=None, help="Max macro decisions searched per scout episode (default 24; 40 with --macro-v3)")
     ap.add_argument("--macro-blindspot-prob", type=float, default=0.0, help="Opt-in probe rate on confident CARD_REWARD screens containing <2%% blind-spot cards (default 0.0)")
     ap.add_argument("--macro-blindspot-max-prob", type=float, default=0.02, help="Policy group_prob threshold defining a blind-spot card (default 0.02)")
@@ -2452,8 +3327,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--native-batch-so", type=Path, default=None, help="Option B: path to Cut #42+ libfast_native_runtime.so for in-process parallel NativeBatch")
     ap.add_argument("--native-batch-threads", type=int, default=8, help="Rust BatchPool worker threads for --native-batch-so (default 8)")
     a = ap.parse_args(argv)
+    if a.checkpoint is None and a.run_dir is None:
+        ap.error("either --run-dir or --checkpoint is required")
+    if a.checkpoint is not None and not a.checkpoint.is_file():
+        ap.error(f"--checkpoint not found: {a.checkpoint}")
     if (not a.no_shards) and a.exit_dir is None:
         ap.error("--exit-dir is required unless --no-shards is set")
+    if a.macro_kinds is not None:
+        try:
+            parsed_macro_kinds, map_in_kinds = parse_macro_kinds(a.macro_kinds)
+        except ValueError as exc:
+            ap.error(str(exc))
+    else:
+        parsed_macro_kinds, map_in_kinds = MACRO_ELIGIBLE_KINDS, False
     out_dir = a.exit_dir if a.exit_dir is not None else (a.sock_dir / f"noshards-{a.worker_id}")
 
     stop_flag = False
@@ -2473,13 +3359,18 @@ def main(argv: list[str] | None = None) -> int:
         frac = min(0.95, (a.gpu_gb * (2**30)) / props.total_memory)
         torch.cuda.set_per_process_memory_fraction(frac)
 
-    ckpt_latest = a.run_dir / "ckpt" / "latest.pt"
-    init_path = ckpt_latest if ckpt_latest.is_file() else a.init_ckpt
-    while (init_path is None or not init_path.is_file()) and not stop_flag:
-        if (a.run_dir / "STOP").exists():
-            return 0
-        time.sleep(2.0)
+    ckpt_latest: Path | None = None
+    if a.checkpoint is not None:
+        init_path: Path | None = a.checkpoint
+    else:
+        assert a.run_dir is not None
+        ckpt_latest = a.run_dir / "ckpt" / "latest.pt"
         init_path = ckpt_latest if ckpt_latest.is_file() else a.init_ckpt
+        while (init_path is None or not init_path.is_file()) and not stop_flag:
+            if (a.run_dir / "STOP").exists():
+                return 0
+            time.sleep(2.0)
+            init_path = ckpt_latest if ckpt_latest.is_file() else a.init_ckpt
     if stop_flag or init_path is None:
         return 0
 
@@ -2509,6 +3400,7 @@ def main(argv: list[str] | None = None) -> int:
         calc=tok.config.calc,
         map_in_combat=tok.config.route_summary,
         known_draw_positions=tok.config.known_draw_positions,
+        structured_obs=tok.config.structured_obs,
     )
     ctx = TeacherCtx(
         tok=tok,
@@ -2525,23 +3417,26 @@ def main(argv: list[str] | None = None) -> int:
         device=device,
     )
 
-    # Check if run_dir/config.json uses acting_weights="ema" so weights/LATEST is safe EMA
-    use_wdir = a.poll_weights_dir
-    cfg_json = a.run_dir / "config.json"
-    if not use_wdir and cfg_json.is_file():
-        try:
-            rcfg = json.loads(cfg_json.read_text(encoding="utf-8"))
-            if rcfg.get("learner", {}).get("acting_weights") == "ema":
-                use_wdir = True
-        except Exception:  # noqa: BLE001
-            pass
+    poller: LiveWeightPoller | None = None
+    if a.checkpoint is None:
+        assert a.run_dir is not None
+        # Check if run_dir/config.json uses acting_weights="ema" so weights/LATEST is safe EMA
+        use_wdir = a.poll_weights_dir
+        cfg_json = a.run_dir / "config.json"
+        if not use_wdir and cfg_json.is_file():
+            try:
+                rcfg = json.loads(cfg_json.read_text(encoding="utf-8"))
+                if rcfg.get("learner", {}).get("acting_weights") == "ema":
+                    use_wdir = True
+            except Exception:  # noqa: BLE001
+                pass
 
-    poller = LiveWeightPoller(
-        ckpt_path=ckpt_latest,
-        weights_dir=(a.run_dir / "weights") if use_wdir else None,
-        poll_s=a.poll_s,
-        have_version=version,
-    )
+        poller = LiveWeightPoller(
+            ckpt_path=ckpt_latest,
+            weights_dir=(a.run_dir / "weights") if use_wdir else None,
+            poll_s=a.poll_s,
+            have_version=version,
+        )
 
     wid_hash = sum((i + 1) * ord(ch) for i, ch in enumerate(str(a.worker_id)))
     run_seed_stream = SeedStream(splitmix64((a.seed + wid_hash * GOLDEN + 0x52554E) & M64))
@@ -2574,22 +3469,70 @@ def main(argv: list[str] | None = None) -> int:
     host_pid = host.pid
     last_pids: list[int] = []
     tag_box = [(wid_hash % 1000) * 1000000]
-    eff_enable_macro = bool(a.enable_macro or a.macro_v3)
+    eff_enable_macro = bool(a.enable_macro or a.macro_v3 or (a.macro_kinds is not None))
     eff_macro_cap = (
         int(a.macro_max_per_episode)
         if a.macro_max_per_episode is not None
         else (40 if a.macro_v3 else 24)
     )
-    cfg = ExitTeacherConfig(
+    base_cfg = ExitTeacherConfig(
+        m1=a.m1,
+        m2=a.m2,
+        m3=a.m3,
         max_k=a.max_k,
         max_k_card_select=a.max_k_select,
+        boss3_only=a.boss3_only,
+        only_boss_act=a.only_boss_act,
+        stop_after_target_boss=a.stop_after_target_boss,
+        min_act=a.min_act,
+        skip_pwin=a.skip_pwin,
+        min_door_pwin=a.min_door_pwin,
+        min_pwin=a.min_pwin,
+        max_top1_prob=a.max_top1_prob,
+        min_entropy=a.min_entropy,
+        act1_danger_pwin=a.act1_danger_pwin,
+        danger_pwin=a.danger_pwin,
+        boss3_risk_pwin=a.boss3_risk_pwin,
+        boss3_safety_pwin=a.boss3_safety_pwin,
+        emergency_pwin=a.emergency_pwin,
+        max_decs_per_turn=a.max_decs_per_turn,
+        boss3_max_decs=a.boss3_max_decs,
+        other_max_decs=a.other_max_decs,
+        max_combat_decs_ep=a.max_combat_decs_ep,
+        skip_non_boss3_end_turn=a.skip_non_boss3_end_turn,
+        reserve_end_turn_non_boss3=(not a.no_reserve_end_turn_non_boss3),
+        s1_gate=a.s1_gate,
+        s3_t_lo=a.s3_t_lo,
+        boss3_min_gain=a.boss3_min_gain,
+        boss3_min_t=a.boss3_min_t,
+        boss3_min_s2=a.boss3_min_s2,
+        other_min_gain=a.other_min_gain,
+        other_min_t=a.other_min_t,
+        other_min_s2=a.other_min_s2,
+        adaptive_danger=a.adaptive_danger,
+        adaptive_danger_hi=a.adaptive_danger_hi,
+        adaptive_skip_hi=a.adaptive_skip_hi,
+        joint_double_boss=a.joint_double_boss,
         emergency_hallway=a.emergency_hallway,
         combat_max_child_steps=a.combat_max_child_steps,
         enable_combat_search=(not a.no_combat_search),
         enable_macro=eff_enable_macro,
+        macro_kinds=parsed_macro_kinds,
+        macro_enable_map=bool(a.macro_enable_map or map_in_kinds),
+        macro_max_k=a.macro_max_k,
         macro_m1=a.macro_m1,
         macro_m2=a.macro_m2,
+        macro_m3=a.macro_m3,
         macro_horizon_floors=a.macro_horizon_floors,
+        macro_horizon_mode=a.macro_horizon_mode,
+        macro_skip_pwin=a.macro_skip_pwin,
+        macro_min_pwin=a.macro_min_pwin,
+        macro_card_pwin=a.macro_card_pwin,
+        macro_shop_pwin=a.macro_shop_pwin,
+        macro_s1_gate=a.macro_s1_gate,
+        macro_min_gain=a.macro_min_gain,
+        macro_min_t=a.macro_min_t,
+        macro_min_s2=a.macro_min_s2,
         macro_max_per_episode=eff_macro_cap,
         macro_blindspot_prob=a.macro_blindspot_prob,
         macro_blindspot_max_prob=a.macro_blindspot_max_prob,
@@ -2602,15 +3545,33 @@ def main(argv: list[str] | None = None) -> int:
         macro_v3_max_per_episode=eff_macro_cap,
     )
     calibrator = OnlinePwinCalibrator() if a.calibrate_pwin else None
+    wr_hist: collections.deque[int] = collections.deque(maxlen=50)
+
+    def _current_roll_wr() -> float | None:
+        n_w = len(wr_hist)
+        if 0.0 < a.init_wr < 1.0:
+            if n_w < 20:
+                return (sum(wr_hist) + 10.0 * a.init_wr) / (n_w + 10.0)
+            return sum(wr_hist) / n_w
+        if n_w >= 10:
+            return sum(wr_hist) / n_w
+        return None
 
     pending: list[ExitRecord] = []
     shard_seq = 0
-    last_flush = time.monotonic()
+    worker_t0 = time.monotonic()
+    last_flush = worker_t0
     games_done = 0
+    cum_b3a = 0
+    cum_emitted = 0
+    cum_macro_emitted = 0
+    cum_searched = 0
     ab_cum_off = 0
     ab_cum_on = 0
     ab_cum_gained = 0
     ab_cum_lost = 0
+    ab_seeds_tried = 0
+    ab_boss_events: list[dict[str, Any]] = []
 
     def _flush() -> None:
         nonlocal shard_seq, last_flush
@@ -2633,18 +3594,44 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         while not stop_flag:
-            if (a.run_dir / "STOP").exists():
+            if a.run_dir is not None and (a.run_dir / "STOP").exists():
                 break
-            if poller.maybe_refresh(ctx.net):
+            if poller is not None and poller.maybe_refresh(ctx.net):
                 ctx.version = poller.version
                 print(json.dumps({"event": "weights", "worker": a.worker_id, "version": ctx.version}), flush=True)
+            roll_wr = _current_roll_wr()
+            cfg = compute_adaptive_cfg(base_cfg, roll_wr)
             rseed = make_scout_seed(run_seed_stream)
             game_pids: list[int] = []
             try:
                 if a.ab_paired_lift:
+                    ab_seeds_tried += 1
                     off_stats, off_door_logits = run_greedy_control_episode(
-                        ctx, host, a.char, a.ascension, rseed, collect_door_logits=(calibrator is not None),
+                        ctx,
+                        host,
+                        a.char,
+                        a.ascension,
+                        rseed,
+                        collect_door_logits=(calibrator is not None),
+                        only_boss_act=a.only_boss_act,
+                        stop_after_target_boss=a.stop_after_target_boss,
                     )
+                    if a.only_boss_act > 0 and not off_stats.get("door_reached", False):
+                        print(
+                            json.dumps(
+                                {
+                                    "event": "ab_skip",
+                                    "worker": a.worker_id,
+                                    "seed": rseed,
+                                    "only_boss_act": a.only_boss_act,
+                                    "floor_off": int(off_stats["floor"]),
+                                    "seeds_tried": ab_seeds_tried,
+                                    "doors_done": games_done,
+                                }
+                            ),
+                            flush=True,
+                        )
+                        continue
                     recs, stats = run_scout_episode(
                         ctx, host, a.char, a.ascension, rseed, fork_stream, cfg, listener, sock_path, tag_box, game_pids,
                         calibrator=calibrator, observe_calibrator=False,
@@ -2679,17 +3666,36 @@ def main(argv: list[str] | None = None) -> int:
             if not a.no_shards:
                 pending.extend(recs)
             games_done += 1
+            cum_b3a += int(bool(stats.get("b3a", False)))
+            cum_emitted += int(stats.get("emitted", 0))
+            cum_macro_emitted += int(stats.get("macro_emitted", 0))
+            cum_searched += int(stats.get("searched_decs", 0))
+            elapsed_s = max(time.monotonic() - worker_t0, 1e-3)
+            elapsed_h = elapsed_s / 3600.0
+            stats["cum_emitted"] = cum_emitted
+            stats["elapsed_h"] = round(elapsed_h, 4)
+            stats["emitted_per_worker_h"] = round(cum_emitted / elapsed_h, 2)
+            stats["games_per_worker_h"] = round(games_done / elapsed_h, 2)
+            if a.ab_paired_lift and off_stats is not None:
+                wr_hist.append(int(bool(off_stats["door_won"] if a.only_boss_act > 0 else off_stats["won"])))
+            else:
+                wr_hist.append(int(bool(stats["door_won"] if a.only_boss_act > 0 else stats["won"])))
+            if cfg.adaptive_danger:
+                stats["eff_danger"] = cfg.danger_pwin
+                stats["eff_skip"] = cfg.skip_pwin
+                if roll_wr is not None:
+                    stats["roll_wr"] = round(roll_wr, 3)
             if a.ab_paired_lift and off_stats is not None:
                 if calibrator is not None and off_stats.get("wl_valid", True):
                     for d_act, d_logit in off_door_logits:
                         calibrator.observe(d_act, d_logit, bool(off_stats["won"]))
-                won_off = bool(off_stats["won"])
-                won_on = bool(stats["won"])
-                ab_cum_off += int(won_off)
-                ab_cum_on += int(won_on)
-                if won_on and not won_off:
+                cmp_off = bool(off_stats["door_won"]) if a.only_boss_act > 0 else bool(off_stats["won"])
+                cmp_on = bool(stats["door_won"]) if a.only_boss_act > 0 else bool(stats["won"])
+                ab_cum_off += int(cmp_off)
+                ab_cum_on += int(cmp_on)
+                if cmp_on and not cmp_off:
                     ab_cum_gained += 1
-                elif won_off and not won_on:
+                elif cmp_off and not cmp_on:
                     ab_cum_lost += 1
                 ab_ev = format_ab_pair_event(
                     worker_id=str(a.worker_id),
@@ -2702,14 +3708,62 @@ def main(argv: list[str] | None = None) -> int:
                     cum_on=ab_cum_on,
                     cum_gained=ab_cum_gained,
                     cum_lost=ab_cum_lost,
+                    only_boss_act=a.only_boss_act,
                 )
+                if a.only_boss_act > 0:
+                    ab_boss_events.append(ab_ev)
                 print(json.dumps(ab_ev), flush=True)
             print(json.dumps({"event": "game", "worker": a.worker_id, "game": games_done, **stats}), flush=True)
+            if games_done % 10 == 0:
+                print(
+                    json.dumps(
+                        format_worker_summary(
+                            worker_id=str(a.worker_id),
+                            games=games_done,
+                            b3a=cum_b3a,
+                            cum_emitted=cum_emitted,
+                            cum_macro_emitted=cum_macro_emitted,
+                            cum_searched=cum_searched,
+                            elapsed_s=elapsed_s,
+                            version=ctx.version,
+                        )
+                    ),
+                    flush=True,
+                )
             if (not a.no_shards) and (len(pending) >= a.shard_size or (pending and (time.monotonic() - last_flush) >= a.flush_s)):
                 _flush()
             if a.max_games > 0 and games_done >= a.max_games:
                 break
         _flush()
+        if games_done > 0:
+            if a.ab_paired_lift and a.only_boss_act > 0 and ab_boss_events:
+                print(
+                    json.dumps(
+                        format_ab_boss_summary(
+                            worker_id=str(a.worker_id),
+                            only_boss_act=a.only_boss_act,
+                            seeds_tried=ab_seeds_tried,
+                            pairs=ab_boss_events,
+                            version=ctx.version,
+                        )
+                    ),
+                    flush=True,
+                )
+            print(
+                json.dumps(
+                    format_worker_summary(
+                        worker_id=str(a.worker_id),
+                        games=games_done,
+                        b3a=cum_b3a,
+                        cum_emitted=cum_emitted,
+                        cum_macro_emitted=cum_macro_emitted,
+                        cum_searched=cum_searched,
+                        elapsed_s=max(time.monotonic() - worker_t0, 1e-3),
+                        version=ctx.version,
+                    )
+                ),
+                flush=True,
+            )
     finally:
         if listener is not None:
             listener.close()

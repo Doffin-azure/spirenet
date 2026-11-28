@@ -52,15 +52,18 @@ from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, 
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
-from .distributions import (batch_choice_keys, choice_uniform_probs, exploration_table, kind_coefficients,
-                            legal_uniform_log_probs, uniform_cross_entropy)
+from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys, batch_potion_mask,
+                            choice_uniform_probs, exploration_table, kind_coefficients, legal_uniform_log_probs,
+                            potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, uniform_cross_entropy)
 from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
 from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
+from .plan_migration import PLAN_PARAM_KEYS, repartition_plan_optimizer
+from .plans import PlanConfig, plan_teach_scale, unpack_plan_ids
 from .rollout import GAEConfig, RolloutBatch, Segment, SegmentEnd, apply_rloo, build_batch, stitch_joins
 from .taste import TasteConfig, taste_learner_metrics, taste_log_prob
 from .temperature import COMBAT_KINDS, check_temperature, tempered_log_probs
-from .schema import ActionCol, Kind
+from .schema import ActionCol, G, Kind, Verb
 from .seat_migration import migrate_seat_symmetry_optimizer, migrate_seat_symmetry_weights
 from .coop_migration import migrate_coop_features_optimizer, migrate_coop_features_weights
 from .calc_migration import migrate_calc_optimizer, migrate_calc_weights
@@ -71,8 +74,8 @@ from .kickstart import (A_ERR, A_ERR2, A_LOSS, A_RET, A_RET2, N_ACC, KickstartCo
 from . import rules as rules_mod
 from .rules import N_RULES_ACC, RulesConfig, teach_loss
 from .replica import Replica, normalize_replica_devices
-from .tokenize import Ent, SampleBlock, Tokenizer
-from .trainstep import NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
+from .tokenize import CYCLE_BAN_SLOTS, Ent, SampleBlock, Tokenizer
+from .trainstep import C_ADV, C_HPM, C_POL, C_POTEPS, C_VALW, C_WINM, NF, NF_CRITIC, PF_COLS, MicroStepper, bucket_micros, critic_loss, ema_weight
 
 Batch = Mapping[str, Tensor]
 SizeFn = Callable[[Any], int]
@@ -106,6 +109,7 @@ class PPOConfig:
     ent_coef_seat_scaled: bool = False
     exploration_by_kind: tuple[tuple[int, float], ...] = ()  # uniform legal-action mass in behavior policy
     exploration_choice_uniform: bool = False  # mixture and uniform-KL reference: choices, then their targets
+    exclude_discard_potion_uniform: bool = False  # exclude Verb.DISCARD_POTION from choice-uniform reference
     uniform_kl_by_kind: tuple[tuple[int, float], ...] = ()  # KL(uniform || base policy) barrier
     ent_normalize: bool = False  # divide entropy by log(n_legal) in the bonus
     vf_coef: float = 0.5
@@ -138,6 +142,8 @@ class PPOConfig:
     advice: tuple[tuple[Any, ...], ...] = ()
     # per-episode card-family exploration at CARD_REWARD (spire.taste): behaviour only, exact accounting; off by default
     taste: TasteConfig = field(default_factory=TasteConfig)
+    # plan-conditioned policy training (spire.plans): default OFF = bit-identical to p11/p12
+    plans: PlanConfig = field(default_factory=PlanConfig)
     # distillation toward a frozen teacher checkpoint that fades out (spire.kickstart); teacher "" = off
     kickstart: KickstartConfig = field(default_factory=KickstartConfig)
     # spire.rules: the removal teach term while tokenizer.rules_mode is "teach" / "free" (unused in "mask")
@@ -145,6 +151,9 @@ class PPOConfig:
     # behaviour temperature of combat steps (spire.temperature): the actor samples softmax(z / T) in fights and stores
     # T per step (rollout column beh_temp); the learner's log q(a) uses the stored value. 1.0 = off
     combat_temperature: float = 1.0
+    # unbiased combat potion exploration in configured enum:RoomType rooms (0.0 = off, omitted from config dicts)
+    potion_exploration: float = 0.0
+    potion_exploration_rooms: tuple[str, ...] = DEFAULT_POTION_EXPLORATION_ROOMS
     gae: GAEConfig = field(default_factory=GAEConfig)
     seed: int = 0
     # the training-only critic tower (notes/critic/contract.md 4-5; needs model.critic): None = off, and then neither
@@ -192,6 +201,14 @@ class PPOConfig:
         check_temperature(self.combat_temperature, self.advice, self.taste.on, self.decoupled_clip_anchor)
         if isinstance(self.critic, Mapping):  # PPOConfig(**saved) of a checkpoint / config round trip
             object.__setattr__(self, "critic", CriticPPOConfig(**{**self.critic, "coef": tuple(self.critic["coef"])}))
+        if isinstance(self.plans, Mapping):
+            object.__setattr__(self, "plans", PlanConfig(**self.plans))
+        assert not (self.taste.on and self.plans.commit_on), \
+            "ppo.taste and ppo.plans.commit_eps cannot both be active"
+        assert not self.plans.commit_on or not (self.recompute_values or self.decoupled_clip_anchor), \
+            "plans.commit_eps: recompute_values and decoupled_clip_anchor re-derive the behaviour log-prob; both must be off"
+        assert self.critic is None or self.plans.plan_lr_mult == 1.0, \
+            "ppo.plans.plan_lr_mult != 1.0 refuses ppo.critic"
         # contract 3: the actors compute the tower's values; a recomputation would refresh the public value only
         assert self.critic is None or not self.recompute_values, "ppo.critic refuses ppo.recompute_values"
         assert math.isfinite(self.shaping_end_scale) and 0.0 <= self.shaping_end_scale <= 1.0, \
@@ -232,6 +249,17 @@ class PPOConfig:
             f"exit_soft_beta {self.exit_soft_beta}: >= 0"
         assert isinstance(self.exit_precond, bool), self.exit_precond
         assert isinstance(self.exit_apply_legal_mask, bool), self.exit_apply_legal_mask
+        if isinstance(self.potion_exploration_rooms, list):
+            object.__setattr__(self, "potion_exploration_rooms", tuple(self.potion_exploration_rooms))
+        assert math.isfinite(self.potion_exploration) and 0.0 <= self.potion_exploration < 1.0, \
+            f"potion_exploration {self.potion_exploration}: 0 <= eps < 1"
+        assert (isinstance(self.potion_exploration_rooms, tuple)
+                and all(isinstance(r, str) and bool(r) for r in self.potion_exploration_rooms)), \
+            f"potion_exploration_rooms {self.potion_exploration_rooms!r}: tuple of non-empty room names"
+        assert len(set(self.potion_exploration_rooms)) == len(self.potion_exploration_rooms), \
+            f"potion_exploration_rooms {self.potion_exploration_rooms!r}: duplicate room names"
+        assert self.potion_exploration == 0.0 or len(self.potion_exploration_rooms) > 0, \
+            "ppo.potion_exploration > 0 requires non-empty ppo.potion_exploration_rooms"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -243,6 +271,14 @@ class PPOConfig:
             del d["shaping_end_scale"]
         if self.shaping_fade_updates == 0:
             del d["shaping_fade_updates"]
+        if not self.exclude_discard_potion_uniform:
+            del d["exclude_discard_potion_uniform"]
+        if not self.plans.on:
+            del d["plans"]
+        if self.potion_exploration == 0.0:
+            del d["potion_exploration"]
+        if self.potion_exploration_rooms == DEFAULT_POTION_EXPLORATION_ROOMS:
+            del d["potion_exploration_rooms"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -471,7 +507,7 @@ def switch_test(window: Sequence[Sequence[float]], c: CriticPPOConfig) -> dict[s
             "pass": bool(ready and abs(td) <= c.switch_td_end and ratio <= c.switch_var_ratio)}
 
 
-def _param_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
+def _param_groups(model: nn.Module, weight_decay: float, plan_lr_mult: float = 1.0) -> list[dict[str, Any]]:
     no_decay: set[int] = set()
     for mod in model.modules():
         if isinstance(mod, (nn.Embedding, nn.LayerNorm, nn.BatchNorm1d, nn.GroupNorm)):
@@ -479,12 +515,28 @@ def _param_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]
         elif getattr(mod, "char_experts", 0) > 0:
             no_decay.add(id(mod.exp_b1))
             no_decay.add(id(mod.exp_b2))
+    split_plan = plan_lr_mult != 1.0
+    plan_set = set(PLAN_PARAM_KEYS) if split_plan else ()
     decay: list[nn.Parameter] = []
     other: list[nn.Parameter] = []
-    for p in model.parameters():
-        if p.requires_grad:
-            (other if p.ndim < 2 or id(p) in no_decay else decay).append(p)
-    groups = [{"params": decay, "weight_decay": weight_decay}, {"params": other, "weight_decay": 0.0}]
+    plan_p: list[nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if split_plan and name in plan_set:
+            plan_p.append(p)
+        elif p.ndim < 2 or id(p) in no_decay:
+            other.append(p)
+        else:
+            decay.append(p)
+    assert not split_plan or bool(plan_p), \
+        f"plans.plan_lr_mult={plan_lr_mult} requires model.plan_slots > 0 (plan parameters present)"
+    groups: list[dict[str, Any]] = [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": other, "weight_decay": 0.0},
+    ]
+    if plan_p:
+        groups.append({"params": plan_p, "weight_decay": 0.0, "lr_mult": float(plan_lr_mult), "plan": True})
     return [g for g in groups if g["params"]]
 
 
@@ -537,6 +589,8 @@ class _Tensors:
     # (IN_COMBAT and kind COMBAT / CARD_SELECT, for entropy_beh_combat); None only in tensors built by hand (tests)
     beh_temp: Tensor | None = field(default=None, kw_only=True)
     combat: Tensor | None = field(default=None, kw_only=True)
+    pot_eps: Tensor | None = field(default=None, kw_only=True)
+    val_w: Tensor | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -568,6 +622,7 @@ class Prepared:
     time_prep: float
     rloo: tuple[int, int, float] | None = None
     shaping_scale: float | None = None
+    plan_teach_bonus: float = 0.0
 
     def __len__(self) -> int:
         return len(self.rb)
@@ -605,7 +660,10 @@ class Learner:
                  replica_device: str | torch.device | Sequence[str | torch.device] | None = None,
                  acting_weights: str = "online", confident_keep: float = 1.0, confident_tau: float = 0.95,
                  confident_seed: int = 0, confident_exempt_kinds: Sequence[int] = (),
-                 rloo_alpha: float = 0.0) -> None:
+                 confident_policy_only: bool = False,
+                 confident_unbiased_mode: Literal["off", "ipw_value", "state_only"] = "off",
+                 rloo_alpha: float = 0.0,
+                 plan_k: int = 0) -> None:
         """``fast`` (CUDA + a :class:`~spire.tokenize.Tokenizer`): the asynchronous C-collation path of
         :mod:`spire.trainstep` for segments whose samples are :class:`~spire.tokenize.SampleBlock` s;
         ``graphs``: in that path, replay one CUDA graph per padded micro-batch shape. Otherwise (CPU, stub
@@ -623,11 +681,21 @@ class Learner:
         self.acting_weights = acting_weights
         assert 0.0 < confident_keep <= 1.0, f"confident_keep {confident_keep}: 0 < keep <= 1"
         assert 0.0 < confident_tau <= 1.0, f"confident_tau {confident_tau}: 0 < tau <= 1"
+        assert isinstance(confident_policy_only, bool), f"confident_policy_only {confident_policy_only!r}: bool"
+        assert confident_unbiased_mode in ("off", "ipw_value", "state_only"), (
+            f"confident_unbiased_mode {confident_unbiased_mode!r}: 'off', 'ipw_value' or 'state_only'"
+        )
+        assert not (confident_policy_only and confident_unbiased_mode == "ipw_value"), (
+            "confident_policy_only keeps all value/aux rows; incompatible with confident_unbiased_mode='ipw_value'"
+        )
         assert confident_keep == 1.0 or not (cfg.kickstart.on or cfg.recompute_values or cfg.critic is not None), \
             "confident_keep < 1 refuses a kickstart, recompute_values and the critic"
         self.confident_keep = confident_keep
         self.confident_tau = confident_tau
         self.confident_seed = confident_seed
+        self.confident_policy_only = confident_policy_only
+        self.confident_unbiased_mode: Literal["off", "ipw_value", "state_only"] = confident_unbiased_mode
+        self._ipw_value = confident_keep < 1.0 and confident_unbiased_mode == "ipw_value"
         assert all(isinstance(k, int) and not isinstance(k, bool) and 0 <= k < N_KIND_SLOTS
                    for k in confident_exempt_kinds), f"confident_exempt_kinds {confident_exempt_kinds!r}: invalid Kind"
         self.confident_exempt_kinds = tuple(int(k) for k in confident_exempt_kinds)
@@ -660,6 +728,20 @@ class Learner:
         if cfg.exploration_choice_uniform:
             assert isinstance(tokenizer, Tokenizer), "choice-uniform exploration requires entity samples"
             self._choice_verb_slot = tokenizer.layout.slot(Ent.ACTION, ActionCol.VERB)
+        self._potion_eps = float(cfg.potion_exploration)
+        if self._potion_eps > 0.0:
+            assert isinstance(tokenizer, Tokenizer), "potion_exploration requires entity samples"
+            self._potion_room_ids: np.ndarray | None = np.asarray(
+                resolve_room_ids(tokenizer.vocab, cfg.potion_exploration_rooms), dtype=np.int64
+            )
+            self._pot_verb_slot = tokenizer.layout.slot(Ent.ACTION, ActionCol.VERB)
+            self._pot_kind_slot = tokenizer.layout.slot(Ent.GLOBAL, G.KIND)
+            self._pot_in_combat_slot = tokenizer.layout.slot(Ent.GLOBAL, G.IN_COMBAT)
+            self._pot_room_slot = tokenizer.layout.slot(Ent.GLOBAL, G.ROOM_TYPE)
+        else:
+            if isinstance(tokenizer, Tokenizer) and cfg.potion_exploration_rooms != DEFAULT_POTION_EXPLORATION_ROOMS:
+                resolve_room_ids(tokenizer.vocab, cfg.potion_exploration_rooms)
+            self._potion_room_ids = None
         self.size_fn = size_fn
         self.publisher = publisher
         cuda = self.device.type == "cuda"
@@ -671,7 +753,8 @@ class Learner:
             groups = critic_mod.optimizer_groups(self.model, cfg.weight_decay, cfg.critic.lr)
         else:
             assert getattr(model, "critic", None) is None, "model.critic needs ppo.critic"
-            groups = _param_groups(self.model, cfg.weight_decay)
+            plan_lr_mult = cfg.plans.plan_lr_mult if cfg.plans.on else 1.0
+            groups = _param_groups(self.model, cfg.weight_decay, plan_lr_mult=plan_lr_mult)
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         self.autocast = cuda and cfg.bf16
         self.rng = np.random.default_rng(cfg.seed)
@@ -689,6 +772,24 @@ class Learner:
                             if cfg.uniform_kl_by_kind else None)
         self._advice, self._habits = parse_advice(cfg.advice)
         self._taste = cfg.taste.on
+        self._plans_on = cfg.plans.on
+        self._plan_teach = cfg.plans.teaching_on
+        self._plan_commit = cfg.plans.commit_on
+        self._beh_mix = self._taste or self._plan_commit
+        resolved_plan_k = int(plan_k)
+        if resolved_plan_k <= 0 and cfg.plans.on:
+            pfile = Path(cfg.plans.file)
+            if pfile.is_file():
+                try:
+                    resolved_plan_k = len(json.loads(pfile.read_text(encoding="utf-8")).get("plans", ()))
+                except (OSError, ValueError):
+                    resolved_plan_k = 0
+            if resolved_plan_k <= 0 and mcfg is not None:
+                resolved_plan_k = int(getattr(mcfg, "plan_slots", 0))
+        self._plan_k: int = resolved_plan_k
+        self._plan_follow_ema: dict[int, float] = {p: 0.0 for p in range(1, self._plan_k + 1)}
+        self._plan_follow_judged: dict[int, int] = {p: 0 for p in range(1, self._plan_k + 1)}
+        self._plan_teach_released_at: int | None = None
         self._tempered = False  # this iteration has steps with a behaviour temperature != 1 (spire.temperature)
         self.ema_steps = 0  # EMA updates so far (warm-up: decay_t = min(decay, (1 + t) / (10 + t)))
         # the trunk's parameters (clipped together, as in a network without the tower) and the tower's
@@ -735,17 +836,19 @@ class Learner:
             self.stepper = MicroStepper(self.model, tokenizer, cfg, self.device, self._facc, graphs=graphs,
                                         autocast=self.autocast, compile_model=compile_model, teacher=self.teacher,
                                         kick_acc=self._kick_acc, rules_coef=self._rules_coef_dev,
-                                        rules_acc=self._rules_acc, critic_acc=self._critic_acc)
+                                        rules_acc=self._rules_acc, critic_acc=self._critic_acc,
+                                        ipw_value=self._ipw_value)
         self.replica: Replica | None = None
         rdevs = normalize_replica_devices(replica_device)
         if rdevs:
             assert self.stepper is not None, "learner.replica_device needs the fast path (CUDA, an entity tokenizer)"
             assert graphs, "learner.replica_device needs CUDA graphs"
-            assert self.teacher is None and cfg.critic is None, "learner.replica_device refuses a teacher and the critic"
+            assert cfg.critic is None, "learner.replica_device refuses the critic"
             devs = [torch.device(d) for d in rdevs]
             accs = [_Accum(d) for d in devs]
             self.replica = Replica(self.model, tokenizer, cfg, devs, accs, graphs=graphs,  # type: ignore[arg-type]
-                                   autocast=self.autocast, compile_model=compile_model, rules_on=rules_on)
+                                   autocast=self.autocast, compile_model=compile_model, rules_on=rules_on,
+                                   teacher=self.teacher, ipw_value=self._ipw_value)
             assert {id(p) for p in self.replica.params_a} == {id(p) for p in self._params}
             self._grads_a: list[Tensor] = [p.grad for p in self.replica.params_a]  # type: ignore[misc]
         # p13: Async ExIt Search Teacher sliding buffer (only allocated when exit_coef > 0)
@@ -781,7 +884,12 @@ class Learner:
                 out = {**out, "teacher_logits": t_out["logits"], "teacher_value": t_out["value"]}
         result = {k: v.float() for k, v in out.items()}
         if self.cfg.exploration_choice_uniform:
-            result["choice_keys"] = batch_choice_keys(batch, self._choice_verb_slot)
+            result["choice_keys"] = batch_choice_keys(
+                batch, self._choice_verb_slot,
+                exclude_discard_potion=self.cfg.exclude_discard_potion_uniform,
+            )
+        if self._potion_eps > 0.0:
+            result["potion_mask"] = batch_potion_mask(batch, self._pot_verb_slot)
         return result
 
     def _micro_batches(self, idx: np.ndarray, sizes: np.ndarray | None) -> Iterator[np.ndarray]:
@@ -881,14 +989,16 @@ class Learner:
         rloo = apply_rloo(rb, cfg.gae, self.rloo_alpha) if self.rloo_alpha > 0.0 else None
         crit = self._critic_prepare(rb, segments) if cfg.critic is not None else None
         temps, _, tempered = self._temps(rb)
+        plan_bonus = (self._current_plan_teach_bonus(consume_version + self._updates_offset)
+                      if self._plan_teach else 0.0)
         cols = buckets = sizes = None
         if blk is not None:
-            cols = self._columns(rb, reference)  # with beta > 0 (critic) update_prepared builds them again
+            cols = self._columns(rb, reference, plan_bonus=plan_bonus, blk=blk)  # with beta > 0 (critic) update_prepared builds them again
             buckets = self.tokenizer.bucket_of(blk.counts[:, 0])  # type: ignore[attr-defined]
         else:
             sizes = self._sizes(rb.samples)
         return Prepared(segments, consume_version, rb, blk, temps, tempered, reference, cols, buckets, sizes, crit,
-                        time.perf_counter() - t0, rloo, shaping_scale)
+                        time.perf_counter() - t0, rloo, shaping_scale, plan_bonus)
 
     def update_prepared(self, prepared: Prepared) -> dict[str, Any]:
         """The PPO iteration of a :meth:`prepare` d batch: the staleness asserts against the learner's version, the
@@ -901,6 +1011,10 @@ class Learner:
         if self._shaping_active:
             assert prepared.shaping_scale == self.shaping_scale(self.updates), \
                 f"shaping_scale mismatch: prepared {prepared.shaping_scale} vs expected {self.shaping_scale(self.updates)}"
+        actual_pb = self._current_plan_teach_bonus(self.updates) if self._plan_teach else 0.0
+        if self._plan_teach and not self.cfg.plans.hold_on:
+            assert prepared.plan_teach_bonus == actual_pb, \
+                f"plan_teach_bonus mismatch: prepared {prepared.plan_teach_bonus} vs expected {actual_pb}"
         cfg = self.cfg
         t0 = time.perf_counter()
         wall = time.time()
@@ -910,10 +1024,20 @@ class Learner:
         temps = prepared.temps
         lr = lr_at(cfg, self.updates)
         for g in self.opt.param_groups:
-            g["lr"] = lr if not g.get("critic") else cfg.critic.lr  # type: ignore[union-attr]
+            g["lr"] = (lr * g.get("lr_mult", 1.0)) if not g.get("critic") else cfg.critic.lr  # type: ignore[union-attr]
         if cfg.normalize_returns:
             self.ret_moments.update(rb.returns.astype(np.float64))
-        rows, conf = self._kept_rows(rb)
+        kept_rows, conf = self._kept_rows(rb)
+        pol_keep: np.ndarray | None = None
+        val_w: np.ndarray | None = None
+        if conf is not None and self.confident_policy_only:
+            pol_keep = np.zeros(n, bool)
+            pol_keep[kept_rows] = True
+            rows = np.arange(n)
+        else:
+            rows = kept_rows
+            if conf is not None and self.confident_unbiased_mode == "ipw_value":
+                val_w = self._confident_val_weights(rb, conf)
         n_kept = len(rows)
         n_mb = max(1, round(n_kept / cfg.minibatch))
         early_stop = False
@@ -924,14 +1048,39 @@ class Learner:
             self._rules_begin()
         self.model.train()
         stats: _Accum
+        pf_fast: np.ndarray | None = None
         if blk is not None:
             stats = self._facc
             stats.reset()
-            if self.replica is not None:  # B's sums zeroed, the tempered flag and the removal coefficient written
-                self.replica.begin(self._tempered, self._rules_coef if self.rules_mode != "mask" else None)
+            if self.replica is not None:  # B's sums zeroed, the tempered flag, removal and kickstart coefficients written
+                self.replica.begin(self._tempered, self._rules_coef if self.rules_mode != "mask" else None,
+                                   self._kick_coef if cfg.kickstart.on else None)
             assert prepared.cols is not None and prepared.buckets is not None
             # the critic's beta > 0 changed the advantages (and the public target): the columns again, on the mixed rb
-            pf, pi, masks = self._columns(rb, reference) if crit_stats is not None and self._beta > 0.0 else prepared.cols
+            pf, pi, masks = (self._columns(rb, reference, plan_bonus=actual_pb, blk=blk)
+                             if crit_stats is not None and self._beta > 0.0 else prepared.cols)
+            if crit_stats is None and self._plan_teach and prepared.plan_teach_bonus != actual_pb:
+                adv = self._policy_advantages(rb, actual_pb)
+                pol_base = masks["pol"]
+                if cfg.adv_norm and pol_base.sum() > 1:
+                    a_p = adv[pol_base]
+                    adv = (adv - a_p.mean()) / (a_p.std() + 1e-8)
+                pf = pf.copy()
+                pf[:, C_ADV] = adv
+            if pol_keep is not None:
+                pol_eff = masks["pol"] & pol_keep
+                pf = pf.copy()
+                pf[:, C_POL] = pol_eff
+                masks = {**masks, "pol": pol_eff}
+            if val_w is not None:
+                pf = pf.copy()
+                pf[:, C_VALW] = val_w
+                win_w = masks["win"].astype(np.float32) * val_w
+                hp_w = masks["hp"].astype(np.float32) * val_w
+                pf[:, C_WINM] = win_w
+                pf[:, C_HPM] = hp_w
+                masks = {**masks, "val_w": val_w, "win_w": win_w, "hp_w": hp_w}
+            pf_fast = pf
             buckets = prepared.buckets
             if self.stepper is not None:
                 self.stepper.next_micros = None
@@ -951,11 +1100,15 @@ class Learner:
                     break
                 epochs_done = epoch + 1.0
             torch.cuda.current_stream(self.device).synchronize()
-            if self.replica is not None:  # B's micro-step sums and rules sums into A's (read once below)
-                self.replica.merge_into(stats, self._rules_acc)
+            if self.replica is not None:  # B's micro-step sums, rules sums and kickstart sums into A's (read once below)
+                self.replica.merge_into(stats, self._rules_acc, self._kick_acc if cfg.kickstart.on else None)
         else:
             assert self.replica is None, "learner.replica_device: segments without sample blocks (the generic path)"
-            tens = self._tensors(rb, reference)
+            tens = self._tensors(rb, reference, plan_bonus=actual_pb)
+            if pol_keep is not None:
+                tens.pol_mask = tens.pol_mask & torch.as_tensor(pol_keep, device=self.device, dtype=torch.bool)
+            if val_w is not None:
+                tens.val_w = torch.as_tensor(val_w, device=self.device, dtype=torch.float32)
             # a critic learner: the tower's targets (steps, 3) = RET_WIN (clamped to [0, 1]), RET_PROG, RET_SURV
             ret_c = (None if cfg.critic is None else
                      torch.as_tensor(self._critic_targets(rb)).to(self.device, torch.float32))
@@ -994,12 +1147,23 @@ class Learner:
         if conf is not None:
             kinds, counts = np.unique(rb.kinds, return_counts=True)
             metrics.update(conf_keep=self.confident_keep, conf_tau=self.confident_tau, conf_taken=int(conf.sum()),
-                           conf_dropped=n - n_kept, kept=n_kept,
+                           conf_dropped=n - len(kept_rows), kept=n_kept,
                            conf_share_by_kind={Kind(int(k)).name: float(conf[rb.kinds == k].sum() / c)
                                                for k, c in zip(kinds, counts)})
+            if self.confident_policy_only:
+                assert pol_keep is not None
+                metrics["conf_policy_only"] = True
+                metrics["conf_pol_kept"] = int(((rb.n_legal > 1) & pol_keep).sum())
             if self.confident_exempt_kinds:
                 exempt = self._confident_exempt[rb.kinds.astype(np.int64)]
                 metrics["conf_exempt_kept"] = int((conf & exempt).sum())
+            if self.confident_unbiased_mode != "off":
+                metrics["conf_unbiased_mode"] = self.confident_unbiased_mode
+                if val_w is not None:
+                    metrics["conf_ipw_weight_mean"] = float(val_w[kept_rows].mean())
+        if self._potion_eps > 0.0:
+            pot_eps_all = pf_fast[:, C_POTEPS] if pf_fast is not None else self._potion_eps_array(rb)
+            metrics.update(self._potion_metrics(rb, blk, pot_eps_all))
         if prepared.rloo is not None:
             metrics["rloo_groups"], metrics["rloo_children"], metrics["rloo_shift_std"] = prepared.rloo
         if prepared.shaping_scale is not None:
@@ -1020,6 +1184,10 @@ class Learner:
         if self._taste:
             assert rb.t_keep is not None and rb.t_add is not None, "taste needs segments with taste records"
             metrics["taste"] = taste_learner_metrics(rb.kinds, rb.t_keep, rb.t_add, rb.advantages)
+        if self._plans_on:
+            if self._plan_teach:
+                self._update_plan_follow(rb)
+            metrics.update(self._plan_metrics(rb, blk, actual_pb, lr))
         if reference is not None:
             drift = reference - rb.logp
             metrics["behavior_kl_before_update"] = float(np.mean(np.expm1(drift) - drift))
@@ -1050,18 +1218,38 @@ class Learner:
         )
         return metrics
 
+    def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
+        """Inverse-probability weights for kept value/aux rows under ``confident_unbiased_mode == 'ipw_value'``:
+        ``1 / confident_keep`` on drop-eligible rows (``conf & ~exempt``), ``1.0`` elsewhere."""
+        if self.confident_exempt_kinds:
+            exempt = self._confident_exempt[rb.kinds.astype(np.int64)]
+            eligible = conf & ~exempt
+        else:
+            eligible = conf
+        return np.where(eligible, np.float32(1.0 / self.confident_keep), np.float32(1.0)).astype(np.float32)
+
     def _kept_rows(self, rb: RolloutBatch) -> tuple[np.ndarray, np.ndarray | None]:
         """The rows of the iteration that go into the minibatches and the confident mask (None with keep 1: every row,
-        the minibatches of a learner without the option). A confident row (exp(logp_b) >= tau, the behaviour
-        probability the PPO ratio uses) is kept with probability keep, each independently, by a generator of the run
-        seed and the update index: the same rows on a resume from the same checkpoint and for both learner cards.
-        Everything that needs all rows (GAE, the advantage normalisation, the row's per-kind statistics) has seen them
-        before. No re-weighting: the losses average over the kept rows as they average over all rows without the
-        option, so a confident sample weighs keep relative to the others - the intended objective."""
+        the minibatches of a learner without the option). A confident row is kept with probability keep, each
+        independently, by a generator of the run seed and the update index: the same rows on a resume from the same
+        checkpoint and for both learner cards.
+
+        * ``confident_unbiased_mode == "off"`` / ``"ipw_value"``: confident iff ``exp(logp_b) >= tau`` (chosen-action
+          behaviour probability; ``"ipw_value"`` additionally inverse-probability weights value/aux losses).
+        * ``confident_unbiased_mode == "state_only"``: confident iff ``beh_max_prob >= tau`` (state-only
+          ``max_a pi_beh(a|s)``, independent of the sampled action ``a_t``).
+        """
         n = len(rb)
         if self.confident_keep == 1.0:
             return np.arange(n), None
-        conf = np.exp(rb.logp.astype(np.float64)) >= self.confident_tau
+        if self.confident_unbiased_mode == "state_only":
+            beh_max = getattr(rb, "beh_max_prob", None)
+            assert beh_max is not None, (
+                "confident_unbiased_mode='state_only' requires segments with beh_max_prob records"
+            )
+            conf = beh_max.astype(np.float64) >= self.confident_tau
+        else:
+            conf = np.exp(rb.logp.astype(np.float64)) >= self.confident_tau
         draw = np.random.default_rng((self.confident_seed, self.updates, 0x636F6E66)).random(n)
         if self.confident_exempt_kinds:
             exempt = self._confident_exempt[rb.kinds.astype(np.int64)]
@@ -1114,27 +1302,213 @@ class Learner:
         assert rb.n_seats.shape == rb.kinds.shape and (rb.n_seats >= 1).all()
         return (coef / rb.n_seats.astype(np.float32)).astype(np.float32)
 
-    def _policy_advantages(self, rb: RolloutBatch) -> np.ndarray:
-        """GAE advantages (float32) plus the advice offsets (:func:`spire.advice.advice_offset` of the old-format rules,
-        :func:`spire.advice.habit_offset` of the habit rules; never both at one step), before normalisation."""
+    def _policy_advantages(self, rb: RolloutBatch, plan_bonus: float = 0.0) -> np.ndarray:
+        """GAE advantages (float32) plus advice / habit / plan-teaching offsets (never returns), before normalisation."""
         adv = rb.advantages.astype(np.float32)
         if self._advice:
             assert rb.advice_row is not None and rb.advice_hp is not None, "advice rules need segments with advice records"
             adv = adv + advice_offset(self._advice, rb.kinds, rb.actions, rb.advice_row, rb.advice_hp)
+        n_habits = len(self._habits)
         if self._habits:
             assert rb.advice_rule is not None and rb.advice_sign is not None, \
                 "habit rules need segments with habit-rule records"
-            adv = adv + habit_offset(self._habits, rb.advice_rule, rb.advice_sign)
+            if self._plan_teach:
+                h_rule = np.where(rb.advice_rule < n_habits, rb.advice_rule, np.int8(-1))
+                adv = adv + habit_offset(self._habits, h_rule, rb.advice_sign)
+            else:
+                adv = adv + habit_offset(self._habits, rb.advice_rule, rb.advice_sign)
+        if self._plan_teach and plan_bonus > 0.0:
+            assert rb.advice_rule is not None and rb.advice_sign is not None, \
+                "plan teaching needs segments with judged records"
+            pm = rb.advice_rule >= n_habits
+            if pm.any():
+                b = np.float32(plan_bonus)
+                adv = adv.copy()
+                adv[pm] += np.where(rb.advice_sign[pm] > 0, b, -b)
         return adv
 
-    def _columns(self, rb: RolloutBatch, reference: np.ndarray | None = None) \
-            -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    def _current_plan_teach_bonus(self, update: int) -> float:
+        """Current plan teaching advantage bonus, supporting follow-rate-gated holding."""
+        pl = self.cfg.plans
+        if not pl.teaching_on:
+            return 0.0
+        if not pl.hold_on:
+            return plan_teach_scale(pl, update)
+        released = self._plan_teach_released_at
+        if released is None or pl.teach_fade_updates <= 0:
+            return float(pl.teach_bonus)
+        elapsed = max(0, update - released)
+        if elapsed >= pl.teach_fade_updates:
+            return 0.0
+        return float(pl.teach_bonus) * max(0.0, 1.0 - elapsed / pl.teach_fade_updates)
+
+    def _update_plan_follow(self, rb: RolloutBatch) -> None:
+        """Update per-plan count-weighted EMA of base-policy follow rate and latch release once all plans pass."""
+        if not self._plan_teach or rb.advice_rule is None or rb.advice_sign is None or self._plan_k <= 0:
+            return
+        n_habits = len(self._habits)
+        pm = (rb.advice_rule >= n_habits) & (rb.kinds == int(Kind.CARD_REWARD))
+        if not pm.any():
+            return
+        rule_pids = rb.advice_rule[pm].astype(np.int64) - n_habits + 1
+        y_all = (rb.advice_sign[pm] > 0).astype(np.float64)
+        tk_all = (np.clip(rb.t_keep[pm].astype(np.float64), 1e-6, 1.0)
+                  if rb.t_keep is not None else None)
+        window = float(max(1, self.cfg.plans.teach_follow_window))
+        for pid in range(1, self._plan_k + 1):
+            mine = rule_pids == pid
+            n_j = int(mine.sum())
+            if n_j <= 0:
+                continue
+            y = y_all[mine]
+            est = 1.0 - (1.0 - y) / tk_all[mine] if tk_all is not None else y
+            batch_p = float(np.clip(est.mean(), 0.0, 1.0))
+            prev_n = self._plan_follow_judged.get(pid, 0)
+            prev_ema = self._plan_follow_ema.get(pid, 0.0)
+            if prev_n + n_j < window:
+                alpha = n_j / (prev_n + n_j)
+            else:
+                alpha = 1.0 - math.exp(-n_j / window)
+            self._plan_follow_ema[pid] = float(np.clip((1.0 - alpha) * prev_ema + alpha * batch_p, 0.0, 1.0))
+            self._plan_follow_judged[pid] = prev_n + n_j
+        if (self.cfg.plans.hold_on and self._plan_teach_released_at is None
+                and all(self._plan_follow_judged.get(p, 0) >= self.cfg.plans.teach_follow_min_judged
+                        and self._plan_follow_ema.get(p, 0.0) >= self.cfg.plans.teach_hold_until_follow
+                        for p in range(1, self._plan_k + 1))):
+            self._plan_teach_released_at = self.updates
+
+    def _plan_metrics(self, rb: RolloutBatch, blk: SampleBlock | None, plan_bonus: float,
+                      lr: float = 0.0) -> dict[str, Any]:
+        """Per-plan value mean / spread and teaching diagnostics extracted directly from ``cond[:, 0]``."""
+        cond0: np.ndarray | None
+        if blk is not None:
+            cond0 = blk.cond[:, 0]
+        elif rb.samples and hasattr(rb.samples[0], "cond"):
+            cond0 = np.fromiter((int(s.cond[0]) for s in rb.samples), np.int32, len(rb.samples))
+        else:
+            cond0 = None
+        plan_v_mean: dict[str, float] = {}
+        plan_samples: dict[str, int] = {}
+        if cond0 is not None and len(cond0) == len(rb):
+            pids = unpack_plan_ids(cond0)
+            for pid in np.unique(pids):
+                m = pids == pid
+                k = str(int(pid))
+                plan_samples[k] = int(m.sum())
+                plan_v_mean[k] = float(rb.values[m].mean())
+        vals = list(plan_v_mean.values())
+        out: dict[str, Any] = {
+            "plan_v_mean": plan_v_mean,
+            "plan_v_spread": float(max(vals) - min(vals)) if len(vals) >= 2 else 0.0,
+            "plan_teach_bonus_cur": float(plan_bonus),
+            "plan_samples": plan_samples,
+        }
+        if self.cfg.plans.plan_lr_mult != 1.0:
+            out["plan_lr"] = float(lr * self.cfg.plans.plan_lr_mult)
+        if self._plan_commit and rb.t_keep is not None:
+            out["plan_commit_steps"] = int((rb.t_keep < 1.0).sum())
+        if self.cfg.plans.hold_on:
+            out["plan_follow_ema"] = {str(p): round(self._plan_follow_ema.get(p, 0.0), 4)
+                                      for p in range(1, self._plan_k + 1)}
+            out["plan_follow_judged"] = {str(p): int(self._plan_follow_judged.get(p, 0))
+                                         for p in range(1, self._plan_k + 1)}
+            out["plan_teach_released_at"] = self._plan_teach_released_at
+        if self._plan_teach and rb.advice_rule is not None and rb.advice_sign is not None:
+            n_habits = len(self._habits)
+            pm = rb.advice_rule >= n_habits
+            teach: dict[str, Any] = {}
+            if pm.any():
+                rule_pids = rb.advice_rule[pm].astype(np.int64) - n_habits + 1
+                signs = rb.advice_sign[pm]
+                raw_adv = rb.advantages[pm]
+                tk_pm = (np.clip(rb.t_keep[pm].astype(np.float64), 1e-6, 1.0)
+                         if rb.t_keep is not None else None)
+                for pid in np.unique(rule_pids):
+                    mine = rule_pids == pid
+                    plus = mine & (signs > 0)
+                    minus = mine & (signs < 0)
+                    n_j = int(mine.sum())
+                    n_p = int(plus.sum())
+                    row: dict[str, Any] = {
+                        "judged": n_j,
+                        "plus": n_p,
+                        "minus": int(minus.sum()),
+                        "follow_rate": round(n_p / n_j, 4) if n_j else None,
+                        "raw_adv_plus": round(float(raw_adv[plus].mean()), 5) if plus.any() else None,
+                        "raw_adv_minus": round(float(raw_adv[minus].mean()), 5) if minus.any() else None,
+                    }
+                    if tk_pm is not None and n_j:
+                        y = (signs[mine] > 0).astype(np.float64)
+                        row["policy_follow_est"] = round(float(np.clip((1.0 - (1.0 - y) / tk_pm[mine]).mean(), 0.0, 1.0)), 4)
+                    teach[str(int(pid))] = row
+            out["plan_teach"] = teach
+        return out
+
+    def _potion_eps_array(self, rb: RolloutBatch, blk: SampleBlock | None = None) -> np.ndarray:
+        """Per-sample combat potion exploration weight (float32): ``cfg.potion_exploration`` on eligible COMBAT rows."""
+        n = len(rb)
+        if self._potion_eps == 0.0:
+            return np.zeros(n, np.float32)
+        assert self._potion_room_ids is not None
+        if blk is not None:
+            g0 = blk.row0[:-1]
+            kinds = blk.raw[g0, self._pot_kind_slot]
+            in_combat = blk.raw[g0, self._pot_in_combat_slot]
+            rooms = blk.raw[g0, self._pot_room_slot]
+        else:
+            samples = rb.samples
+            assert len(samples) == n, "potion_exploration requires samples in RolloutBatch or SampleBlock"
+            kinds = np.fromiter((s.raw[0, self._pot_kind_slot] for s in samples), np.int64, n)
+            in_combat = np.fromiter((s.raw[0, self._pot_in_combat_slot] for s in samples), np.int64, n)
+            rooms = np.fromiter((s.raw[0, self._pot_room_slot] for s in samples), np.int64, n)
+        elig = potion_eligible_mask(kinds, in_combat, rooms, self._potion_room_ids)
+        return np.where(elig, np.float32(self._potion_eps), np.float32(0.0)).astype(np.float32)
+
+    def _potion_metrics(self, rb: RolloutBatch, blk: SampleBlock | None, pot_eps: np.ndarray) -> dict[str, Any]:
+        """Batch telemetry for active potion exploration frames (eligible COMBAT rooms with >= 1 legal USE_POTION)."""
+        n = len(rb)
+        frames = 0
+        uses = 0
+        elig_idx = np.flatnonzero(pot_eps > 0.0)
+        if len(elig_idx):
+            use_v = int(Verb.USE_POTION)
+            use_bans = isinstance(self.tokenizer, Tokenizer) and self.tokenizer.config.cycle_ban
+            for idx in elig_idx.tolist():
+                if blk is not None:
+                    na = int(blk.counts[idx, 3])
+                    end = int(blk.row0[idx + 1])
+                    verbs = blk.raw[end - na:end, self._pot_verb_slot]
+                    bans = blk.history[idx, -CYCLE_BAN_SLOTS:] if use_bans else None
+                else:
+                    s = rb.samples[idx]
+                    verbs = s.raw[sum(s.counts[:3]):, self._pot_verb_slot]
+                    bans = s.history[-CYCLE_BAN_SLOTS:] if use_bans else None
+                pot = verbs == use_v
+                if bans is not None and pot.any():
+                    b = bans[bans > 0] - 1
+                    if len(b):
+                        b = b[b < len(pot)]
+                        pot = pot.copy()
+                        pot[b] = False
+                if pot.any():
+                    frames += 1
+                    a = int(rb.actions[idx])
+                    if 0 <= a < len(pot) and pot[a]:
+                        uses += 1
+        return {
+            "potion_explore_frames": frames,
+            "potion_explore_uses": uses,
+            "potion_explore_share": frames / n if n > 0 else 0.0,
+        }
+
+    def _columns(self, rb: RolloutBatch, reference: np.ndarray | None = None, *, plan_bonus: float = 0.0,
+                 blk: SampleBlock | None = None) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
         """Per-sample training columns (:data:`spire.trainstep.PF_COLS`, float32; action and kind, int64) and
         the host masks of the minibatch denominators - the quantities of :meth:`_tensors`. Writes no learner state
         (:meth:`prepare`)."""
         cfg = self.cfg
         temps, combat, _ = self._temps(rb)
-        adv = self._policy_advantages(rb)
+        adv = self._policy_advantages(rb, plan_bonus)
         pol = rb.n_legal > 1
         if cfg.adv_norm and pol.sum() > 1:
             a = adv[pol]
@@ -1156,8 +1530,8 @@ class Learner:
         pf[:, col("hp")] = rb.hp_post
         pf[:, col("hp_mask")] = rb.hp_mask
         pf[:, col("valid")] = 1.0
-        if self._taste:
-            assert rb.t_keep is not None and rb.t_add is not None, "taste needs segments with taste records"
+        if self._beh_mix:
+            assert rb.t_keep is not None and rb.t_add is not None, "taste / plan commit needs segments with t_keep/t_add records"
             pf[:, col("t_keep")] = rb.t_keep
             pf[:, col("t_add")] = rb.t_add
         else:
@@ -1165,6 +1539,8 @@ class Learner:
             pf[:, col("t_add")] = 0.0
         pf[:, col("beh_temp")] = temps
         pf[:, col("combat")] = combat
+        pf[:, col("pot_eps")] = self._potion_eps_array(rb, blk)
+        pf[:, col("val_w")] = 1.0
         if cfg.critic is not None:  # the tower's targets (CRITIC_PF_COLS, after PF_COLS)
             pf[:, NF:NF_CRITIC] = self._critic_targets(rb)
         pi = np.stack([rb.actions.astype(np.int64), rb.kinds.astype(np.int64)], 1)
@@ -1195,9 +1571,16 @@ class Learner:
                     saved_reps = rep.save_micro_states()
                     old_split = (rep.micro.copy(), rep.load.copy())
         n_pol = float(max(1, int(masks["pol"][mb].sum())))
-        win = float(max(1, int(masks["win"][mb].sum())))
-        den = (n_pol, win, win, float(max(1, int(masks["hp"][mb].sum()))), float(len(mb)),
-               1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0, epoch == 0)
+        v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
+        if "val_w" in masks:
+            win_den = float(max(1.0, float(masks["win_w"][mb].sum())))
+            hp_den = float(max(1.0, float(masks["hp_w"][mb].sum())))
+            val_w_den = float(max(1.0, float(masks["val_w"][mb].sum())))
+            den = (n_pol, win_den, win_den, hp_den, float(len(mb)), v_scale, epoch == 0, val_w_den)
+        else:
+            win = float(max(1, int(masks["win"][mb].sum())))
+            den = (n_pol, win, win, float(max(1, int(masks["hp"][mb].sum()))), float(len(mb)),
+                   v_scale, epoch == 0, float(len(mb)))
         st.set_den(*den)
         st.mb_kl.zero_()
         if getattr(st, "next_micros", None) is not None and st.next_micros[0] is mb:
@@ -1324,12 +1707,25 @@ class Learner:
         scale = torch.where(torch.isnan(kl), acc.lr_scale_min, scale)
         for group in self.opt.param_groups:
             if not group.get("critic"):  # the tower is not braked (notes/critic/contract.md 4.3)
-                group["lr"] = scale * lr_at(self.cfg, self.updates)
+                group["lr"] = scale * (lr_at(self.cfg, self.updates) * group.get("lr_mult", 1.0))
         acc.lr_scale_sum += scale
         acc.lr_scale_min.copy_(scale)
         acc.lr_scale_n += 1
 
     # ------------------------------------------------------------------ kickstart (spire.kickstart)
+    def _drop_teacher(self) -> None:
+        """Drop the teacher on master and any replicas, clear graphs captured with it, and free device memory."""
+        if self.teacher is None:
+            return
+        self.teacher = None
+        if self.stepper is not None:
+            with torch.cuda.device(self.device):
+                torch.cuda.current_stream(self.device).synchronize()
+                self.stepper.set_teacher(None)
+                torch.cuda.empty_cache()
+        if self.replica is not None:
+            self.replica.drop_teacher()
+
     def _kick_begin(self) -> None:
         """This update's coefficients (phase 1 with ``fade_updates``: the first update that sees the release file
         becomes ``release_update``; the file is not looked at again); the teacher is dropped for good (with the graphs
@@ -1340,10 +1736,7 @@ class Learner:
             if self.release_file.exists():
                 self.kick_release = self.kick_u
         if self.teacher is not None and not teacher_active(ks, self.kick_u, self.kick_release, self.kick_refade):
-            self.teacher = None
-            if self.stepper is not None:
-                self.stepper.set_teacher(None)
-                torch.cuda.empty_cache()
+            self._drop_teacher()
         self._kick_coef = coefficients(ks, self.kick_u, self.kick_release, self.kick_refade)
         if self.stepper is not None:
             self.stepper.set_kick(*self._kick_coef)
@@ -1525,6 +1918,16 @@ class Learner:
                 reference_probs = (choice_uniform_probs(torch.isfinite(out["logits"]), out["choice_keys"])
                                    if self.cfg.exploration_choice_uniform else None)
                 logp = legal_uniform_log_probs(out["logits"], eps, reference_probs)
+                if self._potion_eps > 0.0:
+                    assert self._potion_room_ids is not None
+                    mb_s = [samples[j] for j in mb]
+                    k_mb = np.fromiter((s.raw[0, self._pot_kind_slot] for s in mb_s), np.int64, len(mb_s))
+                    ic_mb = np.fromiter((s.raw[0, self._pot_in_combat_slot] for s in mb_s), np.int64, len(mb_s))
+                    rm_mb = np.fromiter((s.raw[0, self._pot_room_slot] for s in mb_s), np.int64, len(mb_s))
+                    pe = np.where(potion_eligible_mask(k_mb, ic_mb, rm_mb, self._potion_room_ids),
+                                  np.float32(self._potion_eps), np.float32(0.0)).astype(np.float32)
+                    logp = potion_mix_log_probs(logp, torch.isfinite(out["logits"]), out["potion_mask"],
+                                                torch.as_tensor(pe, device=self.device))
                 a = torch.as_tensor(actions[mb], device=self.device)
                 assert bool(torch.isfinite(out["logits"].gather(1, a[:, None])).all())
                 reference[mb] = logp.gather(1, a[:, None]).squeeze(1).cpu().numpy()
@@ -1538,10 +1941,10 @@ class Learner:
                 boot[need] = self.predict_values([segments[i].bootstrap_sample for i in need])
         return values, boot, reference
 
-    def _tensors(self, rb: RolloutBatch, reference: np.ndarray | None = None) -> _Tensors:
+    def _tensors(self, rb: RolloutBatch, reference: np.ndarray | None = None, *, plan_bonus: float = 0.0) -> _Tensors:
         cfg = self.cfg
         temps, combat = self._temperature(rb)
-        adv = self._policy_advantages(rb)
+        adv = self._policy_advantages(rb, plan_bonus)
         pol = rb.n_legal > 1
         if cfg.adv_norm and pol.sum() > 1:
             a = adv[pol]
@@ -1551,9 +1954,9 @@ class Learner:
         def t(x: np.ndarray, dtype: torch.dtype = torch.float32) -> Tensor:
             return torch.as_tensor(np.ascontiguousarray(x)).to(d, dtype)
 
-        cols = (dict(t_keep=t(rb.t_keep), t_add=t(rb.t_add)) if self._taste and rb.t_keep is not None and rb.t_add is not None
+        cols = (dict(t_keep=t(rb.t_keep), t_add=t(rb.t_add)) if self._beh_mix and rb.t_keep is not None and rb.t_add is not None
                 else {})
-        assert self._taste == bool(cols), "taste needs segments with taste records"
+        assert self._beh_mix == bool(cols), "taste / plan commit needs segments with t_keep/t_add records"
         return (_TasteTensors if cols else _Tensors)(
             actions=t(rb.actions, torch.int64), logp_b=t(rb.logp), adv=t(adv), ret=t(rb.returns),
             logp_ref=t(rb.logp if reference is None else reference),
@@ -1564,6 +1967,7 @@ class Learner:
             floors=t(rb.floors_left / cfg.floors_scale), floors_mask=t(rb.win_mask, torch.bool),
             hp=t(rb.hp_post), hp_mask=t(rb.hp_mask, torch.bool),
             beh_temp=t(temps), combat=t(combat, torch.bool),
+            pot_eps=t(self._potion_eps_array(rb)) if self._potion_eps > 0.0 else None,
             **cols,
         )
 
@@ -1573,9 +1977,21 @@ class Learner:
         cfg = self.cfg
         assert (crit is not None) == (cfg.critic is not None) == (ret_c is not None), "CRIT and targets iff critic"
         mb_t = torch.as_tensor(mb, device=self.device)
-        den = {k: max(1.0, float(m[mb_t].sum())) for k, m in
-               (("pol", T.pol_mask), ("win", T.win_mask), ("floors", T.floors_mask), ("hp", T.hp_mask))}
-        den["all"] = float(len(mb))
+        if T.val_w is not None:
+            w_mb = T.val_w[mb_t]
+            den = {
+                "pol": max(1.0, float(T.pol_mask[mb_t].sum())),
+                "win": max(1.0, float((T.win_mask[mb_t].float() * w_mb).sum())),
+                "floors": max(1.0, float((T.floors_mask[mb_t].float() * w_mb).sum())),
+                "hp": max(1.0, float((T.hp_mask[mb_t].float() * w_mb).sum())),
+                "val": max(1.0, float(w_mb.sum())),
+                "all": float(len(mb)),
+            }
+        else:
+            den = {k: max(1.0, float(m[mb_t].sum())) for k, m in
+                   (("pol", T.pol_mask), ("win", T.win_mask), ("floors", T.floors_mask), ("hp", T.hp_mask))}
+            den["all"] = float(len(mb))
+            den["val"] = den["all"]
         v_scale = 1.0 / self.ret_moments.var if cfg.normalize_returns else 1.0
         self.opt.zero_grad(set_to_none=True)
         kl_sum = torch.zeros((), device=self.device)
@@ -1592,12 +2008,15 @@ class Learner:
             logp_all = legal_uniform_log_probs(logits, eps, reference_probs)
             # the behaviour's log q of every row, with the stored temperature of the step (spire.temperature)
             logp_beh = tempered_log_probs(logits, T.beh_temp[i], eps, reference_probs) if self._tempered else logp_all
+            if self._potion_eps > 0.0:
+                assert T.pot_eps is not None
+                logp_beh = potion_mix_log_probs(logp_beh, legal, out["potion_mask"], T.pot_eps[i])
             a = T.actions[i]
             chosen_legal = legal.gather(1, a[:, None]).squeeze(1)
             pm = T.pol_mask[i] & chosen_legal
             logp_b = T.logp_b[i]
             chosen = logp_beh.gather(1, a[:, None]).squeeze(1)
-            if self._taste:
+            if self._beh_mix:
                 assert isinstance(T, _TasteTensors)
                 chosen = taste_log_prob(chosen, T.t_keep[i], T.t_add[i])
             logp = torch.where(pm, chosen, logp_b)
@@ -1631,18 +2050,23 @@ class Learner:
 
             v = out["value"]
             ret = T.ret[i]
+            vw = None if T.val_w is None else T.val_w[i]
             if self._hl_gauss:
                 assert self._val_edges is not None
                 p_tgt = hl_gauss_probs(ret, self._val_edges, self._val_vmin, self._val_vmax, self._val_sigma)
-                loss_v = -(p_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(-1).sum() / den["all"]
+                ce_v = -(p_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(-1)
+                loss_v = (ce_v * vw).sum() / den["val"] if vw is not None else ce_v.sum() / den["all"]
             else:
                 err2 = (v - ret).square()
                 if cfg.value_clip is not None:
                     v_old = T.v_old[i]
                     v_c = v_old + (v - v_old).clamp(-cfg.value_clip, cfg.value_clip)
                     err2 = torch.maximum(err2, (v_c - ret).square())
-                loss_v = 0.5 * err2.sum() / den["all"] * v_scale
+                loss_v = (0.5 * (err2 * vw).sum() / den["val"] * v_scale if vw is not None
+                          else 0.5 * err2.sum() / den["all"] * v_scale)
             wm, fm, hm = T.win_mask[i].float(), T.floors_mask[i].float(), T.hp_mask[i].float()
+            if vw is not None:
+                wm, fm, hm = wm * vw, fm * vw, hm * vw
             loss_win = (F.binary_cross_entropy_with_logits(out["pwin_logit"], T.win[i], reduction="none")
                         * wm).sum() / den["win"]
             loss_fl = ((out["floors_pred"] - T.floors[i]).square() * fm).sum() / den["floors"]
@@ -1936,7 +2360,7 @@ class Learner:
             exit_lr = lr * self._exit_lr_scale
             for g in self.opt.param_groups:
                 if not g.get("critic"):
-                    g["lr"] = exit_lr
+                    g["lr"] = exit_lr * g.get("lr_mult", 1.0)
             try:
                 self.opt.step()
             finally:
@@ -2042,6 +2466,12 @@ class Learner:
                                   "window": [list(r) for r in self._switch_window]}
         if self._shaping_active:  # p12: smooth progress-shaping fade start update
             counters["shaping"] = {"start_update": self.shaping_start_update}
+        if self.cfg.plans.hold_on:
+            counters["plans"] = {
+                "follow_ema": {str(k): float(v) for k, v in self._plan_follow_ema.items()},
+                "follow_judged": {str(k): int(v) for k, v in self._plan_follow_judged.items()},
+                "released_at": self._plan_teach_released_at,
+            }
         return {
             "format": 1, "config": self.cfg.to_dict(),
             "model": self.model.state_dict(), "ema": self.ema.state_dict(), "optimizer": self.opt.state_dict(),
@@ -2067,7 +2497,9 @@ class Learner:
              migrate_coop_features: bool = False, migrate_forecast: bool = False,
              migrate_calc: bool = False, migrate_inputs2: bool = False, migrate_rules: bool = False,
              rules_free: bool = False, migrate_critic: bool = False,
-             migrate_hlgauss: bool = False) -> dict[str, Any]:
+             migrate_hlgauss: bool = False, migrate_plan: bool = False,
+             migrate_structured_obs: bool = False,
+             migrate_random_ban_input: bool = False) -> dict[str, Any]:
         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
 
         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
@@ -2098,7 +2530,9 @@ class Learner:
         saved_taste = TasteConfig(**saved.pop("taste")) if "taste" in saved else TasteConfig()  # pre-taste checkpoints
         saved_kick = KickstartConfig(**saved.pop("kickstart")) if "kickstart" in saved else KickstartConfig()
         saved_rules = RulesConfig(**saved.pop("rules")) if "rules" in saved else RulesConfig()  # pre-rules checkpoints
-        saved_cfg = PPOConfig(**saved, gae=saved_gae, taste=saved_taste, kickstart=saved_kick, rules=saved_rules)
+        saved_plans = PlanConfig(**saved.pop("plans")) if "plans" in saved else PlanConfig()  # pre-plans checkpoints
+        saved_cfg = PPOConfig(**saved, gae=saved_gae, taste=saved_taste, kickstart=saved_kick, rules=saved_rules,
+                              plans=saved_plans)
         compared = saved_cfg
         if saved_kick.on and self.cfg.kickstart.on and saved_kick.phase == 1 and \
                 saved_kick.floor != self.cfg.kickstart.floor:
@@ -2113,13 +2547,15 @@ class Learner:
             assert saved_cfg.critic is None and self.cfg.critic is not None, \
                 "--migrate-critic: a checkpoint without ppo.critic into a learner with it"
             compared = replace(compared, critic=self.cfg.critic)
+        if migrate_plan:
+            compared = replace(compared, plans=self.cfg.plans)
         if not allow_config_change and _normalise(compared.to_dict()) != _normalise(self.cfg.to_dict()):
             raise ValueError(f"{path}: checkpoint config differs from the learner's (allow_config_change=True "
                              "to override)")
         model_state, ema_state, optimizer_state = ck["model"], ck["ema"], ck["optimizer"]
         assert sum((migrate_public_history, migrate_seat_symmetry, migrate_coop_features, migrate_forecast,
                     migrate_calc, migrate_inputs2, migrate_rules, rules_free, migrate_critic,
-                    migrate_hlgauss)) <= 1, \
+                    migrate_hlgauss, migrate_plan, migrate_structured_obs, migrate_random_ban_input)) <= 1, \
             "perform checkpoint migrations separately"
         saved_rules_c = ck["counters"].get("rules")  # spire.rules: none recorded = a "mask" checkpoint
         saved_mode = "mask" if saved_rules_c is None else saved_rules_c["mode"]
@@ -2197,12 +2633,64 @@ class Learner:
             model_state = migrate_hlgauss_weights(model_state, self.model)
             ema_state = migrate_hlgauss_weights(ema_state, self.ema)
             optimizer_state = migrate_hlgauss_optimizer(optimizer_state, self.model, self.opt)
+        if migrate_plan:
+            from .plan_migration import migrate_plan_optimizer, migrate_plan_weights
+            assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
+            model_state = migrate_plan_weights(model_state, self.model)
+            ema_state = migrate_plan_weights(ema_state, self.ema)
+            optimizer_state = migrate_plan_optimizer(optimizer_state, self.model, self.opt)
+        elif migrate_structured_obs:
+            from .structured_obs_migration import migrate_structured_obs_optimizer, migrate_structured_obs_weights
+            assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
+            model_state = migrate_structured_obs_weights(model_state, self.model)
+            ema_state = migrate_structured_obs_weights(ema_state, self.ema)
+            optimizer_state = migrate_structured_obs_optimizer(optimizer_state, self.model, self.opt)
+        elif migrate_random_ban_input:
+            from .random_ban_migration import migrate_random_ban_optimizer, migrate_random_ban_weights
+            assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
+            model_state = migrate_random_ban_weights(model_state, self.model)
+            ema_state = migrate_random_ban_weights(ema_state, self.ema)
+            optimizer_state = migrate_random_ban_optimizer(optimizer_state, self.model, self.opt)
+        elif (not migrate_plan) and allow_config_change and (
+            len(optimizer_state["param_groups"]) != len(self.opt.param_groups)
+            or [bool(g.get("plan")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("plan")) for g in self.opt.param_groups]
+        ):
+            optimizer_state = repartition_plan_optimizer(optimizer_state, self.model, self.opt)
         self.model.load_state_dict(model_state)
         self.ema.load_state_dict(ema_state)
+        cuda_opt = self.device.type == "cuda"
+        if any(g.get("fused") != cuda_opt for g in optimizer_state["param_groups"]):
+            optimizer_state = {
+                **optimizer_state,
+                "param_groups": [{**g, "fused": cuda_opt} for g in optimizer_state["param_groups"]],
+            }
         self.opt.load_state_dict(optimizer_state)
+        for g in self.opt.param_groups:
+            if g.get("plan"):
+                g["lr_mult"] = float(self.cfg.plans.plan_lr_mult)
         c = ck["counters"]
         self.version, self.updates, self.samples_seen = int(c["version"]), int(c["updates"]), int(c["samples_seen"])
         self._updates_offset = self.updates - self.version
+        if self.cfg.plans.hold_on:
+            pc = c.get("plans")
+            if isinstance(pc, Mapping):
+                self._plan_follow_ema = {
+                    p: float(pc.get("follow_ema", {}).get(str(p), 0.0))
+                    for p in range(1, self._plan_k + 1)
+                }
+                self._plan_follow_judged = {
+                    p: int(pc.get("follow_judged", {}).get(str(p), 0))
+                    for p in range(1, self._plan_k + 1)
+                }
+                ra = pc.get("released_at")
+                self._plan_teach_released_at = None if ra is None else int(ra)
+            else:
+                self._plan_follow_ema = {p: 0.0 for p in range(1, self._plan_k + 1)}
+                self._plan_follow_judged = {p: 0 for p in range(1, self._plan_k + 1)}
+                self._plan_teach_released_at = None
+        else:
+            self._plan_teach_released_at = None
         if self._shaping_active:
             sc = c.get("shaping")
             self.shaping_start_update = None if sc is None or sc["start_update"] is None else int(sc["start_update"])
@@ -2220,6 +2708,8 @@ class Learner:
                 self.kick_release = None if kc["release_update"] is None else int(kc["release_update"])
                 refade = None if kc.get("refade") is None else (int(kc["refade"][0]), float(kc["refade"][1]))
                 self.kick_refade = refade_after_resume(saved_kick, ks, self.kick_u, self.kick_release, refade)
+                if self.teacher is not None and not teacher_active(ks, self.kick_u, self.kick_release, self.kick_refade):
+                    self._drop_teacher()
             else:
                 assert not teacher_active(saved_kick, int(kc["u"]), kc["release_update"],
                                           None if kc.get("refade") is None else tuple(kc["refade"])), \

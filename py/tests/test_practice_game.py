@@ -63,12 +63,11 @@ def test_game_classes_config_and_flags(tmp_path: Path) -> None:
     d = config_dict(c)  # the config.json of a v1.1 run (no game_classes key) is version 1.1
     del d["practice"]["game_classes"]
     assert build(TrainConfig, d).practice.game_classes == ()
-    # taste: refused with GAME children, allowed without
+    # taste: allowed with GAME children (GAME children are unsteered; exact neutral (1.0, 0.0) accounting)
     base = {"run_name": "x", "actor": {"actors": 2},
             "ppo": {"gae": {"macro_micro": True}, "taste": {"p_episode": 0.1, "file": "t.json", "eps": 0.1}}}
     check_practice(build(TrainConfig, {**base, "practice": {"actors": 1}}))
-    with pytest.raises(AssertionError, match="without taste"):
-        check_practice(build(TrainConfig, {**base, "practice": {"actors": 1, "game_classes": ["3|Boss"]}}))
+    check_practice(build(TrainConfig, {**base, "practice": {"actors": 1, "game_classes": ["3|Boss"]}}))
 
 
 # =========================================================================== a GAME child's numbers = the full run's

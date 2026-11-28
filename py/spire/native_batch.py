@@ -194,11 +194,20 @@ class NativeBatch:
     def reset(self, payload: bytes) -> BatchResult:
         return self.execute([Request(RESET, data=payload)])[0].checked()
 
+    def reset_batch(self, payloads: Iterable[bytes]) -> list[BatchResult]:
+        return self.execute(Request(RESET, data=payload) for payload in payloads)
+
     def step(self, handle: int, action_index: int, expected_step_id: int) -> BatchResult:
         return self.execute([Request(STEP, handle, expected_step_id, action_index)])[0].checked()
 
     def step_batch(self, actions: Iterable[tuple[int, int, int]]) -> list[BatchResult]:
         return self.execute(Request(STEP, handle, step_id, action) for handle, action, step_id in actions)
+
+    def clone(self, handle: int) -> BatchResult:
+        return self.execute([Request(CLONE, handle)])[0].checked()
+
+    def clone_batch(self, handles: Iterable[int]) -> list[BatchResult]:
+        return self.execute(Request(CLONE, handle) for handle in handles)
 
     def resample_fork_batch(self, parent_handle: int, seeds: Iterable[int], *, flags: int = 0) -> list[BatchResult]:
         """Strictly fair-play ``MODE_RESAMPLE`` in-process fork batch (``op=9``)."""
@@ -226,6 +235,9 @@ class NativeBatch:
         return self.execute(
             Request(CLONE_WITH_DECK, handle, data=_encode_spec(spec)) for handle, spec in items
         )
+
+    def release(self, handle: int) -> BatchResult:
+        return self.execute([Request(RELEASE, handle)])[0].checked()
 
     def release_batch(self, handles: Iterable[int]) -> list[BatchResult]:
         hs = [h for h in handles if h]

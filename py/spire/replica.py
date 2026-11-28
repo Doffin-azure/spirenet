@@ -77,7 +77,8 @@ class _ReplicaWorker:
     def __init__(self, index: int, model_a: nn.Module, params_a: list[nn.Parameter], names_a: list[str],
                  offs: list[int], sizes: list[int], total: int, a_dev: torch.device, tokenizer: "Tokenizer",
                  cfg: "PPOConfig", device: torch.device, acc: "_Accum", *, graphs: bool, autocast: bool,
-                 compile_model: bool, rules_on: bool) -> None:
+                 compile_model: bool, rules_on: bool, teacher_a: nn.Module | None = None,
+                 ipw_value: bool = False) -> None:
         self.index = index
         self.device = device
         self.model = copy.deepcopy(model_a).to(device)
@@ -101,11 +102,16 @@ class _ReplicaWorker:
         self.acc = acc
         self.rules_coef = torch.zeros((), device=device) if rules_on else None
         self.rules_acc = torch.zeros(N_RULES_ACC, device=device) if rules_on else None
+        self.teacher: nn.Module | None = (
+            copy.deepcopy(teacher_a).to(device).eval().requires_grad_(False)
+            if teacher_a is not None else None
+        )
         self.kick_acc = torch.zeros(N_ACC, device=device)
         with torch.cuda.device(device):
             self.stepper = MicroStepper(self.model, tokenizer, cfg, device, acc, graphs=graphs, autocast=autocast,
-                                        compile_model=compile_model, teacher=None, kick_acc=self.kick_acc,
-                                        rules_coef=self.rules_coef, rules_acc=self.rules_acc)
+                                        compile_model=compile_model, teacher=self.teacher, kick_acc=self.kick_acc,
+                                        rules_coef=self.rules_coef, rules_acc=self.rules_acc,
+                                        ipw_value=ipw_value)
             self._sync_ev = torch.cuda.Event()
         self._sync_ready = False
 
@@ -123,7 +129,8 @@ class Replica:
 
     def __init__(self, model: nn.Module, tokenizer: "Tokenizer", cfg: "PPOConfig",
                  devices: torch.device | Sequence[torch.device], accs: "_Accum | Sequence[_Accum]", *,
-                 graphs: bool, autocast: bool, compile_model: bool, rules_on: bool) -> None:
+                 graphs: bool, autocast: bool, compile_model: bool, rules_on: bool,
+                 teacher: nn.Module | None = None, ipw_value: bool = False) -> None:
         dev_list = [devices] if isinstance(devices, torch.device) else list(devices)
         acc_list = [accs] if not isinstance(accs, Sequence) else list(accs)
         assert len(dev_list) >= 1, "Replica requires at least one replica device"
@@ -152,7 +159,8 @@ class Replica:
         self._cfg = cfg
         self.workers: list[_ReplicaWorker] = [
             _ReplicaWorker(idx, model, self.params_a, names_a, offs, sizes, total, a_dev, tokenizer, cfg, dev, acc,
-                           graphs=graphs, autocast=autocast, compile_model=compile_model, rules_on=rules_on)
+                           graphs=graphs, autocast=autocast, compile_model=compile_model, rules_on=rules_on,
+                           teacher_a=teacher, ipw_value=ipw_value)
             for idx, (dev, acc) in enumerate(zip(dev_list, acc_list))
         ]
         self.devices: tuple[torch.device, ...] = tuple(w.device for w in self.workers)
@@ -213,6 +221,14 @@ class Replica:
     @property
     def rules_acc(self) -> Tensor | None:
         return self._single.rules_acc
+
+    @property
+    def teacher(self) -> nn.Module | None:
+        return self._single.teacher
+
+    @property
+    def kick_acc(self) -> Tensor:
+        return self._single.kick_acc
 
     @property
     def stepper(self) -> MicroStepper:
@@ -362,8 +378,9 @@ class Replica:
                     bb.copy_(ba)
                 w.gflat.zero_()
 
-    def begin(self, tempered: bool, rules_coef: float | None) -> None:
-        """Start of an update: replicas' sums zeroed, the tempered flag and the removal coefficient written."""
+    def begin(self, tempered: bool, rules_coef: float | None,
+              kick_coef: tuple[float, float] | None = None) -> None:
+        """Start of an update: replicas' sums zeroed, the tempered flag, removal and kickstart coefficients written."""
         for w in self.workers:
             with torch.cuda.device(w.device):
                 w.model.train()
@@ -373,19 +390,35 @@ class Replica:
                     assert w.rules_coef is not None and w.rules_acc is not None
                     w.rules_coef.fill_(rules_coef)
                     w.rules_acc.zero_()
+                if kick_coef is not None:
+                    w.stepper.set_kick(*kick_coef)
+                    w.kick_acc.zero_()
         self.micro = [0] * self.n_cards
         self.load = [0] * self.n_cards
 
+    def drop_teacher(self) -> None:
+        """Release every replica's teacher copy, drop graphs captured with it, and free device memory."""
+        for w in self.workers:
+            if w.teacher is None and w.stepper.teacher is None:
+                continue
+            with torch.cuda.device(w.device):
+                torch.cuda.current_stream(w.device).synchronize()
+                w.teacher = None
+                w.stepper.set_teacher(None)
+                torch.cuda.empty_cache()
+
     @torch.no_grad()
-    def merge_into(self, acc: "_Accum", rules_acc: Tensor | None) -> None:
-        """End of an update (after the synchronize): replicas' micro-step sums (and rules sums) added to A's in
-        fixed deterministic worker order."""
+    def merge_into(self, acc: "_Accum", rules_acc: Tensor | None, kick_acc: Tensor | None = None) -> None:
+        """End of an update (after the synchronize): replicas' micro-step sums (and rules / kickstart sums) added to
+        A's in fixed deterministic worker order."""
         for w in self.workers:
             for ta, tb in zip(stepper_sums(acc), stepper_sums(w.acc)):
                 ta.add_(tb.to(ta.device))
             if rules_acc is not None:
                 assert w.rules_acc is not None
                 rules_acc.add_(w.rules_acc.to(rules_acc.device))
+            if kick_acc is not None:
+                kick_acc.add_(w.kick_acc.to(kick_acc.device))
 
     def row(self) -> dict[str, Any]:
         tot = max(1, sum(self.load))

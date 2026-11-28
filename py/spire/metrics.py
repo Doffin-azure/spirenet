@@ -258,6 +258,8 @@ class EpisodeRecord:
     enemies: tuple[str, ...] = ()  # monsters of the last combat frame (death location)
     decisions: int = 0
     auto_steps: int = 0
+    max_pile_all: int = 0
+    max_pile_no_exhaust: int = 0
     seed: str = ""
     seed_id: str = ""  # panel entry / training seed tag
     env: int = -1
@@ -286,6 +288,10 @@ class EpisodeRecord:
     gym: str = ""
     scout: bool = False
     practice: dict[str, Any] = field(default_factory=dict)
+    # hard-case replay / mid-run loss-fork (spire.hard_case): "" when OFF; "normal" | "hard_seed" | "hard_fork" when ON.
+    # Only "normal" episodes enter OutcomeTracker so true fresh-seed win rate stays completely uncontaminated.
+    ep_source: str = ""
+    fork_floor: int = -1
 
     def __post_init__(self) -> None:
         names = [name.strip() for name in self.lineup.split("+")]
@@ -298,6 +304,8 @@ class EpisodeRecord:
 
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if not self.max_pile_all and not self.max_pile_no_exhaust:
+            del d["max_pile_all"], d["max_pile_no_exhaust"]
         if not self.removal:  # removal rule off: the record of the tree without the rule
             del d["removal"]
         if not self.rules:  # rules_mode "mask": the record of the tree without rules modes
@@ -306,6 +314,10 @@ class EpisodeRecord:
             del d["gym"], d["practice"]
         if not self.scout:
             del d["scout"]
+        if not self.ep_source:  # hard_case off: bit-identical to pre-hard-case record
+            del d["ep_source"], d["fork_floor"]
+        elif self.fork_floor < 0:
+            del d["fork_floor"]
         return d
 
     @property

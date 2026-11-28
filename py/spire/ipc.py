@@ -27,7 +27,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from .rollout import EpisodeMeta, Segment, SegmentEnd
-from .tokenize import Sample, SampleBlock
+from .tokenize import MAX_RANDOM_BAN_CARDS, Sample, SampleBlock
 
 _U32 = struct.Struct("<I")
 _ALIGN = 8
@@ -39,6 +39,7 @@ _ADVICE_ARRAYS = ("advice_row", "advice_hp")  # only in blobs of segments that c
 _JUDGE_ARRAYS = ("advice_rule", "advice_sign")  # only in blobs of segments that carry a habit-rule record
 _TASTE_ARRAYS = ("t_keep", "t_add")  # only in blobs of segments that carry a taste record (spire.taste)
 _TEMP_ARRAYS = ("beh_temp",)  # only in blobs of segments that carry a behaviour temperature (spire.temperature)
+_MAXPROB_ARRAYS = ("beh_max_prob",)  # only in blobs of segments that carry beh_max_prob (state_only filter)
 # only in blobs of segments that carry the critic record (notes/critic/contract.md 3); rewards_c is filled at release
 _CRITIC_ARRAYS = ("values_c", "crit", "bootstrap_c", "rewards_c")
 _PROG_ARRAYS = ("rewards_prog",)  # p12: floor + elite + boss rewards (omitted when None)
@@ -70,6 +71,10 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
             "s_counts": blk.counts.astype(np.int32), "s_edges_n": np.diff(blk.edge0).astype(np.int32),
             "s_types": blk.types, "s_raw": blk.raw, "s_rel": blk.rel, "s_edges": blk.edges, "s_cond": blk.cond,
             "s_history": blk.history}
+        has_ban = blk.ban_cards is not None or (has_boot and seg.bootstrap_sample.ban_cards is not None)
+        if has_ban:
+            bc = blk.ban_cards if blk.ban_cards is not None else np.zeros((len(blk), MAX_RANDOM_BAN_CARDS), np.int16)
+            arrays["s_ban_cards"] = np.ascontiguousarray(bc)
         if has_boot:
             b: Sample = seg.bootstrap_sample
             arrays = {
@@ -78,13 +83,19 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
                 "s_types": np.concatenate([blk.types, b.types]), "s_raw": np.concatenate([blk.raw, b.raw]),
                 "s_rel": np.concatenate([blk.rel, b.rel]), "s_edges": np.concatenate([blk.edges, b.edges]),
                 "s_cond": np.concatenate([blk.cond, b.cond[None, :]]),
-                "s_history": np.concatenate([blk.history, b.history[None, :]])}
+                "s_history": np.concatenate([blk.history, b.history[None, :]]),
+                **({"s_ban_cards": np.concatenate([
+                    arrays["s_ban_cards"],
+                    (b.ban_cards if b.ban_cards is not None else np.zeros(MAX_RANDOM_BAN_CARDS, np.int16))[None, :],
+                ])} if has_ban else {}),
+            }
     else:
         samples: list[Sample] = list(seg.samples)
         if has_boot:
             samples.append(seg.bootstrap_sample)
         counts = np.array([s.counts for s in samples], np.int32).reshape(-1, 4)
         n_edges = np.fromiter((s.edges.shape[0] for s in samples), np.int32, len(samples))
+        has_ban = any(s.ban_cards is not None for s in samples)
         arrays = {
             "s_counts": counts, "s_edges_n": n_edges,
             "s_types": np.concatenate([s.types for s in samples]) if samples else np.zeros(0, np.int8),
@@ -94,6 +105,9 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
             "s_cond": np.stack([s.cond for s in samples]) if samples else np.zeros((0, 6), np.int16),
             "s_history": np.stack([s.history for s in samples]) if samples else np.zeros((0, 0), np.int16),
         }
+        if has_ban:
+            z = np.zeros(MAX_RANDOM_BAN_CARDS, np.int16)
+            arrays["s_ban_cards"] = np.stack([z if s.ban_cards is None else s.ban_cards for s in samples])
     for name in _STEP_ARRAYS:
         arrays[name] = np.ascontiguousarray(getattr(seg, name))
     if seg.advice_row is not None:
@@ -107,6 +121,9 @@ def encode_segment(seg: Segment) -> tuple[bytes, list[np.ndarray]]:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
     if seg.beh_temp is not None:
         for name in _TEMP_ARRAYS:
+            arrays[name] = np.ascontiguousarray(getattr(seg, name))
+    if seg.beh_max_prob is not None:
+        for name in _MAXPROB_ARRAYS:
             arrays[name] = np.ascontiguousarray(getattr(seg, name))
     if seg.values_c is not None:
         assert seg.rewards_c is not None, "a critic segment travels released (with its component rewards)"
@@ -176,11 +193,12 @@ def decode_segment(blob: bytes | bytearray | memoryview) -> Segment:
     # the segment's samples as one SampleBlock over the blob (the learner's fast collation reads its arrays);
     # the bootstrap sample, if any, is the last record
     n = len(counts) - (1 if head["has_boot"] else 0)
+    ban_cards = arr.get("s_ban_cards")
     samples: Any
     if n > 0:
         R, E = int(r_end[n - 1]), int(e_end[n - 1])
         samples = SampleBlock(types[:R], raw[:R], rel[:R], edges[:E], cond[:n], counts[:n].astype(np.int64),
-                              arr["s_history"][:n])
+                              arr["s_history"][:n], None if ban_cards is None else ban_cards[:n])
         samples.set_edge_counts(arr["s_edges_n"][:n])
     else:
         R = E = 0
@@ -189,7 +207,7 @@ def decode_segment(blob: bytes | bytearray | memoryview) -> Segment:
     if head["has_boot"]:
         c = counts[n]
         boot = Sample(types[R:], raw[R:], rel[R:], edges[E:], cond[n], (int(c[0]), int(c[1]), int(c[2]), int(c[3])),
-                      arr["s_history"][n])
+                      arr["s_history"][n], None if ban_cards is None else ban_cards[n])
     meta_fields = head["meta"]
     env_id, uid, chars, asc, seed_id = meta_fields[:5]
     fork_group = int(meta_fields[5]) if len(meta_fields) > 5 else 0
@@ -213,6 +231,9 @@ def decode_segment(blob: bytes | bytearray | memoryview) -> Segment:
             setattr(seg, name, arr[name])
     if "beh_temp" in arr:
         for name in _TEMP_ARRAYS:
+            setattr(seg, name, arr[name])
+    if "beh_max_prob" in arr:
+        for name in _MAXPROB_ARRAYS:
             setattr(seg, name, arr[name])
     if "values_c" in arr:
         for name in _CRITIC_ARRAYS:

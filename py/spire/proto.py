@@ -63,7 +63,13 @@ from .schema import (
     HDRAW_N_COLS,
     HDRAW_TABLE,
     MAX_FRAME_BYTES_HIDDEN,
+    MAX_FRAME_BYTES_STRUCT_REF,
+    STRUCT_REF_MAX_ROWS,
+    STRUCT_REF_N_COLS,
+    STRUCT_REF_TABLE,
     HDrawCol,
+    StructRefCol,
+    StructRefRole,
     ActionCol,
     CardCol,
     CellCol,
@@ -107,9 +113,10 @@ _GLOBAL_S = struct.Struct(f"<{GLOBAL_LEN}i")
 _FC_DIR = struct.Struct(f"<{DIR_STRIDE}i")  # the FORECAST directory entry at X0 (end of the v1 data)
 _FC_ROW_BYTES = FORECAST_N_COLS * WORD
 _CC_ROW_BYTES = tuple(c * WORD for c in CALC_N_COLS)
+_SR_ROW_BYTES = STRUCT_REF_N_COLS * WORD
 _HD_ROW_BYTES = HDRAW_N_COLS * WORD
-# header N_TABLES -> number of trailer entries (16 + [forecast] + 3 * [calc] + [hidden]: 0..5)
-_N_TAB_KIND = {N_TABLES + k: k for k in range(6)}
+# header N_TABLES -> number of trailer entries (16 + [forecast] + 3 * [calc] + [struct_ref] + [hidden]: 0..6)
+_N_TAB_KIND = {N_TABLES + k: k for k in range(7)}
 (_H_MAGIC, _H_VERSION, _H_N_TABLES, _H_GLOBAL_LEN, _H_FRAME_BYTES, _H_MSG_TYPE, _H_FLAGS, _H_RESULT, _H_N_ACTIONS,
  _H_EPISODE_ID, _H_STEP_ID, _H_AUTO_STEPS, _H_VOCAB_HASH, _H_CATALOG_HASH) = (
     int(h) for h in (H.MAGIC, H.SCHEMA_VERSION, H.N_TABLES, H.GLOBAL_LEN, H.FRAME_BYTES, H.MSG_TYPE, H.FLAGS, H.RESULT,
@@ -163,6 +170,7 @@ class Frame:
         "payload", "_words", "_glob", "_gvals", "rows", "offsets", "_tables",
         "msg_type", "episode_id", "step_id", "flags", "result", "n_actions", "auto_steps",
         "vocab_hash", "catalog_hash", "fc_rows", "fc_off", "fc_hash", "cc_rows", "cc_off", "cc_hash",
+        "sr_rows", "sr_off", "sr_hash",
         "hd_rows", "hd_off", "hd_hash", "hd_entry",
     )
 
@@ -188,6 +196,9 @@ class Frame:
     cc_rows: tuple[int, int, int] | None
     cc_off: tuple[int, int, int] | None
     cc_hash: tuple[int, int, int] | None
+    sr_rows: int
+    sr_off: int
+    sr_hash: int
     hd_rows: int
     hd_off: int
     hd_hash: int
@@ -266,6 +277,14 @@ class Frame:
     @property
     def route(self) -> I32 | None:
         return self.calc_table(2)
+
+    @property
+    def struct_refs(self) -> I32 | None:
+        """The STRUCT_REF table (n, 7) of a frame with the Table 20 structured-ref trailer, else None."""
+        if self.sr_rows < 0:
+            return None
+        o = self.sr_off
+        return self.words[o : o + self.sr_rows * STRUCT_REF_N_COLS].reshape(self.sr_rows, STRUCT_REF_N_COLS)
 
     @property
     def hdraw(self) -> I32 | None:
@@ -389,24 +408,25 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
     end = n  # end of the v1 data: the frame end, or X0 before the trailer chain
     fc_rows = fc_off = fc_hash = -1
     cc_rows = cc_off = cc_hash = None
+    sr_rows = sr_off = sr_hash = -1
     hd_rows = hd_off = hd_hash = hd_entry = -1
     if n_tab != N_TABLES:
         end = DATA_OFFSET + sum([r * b for r, b in zip(rows, _ROW_BYTES) if r > 0])  # X0 (elided tables count 0)
         x = end
+        parsed = 0
         if n < x + _FC_DIR.size:
             raise SchemaError(f"trailer directory entry at {x} beyond the frame ({n} bytes)")
-        has_fc = _FC_DIR.unpack_from(payload, x)[0] == FORECAST_TABLE  # the chain names its first table
-        rest = kind - has_fc
-        if rest not in (0, 1, 3, 4):
-            raise SchemaError(f"header n_tables={n_tab}: no trailer chain with {kind} entries (forecast={has_fc})")
-        if has_fc:
+        if _FC_DIR.unpack_from(payload, x)[0] == FORECAST_TABLE:
             tid, fc_rows, fc_cols, off, fc_hash = _FC_DIR.unpack_from(payload, x)
             if (tid != FORECAST_TABLE or fc_cols != FORECAST_N_COLS or not 0 <= fc_rows <= FORECAST_MAX_ROWS
                     or off != x + _FC_DIR.size or n < off + fc_rows * _FC_ROW_BYTES):
                 raise SchemaError(f"FORECAST entry ({tid}, {fc_rows}, {fc_cols}, {off}) at X0={x}, frame {n} bytes")
             fc_off = off >> 2
             x = off + fc_rows * _FC_ROW_BYTES
-        if rest >= 3:  # TURN, FOE, ROUTE in table-id order (notes/calc/contract.md 2.2)
+            parsed += 1
+        if parsed < kind and x + _FC_DIR.size <= n and _FC_DIR.unpack_from(payload, x)[0] == CALC_TABLES[0]:
+            if parsed + len(CALC_TABLES) > kind:
+                raise SchemaError(f"header n_tables={n_tab}: insufficient trailer count for calc tables")
             cr, co, ch = [], [], []
             for k, (want, nc, cap) in enumerate(zip(CALC_TABLES, CALC_N_COLS, CALC_MAX_ROWS)):
                 if n < x + _FC_DIR.size:
@@ -421,16 +441,25 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
                 ch.append(h)
                 x = off + nr * _CC_ROW_BYTES[k]
             cc_rows, cc_off, cc_hash = (cr[0], cr[1], cr[2]), (co[0], co[1], co[2]), (ch[0], ch[1], ch[2])
-        if rest in (1, 4):  # HDRAW closes the chain (notes/critic/contract.md 1.3)
-            if n < x + _FC_DIR.size:
-                raise SchemaError(f"HDRAW directory entry at {x} beyond the frame ({n} bytes)")
-            tid, hd_rows, hd_cols, off, hd_hash = _FC_DIR.unpack_from(payload, x)
-            if (tid != HDRAW_TABLE or hd_cols != HDRAW_N_COLS or not 0 <= hd_rows <= HDRAW_MAX_ROWS
-                    or off != x + _FC_DIR.size or n < off + hd_rows * _HD_ROW_BYTES):
-                raise SchemaError(f"HDRAW entry ({tid}, {hd_rows}, {hd_cols}, {off}) at {x}, frame {n} bytes")
-            hd_entry = x >> 2
-            hd_off = off >> 2
-            x = off + hd_rows * _HD_ROW_BYTES
+            parsed += len(CALC_TABLES)
+        if parsed < kind and x + _FC_DIR.size <= n:
+            tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
+            if tid == STRUCT_REF_TABLE and ncols == STRUCT_REF_N_COLS:
+                if not 0 <= nr <= STRUCT_REF_MAX_ROWS or off != x + _FC_DIR.size or n < off + nr * _SR_ROW_BYTES:
+                    raise SchemaError(f"STRUCT_REF entry ({tid}, {nr}, {ncols}, {off}) at {x}, frame {n} bytes")
+                sr_rows, sr_off, sr_hash = nr, off >> 2, h
+                x = off + nr * _SR_ROW_BYTES
+                parsed += 1
+        if parsed < kind and x + _FC_DIR.size <= n:
+            tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
+            if tid == HDRAW_TABLE and ncols == HDRAW_N_COLS:
+                if not 0 <= nr <= HDRAW_MAX_ROWS or off != x + _FC_DIR.size or n < off + nr * _HD_ROW_BYTES:
+                    raise SchemaError(f"HDRAW entry ({tid}, {nr}, {ncols}, {off}) at {x}, frame {n} bytes")
+                hd_rows, hd_off, hd_hash, hd_entry = nr, off >> 2, h, x >> 2
+                x = off + nr * _HD_ROW_BYTES
+                parsed += 1
+        if parsed != kind:
+            raise SchemaError(f"header n_tables={n_tab}: parsed {parsed} of {kind} trailer entries at {x}/{n}")
         if x != n:
             raise SchemaError(f"trailer chain ends at {x}, frame has {n} bytes")
     # Fast path of schema.validate_directory (identical acceptance for frames without elided
@@ -461,6 +490,7 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
     f.catalog_hash = t[_H_CATALOG_HASH]
     f.fc_rows, f.fc_off, f.fc_hash = fc_rows, fc_off, fc_hash
     f.cc_rows, f.cc_off, f.cc_hash = cc_rows, cc_off, cc_hash
+    f.sr_rows, f.sr_off, f.sr_hash = sr_rows, sr_off, sr_hash
     f.hd_rows, f.hd_off, f.hd_hash, f.hd_entry = hd_rows, hd_off, hd_hash, hd_entry
     if verify_hashes:
         verify_table_hashes(f)
@@ -487,6 +517,11 @@ def verify_table_hashes(f: Frame) -> None:
             got = fnv1a32(memoryview(f.payload)[o : o + f.cc_rows[k] * _CC_ROW_BYTES[k]])
             if got != f.cc_hash[k] & _U32:
                 raise HashMismatch(f"calc table {tid}: fnv1a {got:#010x} != directory {f.cc_hash[k] & _U32:#010x}")
+    if f.sr_rows >= 0:
+        o = f.sr_off * WORD
+        got = fnv1a32(memoryview(f.payload)[o : o + f.sr_rows * _SR_ROW_BYTES])
+        if got != f.sr_hash & _U32:
+            raise HashMismatch(f"table STRUCT_REF: fnv1a {got:#010x} != directory {f.sr_hash & _U32:#010x}")
     if f.hd_rows >= 0:
         o = f.hd_off * WORD
         got = fnv1a32(memoryview(f.payload)[o : o + f.hd_rows * _HD_ROW_BYTES])
@@ -497,7 +532,7 @@ def verify_table_hashes(f: Frame) -> None:
 # --------------------------------------------------------------------------- message framing
 
 
-def read_message(stream: IO[bytes], max_bytes: int = MAX_FRAME_BYTES_HIDDEN) -> bytearray | None:
+def read_message(stream: IO[bytes], max_bytes: int = MAX_FRAME_BYTES_STRUCT_REF) -> bytearray | None:
     """Read exactly one length-prefixed message from a binary stream.
 
     Returns the payload, or ``None`` on a clean EOF at a message boundary. Raises
@@ -788,8 +823,41 @@ def frame_problems(f: Frame) -> list[str]:
             out.append("SEATS not one row per seat in seat order")
     out.extend(_draw_known_pos_problems(T[Table.CARDS], seats))
     out.extend(_multiset_problems(T[Table.CARDS], v))
+    if f.sr_rows >= 0:
+        out.extend(struct_ref_problems(f))
     if f.hd_rows >= 0:
         out.extend(hdraw_problems(f))
+    return out
+
+
+def struct_ref_problems(f: Frame) -> list[str]:
+    """Invariants of the STRUCT_REF table (Table 20, STRUCTURED_OBS_CONTRACT.md)."""
+    sr = f.struct_refs
+    assert sr is not None, "frame without the STRUCT_REF trailer"
+    out: list[str] = []
+    if not sr.shape[0]:
+        return out
+    keys = sr[:, [StructRefCol.OWNER_TABLE, StructRefCol.OWNER_ROW, StructRefCol.ROLE,
+                  StructRefCol.VOCAB_ID, StructRefCol.UPGRADE_LEVEL, StructRefCol.ENCHANT_ID]]
+    if sr.shape[0] > 1 and not strictly_ascending(keys).all():
+        out.append("STRUCT_REF not strictly ascending by (OWNER_TABLE, OWNER_ROW, ROLE, VOCAB_ID, UPGRADE_LEVEL, ENCHANT_ID)")
+    ot = sr[:, StructRefCol.OWNER_TABLE]
+    orow = sr[:, StructRefCol.OWNER_ROW]
+    if ((ot < 0) | (ot >= N_TABLES)).any():
+        out.append("STRUCT_REF: OWNER_TABLE out of range")
+    else:
+        n = np.array([f.table(t).shape[0] for t in range(N_TABLES)], dtype=np.int64)
+        if ((orow < 0) | (orow >= n[ot])).any():
+            out.append("STRUCT_REF: OWNER_ROW outside owner table")
+    role = sr[:, StructRefCol.ROLE]
+    if ((role < int(min(StructRefRole))) | (role > int(max(StructRefRole)))).any():
+        out.append("STRUCT_REF: invalid ROLE")
+    if (sr[:, StructRefCol.UPGRADE_LEVEL] < 0).any():
+        out.append("STRUCT_REF: negative UPGRADE_LEVEL")
+    if (sr[:, StructRefCol.ENCHANT_ID] < 0).any():
+        out.append("STRUCT_REF: negative ENCHANT_ID")
+    if (sr[:, StructRefCol.COUNT] < 1).any():
+        out.append("STRUCT_REF: COUNT < 1")
     return out
 
 

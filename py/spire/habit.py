@@ -126,8 +126,9 @@ _KIND, _KIND_SUB, _SEAT, _ROOM, _IN_COMBAT, _ROUND = int(G.KIND), int(G.KIND_SUB
 _VERB, _SRC_ROW = int(ActionCol.VERB), int(ActionCol.SRC_ROW)
 _COMBAT, _REST, _MAP, _SHOP, _CARD_SELECT, _CARD_REWARD = (int(k) for k in (
     Kind.COMBAT, Kind.REST, Kind.MAP, Kind.SHOP, Kind.CARD_SELECT, Kind.CARD_REWARD))
-_USE_POTION, _PLAY_CARD, _PICK_OFFER_CARD, _CHOOSE_OPTION, _CONFIRM, _CANCEL = (int(v) for v in (
-    Verb.USE_POTION, Verb.PLAY_CARD, Verb.PICK_OFFER_CARD, Verb.CHOOSE_OPTION, Verb.CONFIRM_SELECTION, Verb.CANCEL))
+_USE_POTION, _PLAY_CARD, _PICK_OFFER_CARD, _CHOOSE_OPTION, _CONFIRM, _CANCEL, _SELECT_CARD = (int(v) for v in (
+    Verb.USE_POTION, Verb.PLAY_CARD, Verb.PICK_OFFER_CARD, Verb.CHOOSE_OPTION, Verb.CONFIRM_SELECTION, Verb.CANCEL,
+    Verb.SELECT_CARD))
 _END_TURN, _DISCARD_POTION = int(Verb.END_TURN), int(Verb.DISCARD_POTION)
 _EVENT, _TREASURE = int(Kind.EVENT), int(Kind.TREASURE)
 _PET, _ENEMY = int(CreatureKind.PET), int(CreatureKind.ENEMY)
@@ -231,6 +232,27 @@ class _Names:
                 assert ("Strike" in e["tags"]) != ("Defend" in e["tags"]), (i, e["tags"])
                 out[i] = 2 if "Strike" in e["tags"] else 3
         assert (out == 2).sum() == (out == 3).sum() >= 6, "one starter Strike / Defend per character"
+        return out
+
+    @cached_property
+    def sly_bit(self) -> int:
+        """Bitmask of ``CardKeyword.Sly`` in ``CardCol.KEYWORD_BITS`` (bit 5 = IsSlyThisTurn, notes/obs-schema-v1.md)."""
+        cat = self.vocab["enum:CardKeyword"]
+        sly_id = self.vid("enum:CardKeyword", "Sly")
+        base = (cat.index["None"] + 1) if "None" in cat.index else 2
+        bit = sly_id - base
+        assert 0 <= bit < 31, (sly_id, base)
+        return 1 << bit
+
+    @cached_property
+    def card_sly(self) -> np.ndarray:
+        """card id -> has native Sly keyword in catalog (fallback when catalog is loaded; all-False if None)."""
+        out = np.zeros(self.vocab.size("card"), bool)
+        if self.catalog is None or "card" not in self.catalog.entries:
+            return out
+        for i, levels in self.catalog.entries["card"].items():
+            if levels and "Sly" in (levels[0].get("keywords") or ()):
+                out[i] = True
         return out
 
     # ------------------------------------------------------------------ tactical combat habits (notes/r3/tactics.md)
@@ -756,6 +778,52 @@ class Prefs:
             other = f.actions[action, _VERB] == _PICK_OFFER_CARD  # another pick, or the Skip; REROLL / SACRIFICE 0
             return -1 if other or action in _option_rows(f, ok, OptionKind.CARD_REWARD_ALT, n.card_skip) else 0
         return -1 if action in avoid and ok.sum() > len(avoid) else 0
+
+
+@dataclass
+class SlyDiscard:
+    """In-combat HAND_DISCARD prompt with remaining picks and both Sly and non-Sly unselected cards:
+    +1 for selecting an unselected Sly card (dynamic KEYWORD_BITS Sly bit or native catalog Sly keyword),
+    -1 for selecting an unselected non-Sly card, 0 otherwise (toggling off an already-selected card,
+    CONFIRM_SELECTION, SKIP, CANCEL, potions, or prompts with no Sly/non-Sly choice)."""
+    name: str = "sly_discard"
+    KINDS = frozenset((Kind.CARD_SELECT,))
+    VERBS = frozenset((_SELECT_CARD,))
+
+    def _split(self, n: _Names, f: Frame, g: tuple[int, ...], ok: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        if (g[_KIND] != _CARD_SELECT or g[_KIND_SUB] != int(CardSelectSub.HAND_DISCARD)
+                or not g[_IN_COMBAT] or g[G.SEL_COUNT] >= g[G.SEL_MAX]):
+            return None
+        sel = _rows(f, _SELECT_CARD, ok)
+        if len(sel) < 2:
+            return None
+        cards = f.table(Table.CARDS)
+        sr = f.actions[sel, _SRC_ROW]
+        unsel = cards[sr, CardCol.SEL_COUNT] < cards[sr, CardCol.COUNT]
+        sel = sel[unsel]
+        if len(sel) < 2:
+            return None
+        sr = sr[unsel]
+        is_sly = ((cards[sr, CardCol.KEYWORD_BITS] & n.sly_bit) != 0) | n.card_sly[cards[sr, CardCol.CARD_ID]]
+        if not (is_sly.any() and (~is_sly).any()):
+            return None
+        return sel[is_sly], sel[~is_sly]
+
+    def choose(self, n: _Names, f: Frame, g: tuple[int, ...], scores: np.ndarray, greedy: int, x: Call) -> int | None:
+        split = self._split(n, f, g, np.isfinite(scores))
+        if split is None:
+            return None
+        sly, non_sly = split
+        return _best(sly, scores) if greedy in non_sly else None
+
+    def judge(self, n: _Names, f: Frame, g: tuple[int, ...], action: int, banned: Sequence[int]) -> int:
+        if f.actions[action, _VERB] != _SELECT_CARD:
+            return 0
+        split = self._split(n, f, g, allowed_rows(f, banned))
+        if split is None:
+            return 0
+        sly, non_sly = split
+        return 1 if action in sly else -1 if action in non_sly else 0
 
 
 @dataclass
@@ -1680,6 +1748,9 @@ def parse_habit(spec: str) -> list[Any]:
         elif name == "potion_lethal":
             assert not arg, part
             out.append(PotionLethal())
+        elif name == "sly_discard":
+            assert not arg, part
+            out.append(SlyDiscard())
         elif name == "explore":
             out.append(Explore.parse(arg))
         else:

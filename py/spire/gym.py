@@ -30,6 +30,7 @@ Linux only (AF_UNIX sockets, the host's ``fork``).
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import selectors
@@ -40,8 +41,9 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Final, NoReturn
+from typing import Any, Callable, Final, Mapping, NoReturn
 
+from .practice_config import ExplorerConfig
 from .host import EpisodeStats, Host, HostCrashed, HostStateError, HostTimeout, Pending
 from .pipes import EOF
 from .proto import Frame, parse_frame
@@ -98,6 +100,18 @@ class PracticeConfig:
     game_classes: tuple[str, ...] = ()  # v1.2: the children of a fight of these classes play to the run's end
     rloo_alpha: float = 0.0  # p12: sibling leave-one-out door-baseline blend in [0, 1] (0 = off)
     rloo_by_pair: bool = False  # p12: True = group by (fork.tag, kid.pair) with paired_seeds; False = all k siblings
+    fork_classes: tuple[str, ...] = ()  # when non-empty, ONLY fork fights of these classes (e.g. ("3|Boss",))
+    rloo_min_k: int = 0  # minimum siblings per fork (0 = off; >= 2 prevents orphan k=1 forks)
+    rloo_sibling_barrier: bool = False  # hold sibling segments on actor until group resolves to avoid RLOO split bias
+    rloo_barrier_timeout_s: float = 30.0  # max seconds a sibling group waits in the actor barrier before force-flush
+    # practice: scout-only random individual-card explorer + macro 1-card neighbour fight starts
+    explorer: ExplorerConfig = field(default_factory=ExplorerConfig)
+    neighbour_prob: float = 0.0  # probability a scout triggers a 1-card neighbour fork at an eligible macro screen
+    neighbour_k: int = 1  # max distinct 1-card alternative actions forked per eligible macro screen
+    neighbour_max_floors: int = 3  # max floor advance during neighbour approach before expiring
+    neighbour_max_steps: int = 40  # max non-combat approach steps before expiring
+    neighbour_slot_cap: float = 0.35  # max fraction of child slots held by active neighbour branches
+    train_scout_combats: bool = False  # §6.3: sample scout parent combats on-policy and ship fight-only segments
 
     def __post_init__(self) -> None:
         assert self.actors >= 0
@@ -108,11 +122,27 @@ class PracticeConfig:
         assert math.isfinite(self.rloo_alpha) and 0.0 <= self.rloo_alpha <= 1.0, \
             f"practice.rloo_alpha {self.rloo_alpha}: 0 <= alpha <= 1"
         assert not self.rloo_by_pair or self.paired_seeds, "practice.rloo_by_pair requires practice.paired_seeds"
-        for cls in self.game_classes:
-            parts = cls.split("|")
-            assert len(parts) in (2, 3) and parts[0].isdigit() and int(parts[0]) >= 1 and parts[1] \
-                and (len(parts) == 2 or parts[2] == "2"), f"practice.game_classes: {cls!r} is not a class"
-        assert len(set(self.game_classes)) == len(self.game_classes), self.game_classes
+        assert self.rloo_min_k == 0 or (2 <= self.rloo_min_k <= self.k_max), \
+            f"practice.rloo_min_k {self.rloo_min_k}: must be 0 or in [2, k_max={self.k_max}]"
+        assert not self.rloo_sibling_barrier or self.rloo_alpha > 0.0, \
+            "practice.rloo_sibling_barrier requires practice.rloo_alpha > 0"
+        assert math.isfinite(self.rloo_barrier_timeout_s) and self.rloo_barrier_timeout_s > 0.0, \
+            self.rloo_barrier_timeout_s
+        assert math.isfinite(self.neighbour_prob) and 0.0 <= self.neighbour_prob <= 1.0, self.neighbour_prob
+        assert 1 <= self.neighbour_k <= MAX_FORK, self.neighbour_k
+        assert self.neighbour_max_floors >= 0 and self.neighbour_max_steps >= 1, \
+            (self.neighbour_max_floors, self.neighbour_max_steps)
+        assert math.isfinite(self.neighbour_slot_cap) and 0.0 < self.neighbour_slot_cap <= 1.0, \
+            self.neighbour_slot_cap
+        assert not self.explorer.on or self.scouts, "practice.explorer requires practice.scouts = True"
+        assert self.neighbour_prob == 0.0 or self.scouts, "practice.neighbour_prob > 0 requires practice.scouts = True"
+        assert not self.train_scout_combats or self.scouts, "practice.train_scout_combats requires practice.scouts = True"
+        for field_name, classes in (("game_classes", self.game_classes), ("fork_classes", self.fork_classes)):
+            for cls in classes:
+                parts = cls.split("|")
+                assert len(parts) in (2, 3) and parts[0].isdigit() and int(parts[0]) >= 1 and parts[1] \
+                    and (len(parts) == 2 or parts[2] == "2"), f"practice.{field_name}: {cls!r} is not a class"
+            assert len(set(classes)) == len(classes), (field_name, classes)
 
     @property
     def enabled(self) -> bool:
@@ -279,6 +309,8 @@ class SeedStream:
 # =========================================================================== wire (notes/search/protocol.md)
 
 FORK_CMD: Final = 4  # command type (RESET 1, STEP 2, QUIT 3)
+FORK_DECK_CMD: Final = 5  # command type: FORK + swap seat deck + restart Turn 1 combat
+MAX_FORK_DECK_SPEC_BYTES: Final = 65536
 MSG_FORKED: Final = 4  # frame header MSG_TYPE of FORKED
 MSG_FIGHT_END: Final = 5  # frame header MSG_TYPE of FIGHT_END (protocol 3.4)
 HELLO_MAGIC: Final = 0x4B465053  # "SPFK"
@@ -324,6 +356,45 @@ def encode_fork(step_id: int, seeds: tuple[int, ...], mode: int, tag: int, path:
     body += b"".join(struct.pack("<II", s & _U32, s >> 32) for s in seeds)
     body += p + b"\0" * ((-len(p)) % 4)
     assert len(body) == 32 + 8 * n + 4 * ((len(p) + 3) // 4)
+    return _LEN.pack(len(body)) + body
+
+
+def encode_fork_deck(
+    step_id: int,
+    seeds: tuple[int, ...],
+    tag: int,
+    path: str,
+    spec_json: bytes | bytearray | memoryview | str | Mapping[str, Any],
+    flags: int,
+) -> bytes:
+    """Complete wire message (length prefix included) of FORK_DECK (cmd=5).
+
+    Layout (bytes after 4-byte LE length prefix):
+      Words 0..7: CMD_MAGIC, 5, step_id, n, tag, flags, path_bytes, spec_bytes
+      Bytes [32 .. 32 + 8*n): n little-endian uint64 seeds
+      Next align4(path_bytes): UTF-8 AF_UNIX socket path, zero-padded to 4-byte boundary
+      Next align4(spec_bytes): UTF-8 JSON spec bytes, zero-padded to 4-byte boundary
+    """
+    n = len(seeds)
+    assert 1 <= n <= MAX_FORK, n
+    assert flags & ~KNOWN_FLAGS == 0, flags
+    p = path.encode("utf-8")
+    assert 1 <= len(p) <= 107 and b"\0" not in p, path
+    if isinstance(spec_json, (bytes, bytearray, memoryview)):
+        spec = bytes(spec_json)
+    elif isinstance(spec_json, str):
+        spec = spec_json.encode("utf-8")
+    elif isinstance(spec_json, Mapping):
+        spec = json.dumps(spec_json, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    else:
+        raise TypeError(f"spec_json must be bytes, str, or mapping, got {type(spec_json).__name__}")
+    assert 2 <= len(spec) <= MAX_FORK_DECK_SPEC_BYTES, len(spec)
+    assert all(0 <= s <= _M64 for s in seeds)
+    body = struct.pack("<8i", CMD_MAGIC, FORK_DECK_CMD, step_id, n, tag, flags, len(p), len(spec))
+    body += b"".join(struct.pack("<Q", s) for s in seeds)
+    body += p + b"\0" * ((-len(p)) % 4)
+    body += spec + b"\0" * ((-len(spec)) % 4)
+    assert len(body) == 32 + 8 * n + 4 * ((len(p) + 3) // 4) + 4 * ((len(spec) + 3) // 4)
     return _LEN.pack(len(body)) + body
 
 
@@ -497,6 +568,7 @@ class ChildHost(Host):
         self.conn: _Conn | None = None
         self.pid = 0  # the child process (FORKED / HELLO), 0 until one of them named it
         self.forker = 0  # the process that forked it (the parent game's host)
+        self.root_pid = 0  # depth-0 root subreaper (nested depth-2 children re-parent here if depth-1 exits)
 
     def begin(self, seed: int | None, characters: tuple[int, ...], ascension: int, episode_id: int) -> None:
         """A new child is expected on this slot: the wrapper is inside the parent's episode, no frame yet."""
@@ -504,7 +576,7 @@ class ChildHost(Host):
         self.generation += 1
         self.episode = EpisodeStats(seed, characters, ascension, episode_id)
         self.last_frame = None
-        self.pid = self.forker = 0
+        self.pid = self.forker = self.root_pid = 0
         self.stats.episodes += 1
 
     def first(self, payload: bytes) -> Frame:
@@ -531,7 +603,8 @@ class ChildHost(Host):
         """No HELLO / first frame within the accept timeout, or no reply within the step timeout: the child is
         killed if it is still there (it never times out by itself, protocol 3.3; its forking host reaps it)."""
         self.generation += 1
-        if self.pid and child_alive(self.pid, self.forker):
+        if self.pid and (child_alive(self.pid, self.forker)
+                         or (self.root_pid and child_alive(self.pid, self.root_pid))):
             os.kill(self.pid, signal.SIGKILL)
         if self.conn is None:
             raise HostTimeout(f"fork child {self.pid or '?'} did not arrive within the accept timeout")
@@ -598,7 +671,10 @@ class GymPool:
         with self._lock:
             conn.ended = True
             if not conn.closed:
-                conn.sock.shutdown(socket.SHUT_RDWR)  # the child reads EOF and exits; the pool thread closes
+                try:
+                    conn.sock.shutdown(socket.SHUT_RDWR)  # the child reads EOF and exits; the pool thread closes
+                except OSError:
+                    pass
 
     def close(self) -> None:
         """Stop the thread; every connection and the listener are closed, the socket file removed."""
@@ -724,6 +800,17 @@ class PracticeCounters:
     lost: int = 0  # children lost (EOF without FIGHT_END + frame, timeout, never connected, error)
     decisions: int = 0  # policy decisions of children
     scout_decisions: int = 0  # decisions of scouts (v1.1)
+    neighbour_forks: int = 0  # practice: macro 1-card neighbour FORKs answered with FORKED
+    neighbour_children: int = 0  # practice: neighbour children spawned
+    neighbour_fights: int = 0  # practice: neighbour children promoted at a fight door
+    neighbour_expired: int = 0  # practice: neighbour children expired before reaching a fight
+    neighbour_refused: int = 0  # practice: macro neighbour FORKs refused / dropped
+    neighbour_decisions: int = 0  # practice: trained combat decisions of neighbour children
+    scout_combat_started: int = 0  # §6.3: scout parent fights opened for fight-only combat training
+    scout_combat_won: int = 0  # §6.3: scout parent fights truncated & bootstrapped on post-fight OBS
+    scout_combat_terminal: int = 0  # §6.3: scout parent fights ended at TERMINAL / pile_cap
+    scout_combat_aborted: int = 0  # §6.3: scout parent fights aborted (lost / overflow / shutdown)
+    scout_combat_decisions: int = 0  # §6.3: trained combat decisions recorded on scout parents
     fork_ns: list[int] = field(default_factory=list)  # FORK sent -> FORKED (the parent's frame is held that long)
     arrive_ns: list[int] = field(default_factory=list)  # FORK sent -> a child's first frame is ready
     host_us: int = 0  # FORKED HOST_US: time inside the host's fork() calls

@@ -37,8 +37,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .distributions import (batch_choice_keys, choice_uniform_probs, exploration_table, kind_coefficients,
-                            legal_uniform_log_probs, uniform_cross_entropy)
+from .distributions import (batch_choice_keys, batch_potion_mask, choice_uniform_probs, exploration_table,
+                            kind_coefficients, legal_uniform_log_probs, potion_mix_log_probs, uniform_cross_entropy)
 from .kickstart import distil_sums, kick_loss, smooth_table
 from .critic import empty_crit
 from .model import CAPTURE_LOCK, SpireNet, capture_graph, hl_gauss_probs, packed_layout, packed_views
@@ -52,21 +52,23 @@ if TYPE_CHECKING:
     from .learner import PPOConfig, _Accum
 
 PF_COLS = ("logp_b", "adv", "ret", "v_old", "pol", "ent_coef", "log_legal", "win", "win_mask", "floors", "hp",
-           "hp_mask", "valid", "logp_ref", "t_keep", "t_add", "beh_temp", "combat")
+           "hp_mask", "valid", "logp_ref", "t_keep", "t_add", "beh_temp", "combat", "pot_eps", "val_w")
 """Per-sample float32 training columns of a micro-batch (``valid`` = 1 for real samples, 0 for padding;
 ``t_keep`` / ``t_add``: the :mod:`spire.taste` terms, read only when taste is on; ``beh_temp`` / ``combat``: the
-:mod:`spire.temperature` behaviour temperature of the step (read only in a tempered iteration) and its combat flag)."""
+:mod:`spire.temperature` behaviour temperature of the step (read only in a tempered iteration) and its combat flag;
+``pot_eps``: combat potion exploration weight, read only when ``cfg.potion_exploration > 0``;
+``val_w``: per-row value-loss IPW weight, read only when ``ipw_value`` is True)."""
 (C_LOGP, C_ADV, C_RET, C_VOLD, C_POL, C_ENT, C_LOGL, C_WIN, C_WINM, C_FLO, C_HP, C_HPM, C_VALID,
- C_REF, C_TKEEP, C_TADD, C_BTEMP, C_COMBAT) = range(len(PF_COLS))
+ C_REF, C_TKEEP, C_TADD, C_BTEMP, C_COMBAT, C_POTEPS, C_VALW) = range(len(PF_COLS))
 NF = len(PF_COLS)
 CRITIC_PF_COLS = ("ret_win", "ret_prog", "ret_surv")
 """The critic's columns, after :data:`PF_COLS` in a critic learner only (notes/critic/contract.md 4.3; the fight-head
 columns of the contract are out of v1): the tower's targets RET_WIN (in [0, 1]), RET_PROG, RET_SURV."""
 C_RWIN, C_RPROG, C_RSURV = range(NF, NF + len(CRITIC_PF_COLS))
 NF_CRITIC = NF + len(CRITIC_PF_COLS)
-DEN_COLS = ("pol", "win", "floors", "hp", "all", "v_scale", "epoch0")
-"""Minibatch-level scalars of the loss: denominators, the value-loss scale and the epoch-0 flag."""
-(D_POL, D_WIN, D_FLO, D_HP, D_ALL, D_VSCALE, D_E0) = range(len(DEN_COLS))
+DEN_COLS = ("pol", "win", "floors", "hp", "all", "v_scale", "epoch0", "val_w")
+"""Minibatch-level scalars of the loss: denominators, the value-loss scale, the epoch-0 flag and IPW value weight sum."""
+(D_POL, D_WIN, D_FLO, D_HP, D_ALL, D_VSCALE, D_E0, D_VALW) = range(len(DEN_COLS))
 _ALIGN = 64
 
 
@@ -170,12 +172,14 @@ class MicroStepper:
     _val_vmin: float = 0.0
     _val_vmax: float = 0.0
     _val_sigma: float = 0.0
+    ipw_value: bool = False  # use C_VALW / D_VALW on value loss (confident_unbiased_mode="ipw_value")
+    random_ban_input: bool = False  # pack ban_card_ids into static graph input buffer
 
     def __init__(self, model: nn.Module, tokenizer: Tokenizer, cfg: "PPOConfig", device: torch.device,
                  acc: "_Accum", *, graphs: bool, autocast: bool = True, n_stages: int = 3,
                  compile_model: bool = False, teacher: nn.Module | None = None, kick_acc: Tensor | None = None,
                  rules_coef: Tensor | None = None, rules_acc: Tensor | None = None,
-                 critic_acc: Tensor | None = None) -> None:
+                 critic_acc: Tensor | None = None, ipw_value: bool = False) -> None:
         """``critic_acc`` (iff ``cfg.critic``): the device sums of the critic losses; the micro-batch then carries
         CRIT (:func:`spire.model.packed_layout` with the tower's draw_k), the columns :data:`CRITIC_PF_COLS` and
         the forward is ``forward_critic`` (notes/critic/contract.md 4.3)."""
@@ -183,8 +187,10 @@ class MicroStepper:
             raise ValueError("MicroStepper needs a CUDA device")
         self.model, self.tok, self.cfg, self.device, self.acc = model, tokenizer, cfg, device, acc
         self.critic = cfg.critic is not None
+        self.ipw_value = ipw_value
         assert self.critic == (critic_acc is not None), "critic loss sums iff ppo.critic"
         mcfg = getattr(model, "config", None)
+        self.random_ban_input = bool(mcfg is not None and getattr(mcfg, "random_ban_input", False))
         self._hl_gauss = bool(mcfg is not None and getattr(mcfg, "value_bins", 0) > 0)
         if self._hl_gauss:
             assert cfg.value_clip is None, "model.value_bins > 0 refuses ppo.value_clip"
@@ -254,13 +260,14 @@ class MicroStepper:
 
     # ------------------------------------------------------------------ minibatch scalars
     def set_den(self, pol: float, win: float, floors: float, hp: float, n_all: float, v_scale: float,
-                epoch0: bool) -> None:
+                epoch0: bool, val_w: float | None = None) -> None:
         k = self._den_k
         self._den_k = (k + 1) % len(self._den_host)
         if self._den_ev[k] is not None:
             self._den_ev[k].synchronize()
         h = self._den_host[k]
-        h.copy_(torch.tensor([pol, win, floors, hp, n_all, v_scale, float(epoch0)], dtype=torch.float32))
+        h.copy_(torch.tensor([pol, win, floors, hp, n_all, v_scale, float(epoch0),
+                              n_all if val_w is None else val_w], dtype=torch.float32))
         self.den.copy_(h, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record()
@@ -303,7 +310,7 @@ class MicroStepper:
         r = self._res.get(shape)
         if r is not None:
             return r
-        layout, nb = packed_layout(shape, self.tok.width, self.draw_k)
+        layout, nb = packed_layout(shape, self.tok.width, self.draw_k, random_ban_input=self.random_ban_input)
         B = shape.batch
         NF = self.nf  # noqa: N806  (a critic learner: PF_COLS + CRITIC_PF_COLS)
         off_f = -(-nb // _ALIGN) * _ALIGN
@@ -371,6 +378,8 @@ class MicroStepper:
         tensors = [*self.acc.tensors(), self.den, self.mb_kl]
         if self.rules_acc is not None:
             tensors.append(self.rules_acc)
+        if self.kick_acc is not None:
+            tensors.append(self.kick_acc)
         return tensors
 
     def save_micro_state(self) -> tuple[int, int]:
@@ -490,19 +499,25 @@ class MicroStepper:
         pf, pi = r.pf, r.pi
         logits = out["logits"]
         legal = torch.isfinite(logits)
-        reference_probs = (choice_uniform_probs(legal, batch_choice_keys(r.views, self._choice_verb_slot))
-                           if cfg.exploration_choice_uniform else None)
+        reference_probs = (choice_uniform_probs(
+            legal,
+            batch_choice_keys(r.views, self._choice_verb_slot,
+                              exclude_discard_potion=cfg.exclude_discard_potion_uniform),
+        ) if cfg.exploration_choice_uniform else None)
         eps = None if self._exploration is None else self._exploration[pi[:, 1]]
         logp_all = legal_uniform_log_probs(logits, eps, reference_probs)
         # the behaviour's log q of every row, with the stored temperature of the step (spire.temperature)
         logp_beh = tempered_log_probs(logits, pf[:, C_BTEMP], eps, reference_probs) if self.tempered else logp_all
+        if cfg.potion_exploration > 0.0:
+            pot_mask = batch_potion_mask(r.views, self._choice_verb_slot)
+            logp_beh = potion_mix_log_probs(logp_beh, legal, pot_mask, pf[:, C_POTEPS])
         a = pi[:, 0]
         valid = pf[:, C_VALID] > 0
         chosen_legal = legal.gather(1, a[:, None]).squeeze(1)
         pm = (pf[:, C_POL] > 0) & chosen_legal
         logp_b = pf[:, C_LOGP]
         chosen = logp_beh.gather(1, a[:, None]).squeeze(1)
-        if cfg.taste.on:
+        if cfg.taste.on or cfg.plans.commit_on:
             chosen = taste_log_prob(chosen, pf[:, C_TKEEP], pf[:, C_TADD])
         logp = torch.where(pm, chosen, logp_b)
         log_ratio = logp - logp_b
@@ -536,18 +551,20 @@ class MicroStepper:
                           * self._uniform_kl[pi[:, 1]] * pmf).sum() / den[D_POL]
         v = out["value"]
         ret = pf[:, C_RET]
+        vw = pf[:, C_VALW] if self.ipw_value else pf[:, C_VALID]
+        v_den = den[D_VALW] if self.ipw_value else den[D_ALL]
         if self._hl_gauss:
             assert self._val_edges is not None
             p_tgt = hl_gauss_probs(ret, self._val_edges, self._val_vmin, self._val_vmax, self._val_sigma)
             ce = -(p_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(-1)
-            loss_v = (ce * pf[:, C_VALID]).sum() / den[D_ALL]
+            loss_v = (ce * vw).sum() / v_den
         else:
             err2 = (v - ret).square()
             if cfg.value_clip is not None:
                 v_old = pf[:, C_VOLD]
                 v_c = v_old + (v - v_old).clamp(-cfg.value_clip, cfg.value_clip)
                 err2 = torch.maximum(err2, (v_c - ret).square())
-            loss_v = 0.5 * (err2 * pf[:, C_VALID]).sum() / den[D_ALL] * den[D_VSCALE]
+            loss_v = 0.5 * (err2 * vw).sum() / v_den * den[D_VSCALE]
         wm, hm = pf[:, C_WINM], pf[:, C_HPM]
         loss_win = (F.binary_cross_entropy_with_logits(out["pwin_logit"], pf[:, C_WIN], reduction="none")
                     * wm).sum() / den[D_WIN]

@@ -56,7 +56,6 @@ REFUSED = [
     ({"ppo": {"normalize_returns": True}}, "ppo.normalize_returns"),
     ({"ppo": {"kickstart": {"teacher": "t.pt"}}}, "an active kickstart"),
     ({"ppo": {"taste": {"file": "t.json", "p_episode": 0.1, "eps": 0.2}}}, "ppo.taste.on"),
-    ({"ppo": {"advice": [["REST", "SMITH", 0.5, 0.05]]}}, "ppo.advice"),
     ({"learner": {"fast": False}}, "learner.fast false"),
     ({"learner": {"device": "cpu"}}, "learner.device cpu"),
     ({"topology": "threads"}, "topology 'threads'"),
@@ -80,7 +79,8 @@ def test_refusals(over: dict[str, Any], message: str) -> None:
 
 
 def test_production_shape_is_accepted_and_config_json() -> None:
-    cfg = build(TrainConfig, _raw(learner={"cuda_graphs": True, "compile": True}, ppo={"combat_temperature": 1.0}))
+    cfg = build(TrainConfig, _raw(learner={"cuda_graphs": True, "compile": True},
+                                  ppo={"combat_temperature": 1.0, "advice": [["sly_discard", 0.1]]}))
     check_pipeline(cfg)
     assert config_dict(cfg)["learner"]["pipeline_prepare"] is True
     off = build(TrainConfig, {"run_name": "x"})

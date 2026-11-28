@@ -34,7 +34,14 @@ _CURSE, _STRIKE, _DEFEND, _OTHER = range(4)
 
 def is_removal_prompt(frame: Frame) -> bool:
     g = frame.gvals
-    return g[G.KIND] == Kind.CARD_SELECT and g[G.KIND_SUB] == CardSelectSub.DECK_REMOVAL and not g[G.IN_COMBAT]
+    # Exclude PaelsTooth (SEL_MAX == 5): it eats 5 upgradable cards and returns them UPGRADED after combats
+    # (strategically the exact opposite of permanent removal). Permanent removals in STS2 remove 1..2 cards.
+    return (
+        g[G.KIND] == Kind.CARD_SELECT
+        and g[G.KIND_SUB] == CardSelectSub.DECK_REMOVAL
+        and not g[G.IN_COMBAT]
+        and g[G.SEL_MAX] < 5
+    )
 
 
 def read_tsv(texts: Iterable[tuple[str, str]]) -> dict[str, int]:

@@ -6,7 +6,7 @@ import json
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Sequence
 
@@ -820,6 +820,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--debuff-episodes", action="store_true",
                     help="also write the per-episode debuff counts (debuff_episodes) into the per-mode report")
+    ap.add_argument("--mask-reward-relic-before-card", choices=("on", "off"), default=None,
+                    help="override tokenizer.mask_reward_relic_before_card for this evaluation "
+                         "(default: checkpoint tokenizer setting)")
     a = ap.parse_args(argv)
     assert 1 <= a.envs <= 16, "at most 16 hosts per evaluation (the machine also runs the training hosts)"
     assert not (a.host_config and a.fake_proc)
@@ -828,6 +831,8 @@ def main(argv: list[str] | None = None) -> int:
     net, tok, version, extra = load_policy_net(a.checkpoint, device=a.device, weights=a.weights,
                                              vocab_path=spec.vocab if spec else a.vocab,
                                              catalog_path=spec.catalog if spec else a.catalog)
+    if a.mask_reward_relic_before_card is not None:
+        tok.config = replace(tok.config, mask_reward_relic_before_card=(a.mask_reward_relic_before_card == "on"))
     if a.panel.exists():
         panel = load_panel(a.panel)
     else:
@@ -871,9 +876,12 @@ def main(argv: list[str] | None = None) -> int:
             hosts = [FakeHost(tok.vocab, a.seed + i, cfg, catalog_hash=int(extra["catalog_hash"]))
                      for i in range(a.envs)]
         try:
+            policy_info: dict[str, Any] = {"checkpoint": str(a.checkpoint), "mode": mode, "weights": a.weights,
+                                           "temperature": a.temperature, "seed": a.seed}
+            if tok.config.mask_reward_relic_before_card or a.mask_reward_relic_before_card is not None:
+                policy_info["mask_reward_relic_before_card"] = tok.config.mask_reward_relic_before_card
             result, path = evaluate(panel, measured, tok, hosts, tag=f"v{version}-{a.weights}-{mode}",
-                                    policy_info={"checkpoint": str(a.checkpoint), "mode": mode, "weights": a.weights,
-                                                 "temperature": a.temperature, "seed": a.seed},
+                                    policy_info=policy_info,
                                     out_dir=a.out, hosts_info=str(a.host_config or ("stdio fake H5" if a.fake_proc else "in-process fake H5")),
                                     max_batch=a.envs, max_episode_decisions=a.max_episode_decisions,
                                     round_budget_s=a.round_budget_s, on_decision=on_decision)

@@ -24,11 +24,18 @@ from spire.schema import (
 from spire.synth import FrameBuilder
 from spire.tokenize import Ent, Tokenizer, TokenizerConfig, TokenLayout
 from spire.tokenize_ref import encode_reference
-from spire.train import ActorSection, TrainConfig, check_forecast_flags
+from spire.train import ActorSection, TrainConfig, check_forecast_flags, config_dict
 from spire.vocab import Vocab
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-VOCAB_PATH = REPO_ROOT / "host" / "vocab" / "vocab.json"
+
+def _load_test_vocab(vocab: Vocab) -> Vocab:
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        repo_root / "host" / "vocab" / "vocab.json",
+    ):
+        if candidate.is_file():
+            return Vocab.load(candidate)
+    return vocab
 
 
 def _minimal_combat_frame(
@@ -160,8 +167,8 @@ def test_proto_hdraw_compatible_with_mixed_known_draw_rows() -> None:
     check_frame(f)
 
 
-def test_tokenizer_python_ref_native_and_network_pos_propagation() -> None:
-    vocab = Vocab.load(VOCAB_PATH)
+def test_tokenizer_python_ref_native_and_network_pos_propagation(vocab: Vocab) -> None:
+    vocab = _load_test_vocab(vocab)
     cfg_off = TokenizerConfig(known_draw_positions=False)
     cfg_on = TokenizerConfig(known_draw_positions=True)
 
@@ -223,12 +230,18 @@ def test_tokenizer_python_ref_native_and_network_pos_propagation() -> None:
     net_on.load_state_dict(net_off.state_dict(), strict=True)
 
     b_known = tok.collate([s_py])
-    b_unknown = tok.collate([tok.encode(f_unknown)])
+    b_unknown_on = tok.collate([tok.encode(f_unknown)])
+    b_unknown_off = tok_off.collate([tok_off.encode(f_unknown)])
     with torch.no_grad():
         out_known = net_on(b_known)
-        out_unknown = net_on(b_unknown)
+        out_unknown_on = net_on(b_unknown_on)
+        out_unknown_off = net_off(b_unknown_off)
+    # When all Zone.DRAW rows have pos=-1 (zero new inputs / recorded legacy frames), outputs MUST be bit-exact!
+    for key in ("logits", "value", "pwin_logit", "floors_pred", "hp_pred"):
+        if key in out_unknown_on and key in out_unknown_off:
+            assert torch.equal(out_unknown_on[key], out_unknown_off[key]), f"non-bit-exact on {key}"
     # Different draw-pile POS values MUST change the network's output!
-    assert not torch.allclose(out_known["value"], out_unknown["value"], atol=1e-6)
+    assert not torch.allclose(out_known["value"], out_unknown_on["value"], atol=1e-6)
 
 
 def test_train_config_validates_known_draw_positions_flag() -> None:
@@ -238,6 +251,7 @@ def test_train_config_validates_known_draw_positions_flag() -> None:
         actor=ActorSection(reset_flags=reset_flags_for(False, known_draw_positions=False)),
     )
     check_forecast_flags(cfg_ok_off)
+    assert "known_draw_positions" not in config_dict(cfg_ok_off)["tokenizer"]
 
     cfg_ok_on = TrainConfig(
         run_name="test-on",
@@ -245,6 +259,7 @@ def test_train_config_validates_known_draw_positions_flag() -> None:
         actor=ActorSection(reset_flags=reset_flags_for(False, known_draw_positions=True)),
     )
     check_forecast_flags(cfg_ok_on)
+    assert config_dict(cfg_ok_on)["tokenizer"]["known_draw_positions"] is True
 
     cfg_bad = TrainConfig(
         run_name="test-bad",

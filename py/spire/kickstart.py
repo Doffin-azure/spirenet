@@ -205,8 +205,9 @@ def load_teacher(path: str | Path, tok: "Tokenizer", catalog: "Catalog | None",
                  student: ModelConfig) -> tuple[SpireNet, str]:
     """The teacher network of checkpoint ``path`` (its EMA weights, its own model config; evaluation mode, no
     gradients, on the CPU) and the checkpoint's sha256. Asserts that the teacher was fed what the student is fed."""
-    # spire.rules: the teacher reads the same ban slots; a kickstarted run is in "mask"
-    assert tok.config.rules_mode in ("mask", "free"), f"a kickstart teacher needs tokenizer.rules_mode mask or free, not {tok.config.rules_mode}"
+    # spire.rules: the teacher reads the same ban slots; both mask and free match input_config below
+    assert tok.config.rules_mode in ("mask", "free"), \
+        f"a kickstart teacher needs tokenizer.rules_mode mask or free, not {tok.config.rules_mode}"
     ck = torch.load(Path(path), map_location="cpu", weights_only=True)
     assert ck.get("format") == 1, f"{path}: not a learner checkpoint"
     extra = ck["extra"]

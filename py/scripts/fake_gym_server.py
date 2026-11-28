@@ -33,7 +33,7 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 from spire import gym  # noqa: E402
 from spire.proto import QuitCmd, StepCmd, decode_command, frame_message, parse_frame, read_message  # noqa: E402
-from spire.schema import CMD_MAGIC, FRAME_MAGIC, SCHEMA_VERSION, ErrorCode, G, Result, SeatCol, Table, TerminalReason  # noqa: E402
+from spire.schema import CMD_MAGIC, FRAME_MAGIC, SCHEMA_VERSION, ErrorCode, G, Kind, Result, SeatCol, Table, TerminalReason  # noqa: E402
 from spire.synth import FakeGame, FakeHostConfig  # noqa: E402
 
 _U32 = 0xFFFFFFFF
@@ -189,7 +189,11 @@ class Server:
             for p in self.game._error(ErrorCode.STALE_STEP, resend=True):
                 io.write(p)
             return
-        if self.a.refuse_fork or parse_frame(last).gvals[G.IN_COMBAT] != 1:
+        lf = parse_frame(last)
+        in_combat = lf.gvals[G.IN_COMBAT] == 1
+        macro_ok = (self.a.allow_macro_fork and bool(flags & gym.FLAG_GAME)
+                    and lf.gvals[G.KIND] not in (int(Kind.CRYSTAL), int(Kind.REWARD)))
+        if self.a.refuse_fork or (not in_combat and not macro_ok):
             for p in self.game._error(gym.FORK_REFUSED, resend=True):
                 io.write(p)
             return
@@ -248,6 +252,7 @@ def main() -> int:
     ap.add_argument("--min-decisions", type=int, default=30)
     ap.add_argument("--win-prob", type=float, default=0.5)
     ap.add_argument("--allow-debug-options", action="store_true")
+    ap.add_argument("--allow-macro-fork", action="store_true")
     ap.add_argument("--refuse-fork", action="store_true")
     ap.add_argument("--die-index", type=int, default=-1)
     ap.add_argument("--die-after", type=int, default=3)

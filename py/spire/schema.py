@@ -398,9 +398,11 @@ class ResetFlag(IntFlag):
     # notes/critic/contract.md 1.2: the HDRAW trailer (draw order). Training only: set by spire.critic.
     # training_reset_flags alone, accepted only by a host started with --training-hidden; never by reset_flags_for
     HIDDEN = 1 << 10
-    # Opt-in: encode publicly known Zone.DRAW top/bottom positions via CardCol.POS >= 0 (count = 1),
+    # Opt-in (commit 31242f3): encode publicly known Zone.DRAW top/bottom positions via CardCol.POS >= 0 (count = 1),
     # keeping unknown/unordered draw-pile cards merged as pos = -1 multisets. Default OFF for checkpoint compat.
     KNOWN_DRAW_POSITIONS = 1 << 11
+    # STRUCTURED_OBS_CONTRACT.md: STRUCT_REF trailer table (table 20, 7 cols) on OBS / TERMINAL frames
+    STRUCTURED_REFS = 1 << 12
 
 
 # Flags the Python side sends by default. DECISIONS-H1 F.2 overrides schema 7.1 here:
@@ -411,17 +413,19 @@ RESET_FLAGS_SCHEMA_DEFAULT: Final = RESET_FLAGS_DEFAULT | ResetFlag.MAP_IN_COMBA
 
 
 def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bool = False,
-                    map_in_combat: bool = False, known_draw_positions: bool = False) -> int:
+                    map_in_combat: bool = False, known_draw_positions: bool = False,
+                    structured_obs: bool = False) -> int:
     """RESET flags for a tokenizer config: ``base`` with the FORECAST bit iff ``forecast``, the CALC bit iff
     ``calc`` (CALC needs TARGET_PREVIEWS: notes/calc/contract.md 2.1), the MAP_IN_COMBAT bit iff
-    ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1), and the
-    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``."""
+    ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1), the
+    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``, and the STRUCTURED_REFS bit iff ``structured_obs``."""
     out = (int(base) & ~int(ResetFlag.FORECAST)) | (int(ResetFlag.FORECAST) if forecast else 0)
     out = (out & ~int(ResetFlag.CALC)) | (int(ResetFlag.CALC) if calc else 0)
     out = (out & ~int(ResetFlag.MAP_IN_COMBAT)) | (int(ResetFlag.MAP_IN_COMBAT) if map_in_combat else 0)
     out = (out & ~int(ResetFlag.KNOWN_DRAW_POSITIONS)) | (
         int(ResetFlag.KNOWN_DRAW_POSITIONS) if known_draw_positions else 0
     )
+    out = (out & ~int(ResetFlag.STRUCTURED_REFS)) | (int(ResetFlag.STRUCTURED_REFS) if structured_obs else 0)
     assert not calc or out & int(ResetFlag.TARGET_PREVIEWS), "ResetFlag.CALC needs TARGET_PREVIEWS (bit 16)"
     # the hidden trailer cannot come from here (notes/critic/contract.md 1.2): no parameter, and not via ``base``
     assert not out & int(ResetFlag.HIDDEN), "reset_flags_for: ResetFlag.HIDDEN (bit 1024) is training-only"
@@ -942,10 +946,10 @@ CALC_MAX_BYTES: Final = len(CALC_TABLES) * DIR_STRIDE * WORD + WORD * sum(
 MAX_FRAME_BYTES_CALC: Final = MAX_FRAME_BYTES_FORECAST + CALC_MAX_BYTES  # the read limit with both trailers
 
 
-def n_tables_for(forecast: bool, calc: bool, hidden: bool = False) -> int:
-    """Header N_TABLES of a frame carrying the FORECAST / calc / HDRAW trailers (notes/calc/contract.md 2.2,
-    notes/critic/contract.md 1.3)."""
-    return N_TABLES + int(forecast) + N_TABLES_CALC_EXTRA * int(calc) + int(hidden)
+def n_tables_for(forecast: bool, calc: bool, hidden: bool = False, structured_obs: bool = False) -> int:
+    """Header N_TABLES of a frame carrying the FORECAST / calc / STRUCT_REF / HDRAW trailers (notes/calc/contract.md 2.2,
+    notes/critic/contract.md 1.3, STRUCTURED_OBS_CONTRACT.md)."""
+    return N_TABLES + int(forecast) + N_TABLES_CALC_EXTRA * int(calc) + int(structured_obs) + int(hidden)
 
 
 # --------------------------------------------------------------------------- extension table HDRAW (hidden)
@@ -965,6 +969,35 @@ HDRAW_MAX_ROWS: Final = 1024  # the CARDS cap
 # The trailer: one directory entry + the HDRAW data (the contract's "MAX_FRAME_BYTES_HIDDEN = 12,308").
 HDRAW_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * HDRAW_MAX_ROWS * HDRAW_N_COLS
 MAX_FRAME_BYTES_HIDDEN: Final = MAX_FRAME_BYTES_CALC + HDRAW_MAX_BYTES  # the read limit with every trailer
+
+# --------------------------------------------------------------------------- extension table STRUCT_REF (Table 20)
+# STRUCTURED_OBS_CONTRACT.md: with ResetFlag.STRUCTURED_REFS (1 << 12), appended after FORECAST and TURN/FOE/ROUTE
+# (and before training-only HDRAW if both are present), distinguished from HDRAW by n_cols == 7 vs 3.
+
+
+class StructRefCol(IntEnum):
+    OWNER_TABLE = 0
+    OWNER_ROW = 1
+    ROLE = 2
+    VOCAB_ID = 3
+    UPGRADE_LEVEL = 4
+    ENCHANT_ID = 5
+    COUNT = 6
+
+
+class StructRefRole(IntEnum):
+    OPTION_CARD_TYPE = 1
+    OPTION_CHARACTER = 2
+    RELIC_CHARACTER = 3
+    POWER_CARD = 4
+    RELIC_STORED_CARD = 5
+
+
+STRUCT_REF_TABLE: Final = 20
+STRUCT_REF_N_COLS: Final = len(StructRefCol)
+STRUCT_REF_MAX_ROWS: Final = 128
+STRUCT_REF_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * STRUCT_REF_MAX_ROWS * STRUCT_REF_N_COLS
+MAX_FRAME_BYTES_STRUCT_REF: Final = MAX_FRAME_BYTES_HIDDEN + STRUCT_REF_MAX_BYTES
 
 # Actions canonical order key columns (schema 5.13).
 ACTION_SORT_COLS: Final = (
@@ -1165,6 +1198,8 @@ def _check_constants() -> None:
     assert FORECAST_MAX_BYTES == 17428
     assert CALC_N_COLS == (11, 5, 12) and CALC_MAX_BYTES == 5484
     assert HDRAW_N_COLS == 3 and HDRAW_MAX_BYTES == 12308 and HDRAW_TABLE == ROUTE_TABLE + 1
+    assert [int(m) for m in StructRefCol] == list(range(7)) and STRUCT_REF_N_COLS == 7
+    assert STRUCT_REF_TABLE == 20 and STRUCT_REF_MAX_ROWS == 128
     assert all(int(ForecastCol[c.name]) == int(c) for c in IntentCol)  # cols 0-9 mirror INTENTS
     assert len(set(VOCAB_CATEGORIES)) == len(VOCAB_CATEGORIES)
     for cat in (*VOCAB_COLUMNS.values(), *GLOBAL_VOCAB.values(), *CREATURE_MODEL_VOCAB.values(),

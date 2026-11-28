@@ -59,7 +59,6 @@ VARIANTS = {"plain-mask": (PLAIN, False), "plain-free": (PLAIN, True), "v2a-mask
 REFUSED = [
     ({"ppo": {"kickstart": {"teacher": "t.pt"}}}, "an active kickstart"),
     ({"ppo": {"taste": {"file": "t.json", "p_episode": 0.1, "eps": 0.2}}}, "ppo.taste.on"),
-    ({"ppo": {"advice": [["REST", "SMITH", 0.5, 0.05]]}}, "ppo.advice"),
     ({"ppo": {"recompute_values": True}}, "ppo.recompute_values"),
     ({"ppo": {"decoupled_clip_anchor": True}}, "ppo.decoupled_clip_anchor"),
     ({"ppo": {"normalize_returns": True}}, "ppo.normalize_returns"),
@@ -102,7 +101,8 @@ def test_critic_is_refused() -> None:
 
 def test_production_shape_is_accepted_and_config_json(tmp_path: Path) -> None:
     raw = _raw(learner={"cuda_graphs": True, "compile": True, "pipeline_prepare": True},
-               actor={"device": "cuda", "devices": ["cuda:2", "cuda:3"]}, eval={"device": "cuda:3"})
+               actor={"device": "cuda", "devices": ["cuda:2", "cuda:3"]}, eval={"device": "cuda:3"},
+               ppo={"advice": [["sly_discard", 0.1]]})
     raw["learner"]["device"] = "cuda:0"
     cfg = build(TrainConfig, raw)
     check_dual(cfg)

@@ -38,6 +38,7 @@ from .schema import (
     RelicCol,
     RouteCol,
     SeatCol,
+    StructRefCol,
     Table,
     TurnCol,
     VarCol,
@@ -130,6 +131,8 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
     assert (fc is not None) == tok.config.forecast, "FORECAST trailer iff tokenizer.forecast"
     assert (frame.cc_rows is not None) == tok.config.calc, "calc trailers iff tokenizer.calc"
     assert (frame.hd_rows >= 0) == tok.allow_hidden, "HDRAW trailer iff tokenizer.allow_hidden"
+    sr = frame.struct_refs
+    assert tok.config.structured_obs or sr is None, "STRUCT_REF trailer requires tokenizer.structured_obs"
     T = list(cast(list[I32], frame.tables))
     glob = frame.glob
     L = tok.layout
@@ -234,6 +237,12 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
         seg_n.append(1)
         seg_a.append((n, ahead, cols[Ent.AHEAD]))
         n += 1
+    sr_base = n
+    if tok.config.structured_obs and sr is not None and sr.shape[0]:
+        seg_e.append(int(Ent.STRUCT_REF))
+        seg_n.append(sr.shape[0])
+        seg_a.append((n, sr, cols[Ent.STRUCT_REF]))
+        n += sr.shape[0]
     n_kid = n - n_tok
     v_grp = vars_ if tok_var is None else vars_[~tok_var]
     var_base = n
@@ -325,6 +334,14 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
         rel[r0 : r0 + a.shape[0], 0] = base[ot] + a[:, oc]
     if ahead is not None:
         rel[ahead_row, 0] = 0
+    if tok.config.structured_obs and sr is not None and sr.shape[0]:
+        ot = sr[:, int(StructRefCol.OWNER_TABLE)]
+        orow = sr[:, int(StructRefCol.OWNER_ROW)]
+        ok_t = (ot >= 0) & (ot < N_TABLES)
+        ot_c = np.clip(ot, 0, N_TABLES - 1)
+        cnt_a = np.array(cnt, np.int64)
+        ok = ok_t & (bt[ot_c] >= 0) & (orow >= 0) & (orow < cnt_a[ot_c])
+        rel[sr_base : sr_base + sr.shape[0], 0] = np.where(ok, bt[ot_c] + orow, -1)
     if cnt[_REFS]:
         b0 = base[_REFS]
         sl = slice(b0, b0 + cnt[_REFS])
@@ -337,6 +354,10 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
         dst = np.where(var_act >= 0, act_base + var_act, own)
         if tok_var is None:
             rel[var_base : var_base + n_var, 0] = dst
+            if tok.config.structured_obs:
+                vt = vars_[:, _V_TGT]
+                aoe = (var_act < 0) & (vars_[:, _V_OWNER_T] == _CARDS) & (vt >= 0) & (vt < cnt[_CREATURES])
+                rel[var_base : var_base + n_var, 1] = np.where(aoe, bcr + vt, -1)
         else:
             bv = base[_VARS]
             rel[bv : bv + int(tok_var.sum()), 0] = own[tok_var]

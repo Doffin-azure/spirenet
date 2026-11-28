@@ -53,7 +53,7 @@ from numpy.typing import NDArray
 
 from .habit import (ALIASES, DeckCap, Enrage, HealLate, KillDangerous, LethalBlock, NoElite, PageTable, PotionBoss,
                     PotionBossTake, PotionHold, PotionLethal, PotionReserve, PotionRound1, Prefs, ShopBan, ShopPrefer,
-                    Smith, SmithPre, WeakAttacker, WeakAttackerCards, _Names, parse_habit)
+                    SlyDiscard, Smith, SmithPre, WeakAttacker, WeakAttackerCards, _Names, parse_habit)
 from .proto import Frame
 from .schema import ActionCol, G, Kind, OptionCol, OptionKind, SeatCol, Table, Verb
 from .vocab import Catalog, Vocab
@@ -73,6 +73,7 @@ JUDGE_NAMES = {Smith: ("smith", "room"), SmithPre: ("smith", "room", "boss_point
                WeakAttacker: ("osty", "card_weak_one", "weak_potion"), WeakAttackerCards: ("osty", "card_weak_one"),
                PotionReserve: ("room", "osty"), PotionLethal: ("osty", "potion_class", "fortifier"),
                PotionBoss: ("room", "osty"), PotionBossTake: ("room", "osty"),
+               SlyDiscard: ("sly_bit", "card_sly"),
                PageTable: ("relic_option", "page_names")}  # PageTable: also its pages / options (PageTable.resolve)
 # precedence among habit rules that judge one decision kind: a rule of the key's class does not judge a frame where a
 # rule of one of the listed classes applies (``applies``), so those pairs may share a config (habit_rules)

@@ -129,6 +129,9 @@ class Segment:
     # behaviour temperature record (spire.temperature; None when the store records none): T(step) the actor sampled
     # the step with (ppo.combat_temperature on combat steps, 1.0 elsewhere)
     beh_temp: F32 | None = None
+    # behaviour max action probability max_a pi_beh(a|s) per step (None when the store records none;
+    # used by Learner confident_unbiased_mode="state_only")
+    beh_max_prob: F32 | None = None
     # critic record (notes/critic/contract.md 3; None when the store records none): the tower's behaviour values
     # (V_WIN, V_PROG, V_SURV) per step, the side input CRIT per step, the tower's bootstrap values of s_T (zeros for
     # TERMINAL) and the component rewards (R_WIN, R_PROG, R_SURV) per step (filled at release)
@@ -230,10 +233,111 @@ class RolloutStats:
         return asdict(self)
 
 
+@dataclass
+class _BarrierGroup:
+    remaining: int
+    created_at: float
+    segments: list[Segment] = field(default_factory=list)
+
+
+class SiblingBarrier:
+    """Actor-side RLOO sibling flush barrier.
+
+    Buffers segments released by registered ``fork_group > 0`` sibling episodes until all
+    siblings in the group resolve (finish, truncate, or abort), then flushes the group's
+    segments contiguously in one burst. Prevents fast-dying siblings from landing in learner
+    iteration N while slow-winning siblings land in iteration N+1 (RLOO survivorship bias).
+    Unregistered or ``fork_group == 0`` segments pass straight through unchanged.
+    """
+
+    def __init__(self, sink: Callable[[Segment], None], *, max_wait_s: float = 30.0) -> None:
+        assert max_wait_s > 0.0, max_wait_s
+        self._sink = sink
+        self.max_wait_s = float(max_wait_s)
+        self._groups: dict[int, _BarrierGroup] = {}
+        self.groups_registered: int = 0
+        self.groups_flushed: int = 0
+        self.groups_expired: int = 0
+        self.segments_buffered: int = 0
+        self.segments_flushed: int = 0
+
+    @property
+    def active_groups(self) -> int:
+        return len(self._groups)
+
+    def register(self, fork_group: int, count: int, *, now: float | None = None) -> None:
+        fg = int(fork_group)
+        n = int(count)
+        if fg <= 0 or n < 2:
+            return
+        assert fg not in self._groups, f"SiblingBarrier: duplicate fork_group {fg}"
+        t = time.monotonic() if now is None else float(now)
+        self._groups[fg] = _BarrierGroup(remaining=n, created_at=t)
+        self.groups_registered += 1
+
+    def __call__(self, seg: Segment) -> None:
+        fg = seg.meta.fork_group
+        g = self._groups.get(fg) if fg > 0 else None
+        if g is None:
+            self._sink(seg)
+            return
+        g.segments.append(seg)
+        self.segments_buffered += 1
+
+    def member_done(self, fork_group: int) -> bool:
+        fg = int(fork_group)
+        g = self._groups.get(fg)
+        if g is None:
+            return False
+        g.remaining -= 1
+        if g.remaining > 0:
+            return False
+        self._groups.pop(fg)
+        for s in g.segments:
+            self._sink(s)
+            self.segments_flushed += 1
+        self.groups_flushed += 1
+        return True
+
+    def flush_expired(self, now: float | None = None) -> int:
+        if not self._groups:
+            return 0
+        t = time.monotonic() if now is None else float(now)
+        expired = [fg for fg, g in self._groups.items() if t - g.created_at >= self.max_wait_s]
+        for fg in expired:
+            g = self._groups.pop(fg)
+            for s in g.segments:
+                self._sink(s)
+                self.segments_flushed += 1
+            self.groups_expired += 1
+        return len(expired)
+
+    def flush_all(self) -> int:
+        n = len(self._groups)
+        if not n:
+            return 0
+        for fg in list(self._groups):
+            g = self._groups.pop(fg)
+            for s in g.segments:
+                self._sink(s)
+                self.segments_flushed += 1
+        return n
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "active_groups": len(self._groups),
+            "groups_registered": self.groups_registered,
+            "groups_flushed": self.groups_flushed,
+            "groups_expired": self.groups_expired,
+            "segments_buffered": self.segments_buffered,
+            "segments_flushed": self.segments_flushed,
+        }
+
+
 class _Open:
     __slots__ = ("start", "samples", "actions", "logp", "values", "kinds", "n_legal", "versions", "t_first", "t_last",
-                 "advice_row", "advice_hp", "advice_rule", "advice_sign", "t_keep", "t_add", "beh_temp", "values_c",
-                 "crit")
+                 "advice_row", "advice_hp", "advice_rule", "advice_sign", "t_keep", "t_add", "beh_temp",
+                 "beh_max_prob", "values_c", "crit")
 
     def __init__(self, start: int) -> None:
         self.start = start
@@ -252,6 +356,7 @@ class _Open:
         self.t_keep: list[float] = []
         self.t_add: list[float] = []
         self.beh_temp: list[float] = []
+        self.beh_max_prob: list[float] = []
         self.values_c: list[NDArray[np.float32]] = []
         self.crit: list[NDArray[np.int16]] = []
 
@@ -260,7 +365,7 @@ class _Open:
 
     def seal(self, meta: EpisodeMeta, end: SegmentEnd, boot_value: float, boot_sample: Any, advice: bool,
              judged: bool, taste: bool, beh_temp: bool, *, critic: bool = False,
-             boot_c: NDArray[np.float32] | None = None) -> Segment:
+             boot_c: NDArray[np.float32] | None = None, beh_max_prob: bool = False) -> Segment:
         """``critic``: the segment carries the critic record; ``boot_c`` = the tower's values of s_T (None: zeros, a
         TERMINAL segment)."""
         samples: Sequence[Any] = self.samples
@@ -289,6 +394,7 @@ class _Open:
             t_keep=np.asarray(self.t_keep, np.float32) if taste else None,
             t_add=np.asarray(self.t_add, np.float32) if taste else None,
             beh_temp=np.asarray(self.beh_temp, np.float32) if beh_temp else None,
+            beh_max_prob=np.asarray(self.beh_max_prob, np.float32) if beh_max_prob else None,
         )
 
 
@@ -332,7 +438,9 @@ class RolloutStore:
     def __init__(self, sink: Callable[[Segment], None], rooms: RoomIds, *,
                  config: RolloutConfig = RolloutConfig(), rewards: RewardConfig = RewardConfig(),
                  advice: bool = False, judged: bool = False, taste: bool = False, beh_temp: bool = False,
-                 critic_k: int = 0, record_prog: bool = False) -> None:
+                 beh_max_prob: bool = False,
+                 critic_k: int = 0, record_prog: bool = False,
+                 barrier: SiblingBarrier | None = None) -> None:
         """``critic_k`` > 0 (a critic run's training actor, notes/critic/contract.md 3): every step carries the
         tower's values (3 floats) and its CRIT row (2 + critic_k int16), every non-TERMINAL segment the tower's
         bootstrap values, every released segment its component rewards."""
@@ -342,7 +450,8 @@ class RolloutStore:
         self.critic_k = critic_k
         self.critic = critic_k > 0
         self.record_prog = record_prog
-        self.sink = sink
+        self.barrier = barrier
+        self.sink = barrier if barrier is not None else sink
         self.rooms = rooms
         self.cfg = config
         self.reward_cfg = rewards
@@ -350,6 +459,7 @@ class RolloutStore:
         self.judged = judged
         self.taste = taste
         self.beh_temp = beh_temp  # every step carries its behaviour temperature (spire.temperature)
+        self.beh_max_prob = beh_max_prob  # every step carries max_a pi_beh(a|s) (state_only filter)
         self.stats = RolloutStats()
         self.gym_stats = RolloutStats()
         self.scout_stats = RolloutStats()
@@ -370,6 +480,20 @@ class RolloutStore:
         stats.episodes += 1
         return meta
 
+    def begin_fight(self, env_id: int, characters: Sequence[int], ascension: int = 0,
+                    seed_id: int = -1, *, fork_group: int = 0, fight_only: bool = True) -> EpisodeMeta:
+        """Open a standalone door-fight practice episode: masked win / floors targets when ``fight_only=True``
+        (or unmasked run targets when ``fight_only=False``, e.g. Act-3 Boss A->B continuation to TERMINAL),
+        real rewards and ``hp_post``, counted in ``gym_stats``, RLOO-compatible via ``fork_group``."""
+        if env_id in self._tracks:
+            raise RuntimeError(f"env {env_id}: begin_fight while an episode is open")
+        meta = EpisodeMeta(env_id, self._next_uid, tuple(int(c) for c in characters), int(ascension), int(seed_id),
+                           int(fork_group), 0)
+        self._next_uid += 1
+        self._tracks[env_id] = _Track(meta, self.gym_stats, fight_only=bool(fight_only))
+        self.gym_stats.episodes += 1
+        return meta
+
     def fork_point(self, env_id: int) -> tuple[EpisodeMeta, list[Facts]]:
         """The open episode of ``env_id`` as fork children start from it (boss gym): its metadata and the facts
         of its decisions so far (a copy; the next decision is the fork decision)."""
@@ -377,31 +501,73 @@ class RolloutStore:
         return tr.meta, list(tr.facts)
 
     def fork_episode(self, point: tuple[EpisodeMeta, list[Facts]], env_id: int, *, game: bool,
-                     fork_group: int = 0) -> EpisodeMeta:
+                     fork_group: int = 0, use_main_stats: bool = False) -> EpisodeMeta:
         """Open the episode of a fork child of the episode ``point`` (:meth:`fork_point`) was taken from. The
         child is an episode of its own (``env_id``, a new uid) whose steps continue the parent's numbering: the
         parent's facts are its prefix, so its rewards (potentials), combat ids and targets are those of a game
         played from the start, and its first segment starts at the fork decision. The parent's steps are never
-        released through the child. ``game``: a GAME child (practice v1.2) whose win / floors labels are trained;
-        otherwise a fight-only child (masked)."""
+        released through the child. ``game``: a GAME child (practice v1.2 / hard-case mid-run fork) whose win /
+        floors labels are trained; otherwise a fight-only child (masked). ``use_main_stats``: count into
+        ``self.stats`` (used by hard-case mid-run forks) instead of ``self.gym_stats``."""
         if env_id in self._tracks:
             raise RuntimeError(f"env {env_id}: fork_episode while an episode is open")
         src, facts = point
         meta = EpisodeMeta(env_id, self._next_uid, src.characters, src.ascension, src.seed_id,
                            fork_group, len(facts) if fork_group else 0)
         self._next_uid += 1
-        tr = _Track(meta, self.gym_stats, fight_only=not game)
+        stats = self.stats if use_main_stats else self.gym_stats
+        tr = _Track(meta, stats, fight_only=not game)
         tr.facts = list(facts)
         tr.base = tr.n_steps = tr.released = len(facts)
         tr.open = _Open(len(facts))
         self._tracks[env_id] = tr
+        stats.episodes += 1
+        return meta
+
+    def fork_scout(self, point: tuple[EpisodeMeta, list[Facts]], env_id: int) -> EpisodeMeta:
+        """Open a scout episode continuing from ``point`` (used by practice one-card neighbour branches while
+        approaching their upcoming fight; facts-only until promoted by :meth:`promote_scout_to_child`)."""
+        if env_id in self._tracks:
+            raise RuntimeError(f"env {env_id}: fork_scout while an episode is open")
+        src, facts = point
+        meta = EpisodeMeta(env_id, self._next_uid, src.characters, src.ascension, src.seed_id)
+        self._next_uid += 1
+        tr = _Track(meta, self.scout_stats, scout=True)
+        tr.facts = list(facts)
+        tr.base = tr.n_steps = tr.released = len(facts)
+        self._tracks[env_id] = tr
+        self.scout_stats.episodes += 1
+        return meta
+
+    def promote_scout_to_child(self, env_id: int, *, game: bool = False, fork_group: int = 0) -> EpisodeMeta:
+        """Promote an open scout track (at a fight door) into a trained practice child track preserving its
+        complete ``facts`` prefix so potentials, combat ids and rewards match a full game."""
+        tr = self._track(env_id)
+        assert tr.scout, "promote_scout_to_child requires an open scout track"
+        n_prefix = len(tr.facts)
+        meta = EpisodeMeta(env_id, tr.meta.episode_uid, tr.meta.characters, tr.meta.ascension, tr.meta.seed_id,
+                           fork_group, n_prefix if fork_group else 0)
+        tr.meta = meta
+        tr.scout = False
+        tr.fight_only = not game
+        tr.stats = self.gym_stats
+        tr.base = tr.n_steps = tr.released = n_prefix
+        tr.open = _Open(n_prefix)
         self.gym_stats.episodes += 1
         return meta
+
+    def drop_scout(self, env_id: int) -> None:
+        """Quietly close an expired scout track (e.g. a neighbour branch that never reached a fight)."""
+        tr = self._tracks.get(env_id)
+        if tr is None:
+            return
+        assert tr.scout, "drop_scout requires a scout track"
+        del self._tracks[env_id]
 
     def add_step(self, env_id: int, facts: Facts, sample: Any, action: int, logp: float, value: float,
                  policy_version: int, advice: tuple[int, float] | None = None,
                  judged: tuple[int, int] | None = None, *, taste: tuple[float, float] | None = None,
-                 beh_temp: float | None = None,
+                 beh_temp: float | None = None, beh_max_prob: float | None = None,
                  critic: tuple[NDArray[np.float32], NDArray[np.int16]] | None = None) -> bool:
         """Record the decision taken at a frame (``advice`` / ``judged``: its advice / habit-rule record, exactly when
         the store records them; ``critic``: the tower's values (3,) and the CRIT row (2 + K,) of the frame, exactly
@@ -411,6 +577,7 @@ class RolloutStore:
         assert (judged is not None) == self.judged, "habit-rule record given iff the store records it"
         assert (taste is not None) == self.taste, "taste record given iff the store records it"
         assert (beh_temp is not None) == self.beh_temp, "behaviour temperature given iff the store records it"
+        assert (beh_max_prob is not None) == self.beh_max_prob, "behaviour max_prob given iff the store records it"
         assert (critic is not None) == self.critic, "critic record given iff the store records it"
         if critic is not None:
             assert critic[0].shape == (3,) and critic[1].shape == (2 + self.critic_k,) and critic[1].dtype == np.int16
@@ -428,7 +595,8 @@ class RolloutStore:
         if len(op.actions) == cfg.segment_len:
             tr.pending.append(op.seal(tr.meta, SegmentEnd.CUT, value, sample if cfg.keep_bootstrap_sample else None,
                                       self.advice, self.judged, self.taste, self.beh_temp, critic=self.critic,
-                                      boot_c=None if critic is None else critic[0]))
+                                      boot_c=None if critic is None else critic[0],
+                                      beh_max_prob=self.beh_max_prob))
             tr.open = op = _Open(tr.n_steps)
         now = _time()
         if not op.actions:
@@ -452,6 +620,8 @@ class RolloutStore:
             op.t_add.append(taste[1])
         if beh_temp is not None:
             op.beh_temp.append(beh_temp)
+        if beh_max_prob is not None:
+            op.beh_max_prob.append(float(beh_max_prob))
         if critic is not None:
             op.values_c.append(critic[0])
             op.crit.append(critic[1])
@@ -523,14 +693,16 @@ class RolloutStore:
                     bootstrap_c = op.values_c[-1]
             seg = op.seal(tr.meta, SegmentEnd.TRUNCATED, bootstrap_value,
                           bootstrap_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
-                          critic=self.critic, boot_c=bootstrap_c)
+                          critic=self.critic, boot_c=bootstrap_c, beh_max_prob=self.beh_max_prob)
         else:
             seg = tr.open.seal(tr.meta, SegmentEnd.TERMINAL, 0.0, None, self.advice, self.judged, self.taste, self.beh_temp,
-                               critic=self.critic)
+                               critic=self.critic, beh_max_prob=self.beh_max_prob)
         tr.pending.append(seg)
         censored = tr.released - tr.base  # before this release: the force-released steps (a child's prefix excluded)
         self._release(tr, targets, len(tr.pending))
         del self._tracks[env_id]
+        if self.barrier is not None and tr.meta.fork_group > 0:
+            self.barrier.member_done(tr.meta.fork_group)
         if terminal.truncated:  # retain the host-reason diagnostic even when caps train as failures
             tr.stats.host_truncated += 1
         elif targets.outcome == Outcome.WIN:
@@ -559,9 +731,12 @@ class RolloutStore:
             targets = episode_targets([*tr.facts, next_facts], self.rooms, self.reward_cfg)
             tr.pending.append(tr.open.seal(tr.meta, SegmentEnd.TRUNCATED, next_value,
                                            next_sample if self.cfg.keep_bootstrap_sample else None, self.advice, self.judged, self.taste, self.beh_temp,
-                                           critic=self.critic, boot_c=next_values_c))
+                                           critic=self.critic, boot_c=next_values_c,
+                                           beh_max_prob=self.beh_max_prob))
             self._release(tr, targets, len(tr.pending))
         del self._tracks[env_id]
+        if self.barrier is not None and tr.meta.fork_group > 0:
+            self.barrier.member_done(tr.meta.fork_group)
         tr.stats.truncated += 1
 
     def abort_episode(self, env_id: int, reason: str = "aborted") -> None:
@@ -586,6 +761,8 @@ class RolloutStore:
 
     def _drop(self, env_id: int, reason: str) -> None:
         tr = self._tracks.pop(env_id)
+        if self.barrier is not None and not tr.scout and tr.meta.fork_group > 0:
+            self.barrier.member_done(tr.meta.fork_group)
         setattr(tr.stats, reason, getattr(tr.stats, reason) + 1)
         tr.stats.steps_dropped += tr.n_steps - tr.released
         if tr.released > tr.base:
@@ -877,6 +1054,7 @@ class RolloutBatch:
     t_keep: F32 | None = None  # Segment.t_keep / t_add (None: the segments carry none)
     t_add: F32 | None = None
     beh_temp: F32 | None = None  # Segment.beh_temp (None: the segments carry none)
+    beh_max_prob: F32 | None = None  # Segment.beh_max_prob (None: the segments carry none)
     # critic segments (notes/critic/contract.md 4.2; None otherwise): the tower's values and CRIT per step, the
     # component rewards, and the float64 advantages A_k / returns RET_k of the components (columns 1-3 of the
     # 4-column GAE; ``advantages`` / ``returns`` are column 0, the public stream, bit for bit today's)
@@ -957,6 +1135,8 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
     assert all((s.t_keep is not None) == taste for s in segments), "segments with and without taste records"
     temp = segments[0].beh_temp is not None
     assert all((s.beh_temp is not None) == temp for s in segments), "segments with and without beh_temp records"
+    maxp = segments[0].beh_max_prob is not None
+    assert all((s.beh_max_prob is not None) == maxp for s in segments), "segments with and without beh_max_prob records"
     return RolloutBatch(
         samples=[x for s in segments for x in s.samples] if with_samples else [],
         actions=_cat(segments, "actions"), logp=_cat(segments, "logp"),
@@ -983,6 +1163,7 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         t_keep=_cat(segments, "t_keep") if taste else None,
         t_add=_cat(segments, "t_add") if taste else None,
         beh_temp=_cat(segments, "beh_temp") if temp else None,
+        beh_max_prob=_cat(segments, "beh_max_prob") if maxp else None,
         combat_id=combat_id,
         fork_group=fork_group,
         fork_step=fork_step,
@@ -1139,6 +1320,14 @@ class SegmentRing:
                 seg = self._q.popleft()
                 out.append(seg)
                 got += len(seg)
+            # Keep a contiguous RLOO sibling burst together at the batch boundary so
+            # apply_rloo never splits a flushed fork_group across two updates.
+            if out and out[-1].meta.fork_group > 0:
+                tail_fg = out[-1].meta.fork_group
+                while self._q and self._q[0].meta.fork_group == tail_fg:
+                    seg = self._q.popleft()
+                    out.append(seg)
+                    got += len(seg)
             self._n -= got
             self.stats.taken_samples += got
             return out

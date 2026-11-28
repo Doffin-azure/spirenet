@@ -943,3 +943,189 @@ def test_round3_rules_validate_and_round_trip(tmp_path: Path) -> None:
             PPOConfig(advice=bad)  # type: ignore[arg-type]
     with pytest.raises(AssertionError, match="lacks OSTY"):
         Supervisor(small_config(tmp_path, "osty", ppo={"advice": [["weak_attacker:cards", 0.05]]}, catalog="synthetic"))
+
+
+# ------------------------------------------------------------------ sly_discard (§6.4)
+
+
+def _hand_discard_frame(
+    vocab: Vocab,
+    cards_spec: list[tuple[int, int, int, int]],  # (card_id, count, sel_count, keyword_bits)
+    *,
+    sub: int | None = None,
+    in_combat: int = 1,
+    sel_count: int = 0,
+    sel_min: int = 1,
+    sel_max: int = 1,
+    include_confirm: bool = True,
+    include_cancel: bool = True,
+    include_skip: bool = True,
+    include_potion: bool = False,
+) -> Frame:
+    from spire.schema import CardCol, CardSelectSub, MsgType, Zone
+    from spire.synth import FrameBuilder
+
+    fb = FrameBuilder(MsgType.OBS)
+    fb.episode_id = 1
+    fb.step_id = 5
+    fb.glob[G.KIND] = int(Kind.CARD_SELECT)
+    fb.glob[G.KIND_SUB] = int(CardSelectSub.HAND_DISCARD) if sub is None else int(sub)
+    fb.glob[G.N_SEATS] = 1
+    fb.glob[G.ACTING_SEAT] = 0
+    fb.glob[G.IN_COMBAT] = in_combat
+    fb.glob[G.SEL_COUNT] = sel_count
+    fb.glob[G.SEL_MIN] = sel_min
+    fb.glob[G.SEL_MAX] = sel_max
+    fb.add(Table.SEATS, seat=0, character_id=vocab.id("character", "SILENT"), hp=60, max_hp=70, alive=1)
+    for idx, (cid, cnt, sc, kw) in enumerate(cards_spec):
+        crow = fb.add(Table.CARDS, zone=int(Zone.CHOICE), seat=0, pos=idx, count=cnt, card_id=cid,
+                      upgrade_level=0, sel_count=sc, keyword_bits=kw)
+        fb.add(Table.ACTIONS, verb=int(Verb.SELECT_CARD), seat=0, src_table=int(Table.CARDS), src_row=crow)
+    if include_confirm:
+        fb.add(Table.ACTIONS, verb=int(Verb.CONFIRM_SELECTION), seat=0, src_table=-1, src_row=-1)
+    if include_cancel:
+        fb.add(Table.ACTIONS, verb=int(Verb.CANCEL), seat=0, src_table=-1, src_row=-1)
+    if include_skip:
+        fb.add(Table.ACTIONS, verb=int(Verb.SKIP), seat=0, src_table=-1, src_row=-1)
+    if include_potion:
+        prow = fb.add(Table.POTIONS, seat=0, zone=1, slot=0, potion_id=2)
+        fb.add(Table.ACTIONS, verb=int(Verb.USE_POTION), seat=0, src_table=int(Table.POTIONS), src_row=prow)
+    return parse_frame(fb.build(hashes=False))
+
+
+def test_sly_discard_habit_judge_choose_and_edge_cases(vocab: Vocab) -> None:
+    """Verify SlyDiscard parsing, bitmask + catalog detection, multi-select deselect protection, and choose()."""
+    from spire.habit import Call, SlyDiscard, parse_habit
+    from spire.schema import CardSelectSub
+    from spire.vocab import Catalog, make_synthetic_catalog
+
+    # Validation, composition with smith (disjoint VERBS on CARD_SELECT), refusal of args & duplicates
+    (h,) = parse_habit("sly_discard")
+    assert isinstance(h, SlyDiscard) and h.KINDS == frozenset((Kind.CARD_SELECT,))
+    assert h.VERBS == frozenset((int(Verb.SELECT_CARD),))
+    old, new = parse_advice([["smith:0.75", 0.05], ["sly_discard", 0.1]])
+    assert not old and [r.spec for r in new] == ["smith:0.75", "sly_discard"]
+    with pytest.raises(AssertionError):
+        parse_habit("sly_discard:1")
+    with pytest.raises(AssertionError, match="can judge one step"):
+        parse_advice([["sly_discard", 0.1], ["sly_discard", 0.05]])
+
+    # Real vocab + catalog check when present
+    real_v = ROOT / "host" / "vocab" / "vocab.json"
+    real_c = real_v.with_name("catalog.json")
+    if real_v.is_file() and real_c.is_file():
+        rv = Vocab.load(real_v)
+        rc = Catalog.load(real_c, rv)
+        rn = _Names(rv, rc)
+        assert rn.sly_bit == (1 << 5)
+        assert rn.card_sly[rv.id("card", "TACTICIAN")] and rn.card_sly[rv.id("card", "REFLEX")]
+        assert not rn.card_sly[rv.id("card", "STRIKE_SILENT")]
+
+    # Synthetic vocab without catalog (dynamic KEYWORD_BITS Sly) + with catalog (native catalog Sly fallback)
+    sly_bit = _Names(vocab, None).sly_bit
+    assert sly_bit == (1 << 5)
+    cat_raw = make_synthetic_catalog(vocab, seed=1)
+    cat_raw["categories"]["card"]["10"][0]["keywords"] = ["Sly"]
+    cat_raw["categories"]["card"]["11"][0]["keywords"] = []
+    cat_raw["categories"]["card"]["12"][0]["keywords"] = []
+    catalog = Catalog(cat_raw, vocab)
+
+    adv_nocat = Advisor(vocab, [["sly_discard", 0.1]], catalog=None)
+    adv_cat = Advisor(vocab, [["sly_discard", 0.1]], catalog=catalog)
+
+    # 1. Dynamic KEYWORD_BITS Sly (card 12 has no catalog Sly, only bit 5 set) vs non-Sly (card 11)
+    f_dyn = _hand_discard_frame(vocab, [(12, 1, 0, sly_bit), (11, 1, 0, 0)], include_potion=True)
+    sel_dyn = [r for r in range(f_dyn.n_actions) if int(f_dyn.actions[r, ActionCol.VERB]) == int(Verb.SELECT_CARD)]
+    assert len(sel_dyn) == 2
+    r_sly, r_non = sel_dyn[0], sel_dyn[1]
+    assert adv_nocat.judge(f_dyn, (), r_sly, int(Verb.SELECT_CARD)) == (0, 1)
+    assert adv_nocat.judge(f_dyn, (), r_non, int(Verb.SELECT_CARD)) == (0, -1)
+    # Non-SELECT_CARD actions (CONFIRM, CANCEL, SKIP, USE_POTION) are NEVER graded non-zero
+    for row in range(f_dyn.n_actions):
+        v = int(f_dyn.actions[row, ActionCol.VERB])
+        if v != int(Verb.SELECT_CARD):
+            assert adv_nocat.judge(f_dyn, (), row, v) == NO_JUDGE
+    # Cycle-banned Sly card leaves no allowed Sly choice -> judged 0
+    assert adv_nocat.judge(f_dyn, (r_sly,), r_non, int(Verb.SELECT_CARD)) == NO_JUDGE
+
+    # 2. Catalog fallback Sly (card 10 has keyword_bits=0, native "Sly" in catalog)
+    f_cat = _hand_discard_frame(vocab, [(10, 1, 0, 0), (11, 1, 0, 0)])
+    assert adv_cat.judge(f_cat, (), 0, int(Verb.SELECT_CARD)) == (0, 1)
+    assert adv_cat.judge(f_cat, (), 1, int(Verb.SELECT_CARD)) == (0, -1)
+    assert adv_nocat.judge(f_cat, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE  # without catalog or bit, not Sly
+
+    # 3. All Sly or no Sly -> judged 0
+    f_all_sly = _hand_discard_frame(vocab, [(12, 1, 0, sly_bit), (11, 1, 0, sly_bit)])
+    assert adv_nocat.judge(f_all_sly, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE
+    f_no_sly = _hand_discard_frame(vocab, [(12, 1, 0, 0), (11, 1, 0, 0)])
+    assert adv_nocat.judge(f_no_sly, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE
+
+    # 4. Out of combat, wrong sub-kind, or SEL_COUNT >= SEL_MAX -> judged 0
+    f_ooc = _hand_discard_frame(vocab, [(12, 1, 0, sly_bit), (11, 1, 0, 0)], in_combat=0)
+    assert adv_nocat.judge(f_ooc, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE
+    f_sub = _hand_discard_frame(vocab, [(12, 1, 0, sly_bit), (11, 1, 0, 0)], sub=int(CardSelectSub.DECK_REMOVAL))
+    assert adv_nocat.judge(f_sub, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE
+    f_full = _hand_discard_frame(vocab, [(12, 1, 0, sly_bit), (11, 1, 0, 0)], sel_count=1, sel_max=1)
+    assert adv_nocat.judge(f_full, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE
+
+    # 5. Multi-select SEL_COUNT deselect protection: toggling off an already-selected Sly card MUST be judged 0!
+    f_multi = _hand_discard_frame(
+        vocab,
+        [(12, 1, 1, sly_bit), (10, 1, 0, sly_bit), (11, 1, 0, 0)],  # row 0 already selected, row 1 unselected Sly, row 2 unselected non-Sly
+        sel_count=1, sel_min=2, sel_max=2,
+    )
+    assert adv_nocat.judge(f_multi, (), 0, int(Verb.SELECT_CARD)) == NO_JUDGE  # deselecting Sly -> 0 (NEVER +1!)
+    assert adv_nocat.judge(f_multi, (), 1, int(Verb.SELECT_CARD)) == (0, 1)    # selecting unselected Sly -> +1
+    assert adv_nocat.judge(f_multi, (), 2, int(Verb.SELECT_CARD)) == (0, -1)   # selecting unselected non-Sly -> -1
+    # When the ONLY Sly card is already selected, no unselected Sly choice remains -> all 0!
+    f_multi_done = _hand_discard_frame(
+        vocab,
+        [(12, 1, 1, sly_bit), (11, 1, 0, 0), (13, 1, 0, 0)],
+        sel_count=1, sel_min=2, sel_max=2,
+    )
+    for a in range(f_multi_done.n_actions):
+        assert adv_nocat.judge(f_multi_done, (), a, int(f_multi_done.actions[a, ActionCol.VERB])) == NO_JUDGE
+
+    # 6. choose() overrides greedy non-Sly to best Sly, leaves Sly / CONFIRM / already-selected alone
+    names = _Names(vocab, catalog)
+    call = Call(0, None)  # type: ignore[arg-type]
+    sc = np.array([1.0, 5.0, -2.0, -2.0, -2.0], dtype=np.float32)  # greedy=1 (non-Sly), sly=0
+    assert h.choose(names, f_cat, f_cat.gvals, sc, 1, call) == 0
+    assert h.choose(names, f_cat, f_cat.gvals, sc, 0, call) is None  # greedy already Sly
+    assert h.choose(names, f_cat, f_cat.gvals, sc, 2, call) is None  # greedy is CONFIRM_SELECTION
+    sc_m = np.array([9.0, 1.0, 5.0, -2.0, -2.0, -2.0], dtype=np.float32)
+    assert h.choose(names, f_multi, f_multi.gvals, sc_m, 2, call) == 1  # picks unselected Sly (1), NOT selected Sly (0)!
+    assert h.choose(names, f_multi, f_multi.gvals, sc_m, 0, call) is None  # toggling off already-selected card left alone
+
+
+def test_sly_discard_prepare_update_and_dual_pipeline_acceptance() -> None:
+    """Verify Learner.prepare/update_prepared with sly_discard matches Learner.update and passes check_dual/pipeline."""
+    from spire.train import TrainConfig, build, check_dual, check_pipeline
+
+    cfg = build(TrainConfig, {
+        "run_name": "sly-dual",
+        "ppo": {"advice": [["sly_discard", 0.1]]},
+        "learner": {"device": "cuda:0", "replica_device": "cuda:1", "pipeline_prepare": True},
+        "actor": {"devices": ["cuda:2", "cuda:3"]},
+        "eval": {"device": "cuda:3"},
+    })
+    check_dual(cfg)
+    check_pipeline(cfg)
+
+    segs = [replace(s, advice_row=None, advice_hp=None,
+                    kinds=np.where(s.kinds == Kind.COMBAT, np.int8(Kind.CARD_SELECT), s.kinds),
+                    advice_rule=np.where(s.advice_rule == 0, np.int8(0), np.int8(-1)),
+                    advice_sign=np.where(s.advice_rule == 0,
+                                         np.where((np.arange(len(s)) % 2) == 0, np.int8(1), np.int8(-1)),
+                                         np.int8(0)))
+            for s in habit_segments()]
+    rules = (("sly_discard", 0.1),)
+    l1, l2 = _learner(rules), _learner(rules)  # type: ignore[arg-type]
+    m1 = l1.update(segs)
+    m2 = l2.update_prepared(l2.prepare(segs, l2.version))
+    assert _strip(m1) == _strip(m2)
+    assert m1["advice"]["sly_discard"] == m2["advice"]["sly_discard"]
+    assert m2["advice"]["sly_discard"]["bonus"] == 0.1 and m2["advice"]["sly_discard"]["judged"] > 20
+    assert m2["advice"]["sly_discard"]["plus"] > 0 and m2["advice"]["sly_discard"]["minus"] > 0
+    for a, b in zip(l1.model.state_dict().values(), l2.model.state_dict().values()):
+        assert torch.equal(a, b)

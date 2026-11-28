@@ -82,6 +82,9 @@ from .schema import (
     OPTION_KEY_VOCAB,
     REF_CATEGORY_VOCAB,
     ROUTE_TABLE,
+    STRUCT_REF_MAX_ROWS,
+    STRUCT_REF_N_COLS,
+    STRUCT_REF_TABLE,
     TURN_TABLE,
     WORD,
     ActionCol,
@@ -110,6 +113,7 @@ from .schema import (
     RelicCol,
     RouteCol,
     SeatCol,
+    StructRefCol,
     Table,
     TurnCol,
     VarCol,
@@ -132,6 +136,7 @@ STATIC_LEVELS = 4  # card static-prior rows per card id (upgrade levels 0..3, hi
 HISTORY_ROWS = 5  # previous action, source, source's related entity, target, acting seat
 HISTORY_STATS = 32
 CYCLE_BAN_SLOTS = 6  # final history statistics: action index + 1, zero means empty
+MAX_RANDOM_BAN_CARDS = 48  # fixed-width per-episode banned card vocab IDs (0 = PAD, sorted ascending)
 
 
 def history_width(width: int) -> int:
@@ -166,12 +171,14 @@ class Ent(IntEnum):
     FOE = 22
     ROUTE = 23
     AHEAD = 24  # the route summary row, a kid of the GLOBAL token (TokenizerConfig.route_summary; notes/inputs2)
+    STRUCT_REF = 25  # Table 20 structured refs (TokenizerConfig.structured_obs; handled by StructuredObsModule)
 
 
 N_ENT = len(Ent)
 N_ENT_LEGACY = int(Ent.FORECAST)  # type_emb rows of a layout without forecast
 N_ENT_FORECAST = int(Ent.TURN)  # type_emb rows of a layout with forecast, without calc
 N_ENT_CALC = int(Ent.AHEAD)  # type_emb rows of a layout with calc, without the route summary
+N_ENT_AHEAD = int(Ent.STRUCT_REF)  # type_emb rows of a layout with route_summary (25; unchanged by structured_obs)
 CALC_ENTS = (Ent.TURN, Ent.FOE, Ent.ROUTE)
 
 
@@ -444,7 +451,7 @@ class TokenLayout:
     def __init__(self, vocab: Vocab, *, public_history: bool = False, cycle_ban: bool = False,
                  coop_features: bool = False, mend_target: bool = False, forecast: bool = False,
                  calc: bool = False, route_summary: bool = False, second_boss_table: bool = False,
-                 rules_mode: str = "mask") -> None:
+                 rules_mode: str = "mask", structured_obs: bool = False) -> None:
         self.public_history = public_history
         self.cycle_ban = cycle_ban
         self.rules_mode = rules_mode  # spire.rules: the model's removal teach term (and "free" acting) unless "mask"
@@ -454,9 +461,11 @@ class TokenLayout:
         self.calc = calc
         self.route_summary = route_summary
         self.second_boss_table = second_boss_table
+        self.structured_obs = structured_obs
         assert not route_summary or calc, "the route summary needs calc"
         # type_emb rows (with calc: 24, row 20 unused without the forecast; with the route summary: 25)
-        self.n_types = N_ENT if route_summary else N_ENT_CALC if calc else N_ENT_FORECAST if forecast else N_ENT_LEGACY
+        # structured_obs does NOT resize type_emb (Ent.STRUCT_REF is encoded by StructuredObsModule directly).
+        self.n_types = N_ENT_AHEAD if route_summary else N_ENT_CALC if calc else N_ENT_FORECAST if forecast else N_ENT_LEGACY
         self.specs = dict(SPECS)
         if second_boss_table:  # notes/inputs2/contract.md 4: the second boss id indexes a table of its own
             g = SPECS[Ent.GLOBAL]
@@ -521,12 +530,26 @@ class TokenLayout:
             if unknown:
                 raise ValueError(f"{e.name}: undeclared derived columns {unknown}")
             cols = list(dict.fromkeys(int(s) for s in srcs if not isinstance(s, str)))
+            if e == Ent.FORECAST and structured_obs:
+                # Append CAND, MOVE_ORD, SHOWN_ORD after the 13 existing FORECAST slots (existing slot indices unchanged).
+                for extra_c in (int(ForecastCol.CAND), int(ForecastCol.MOVE_ORD), int(ForecastCol.SHOWN_ORD)):
+                    if extra_c not in cols:
+                        cols.append(extra_c)
             self.slot_cols[e] = np.array(cols, np.int64)
             self.derived_slot[e] = {d: len(cols) + j for j, d in enumerate(spec.derived)}
             width = max(width, len(cols) + len(spec.derived))
+        if structured_obs:
+            # Table 20 (STRUCT_REF) carries 5 raw feature columns (OWNER_TABLE/OWNER_ROW resolve into rel[0]).
+            self.slot_cols[Ent.STRUCT_REF] = np.array(
+                [int(StructRefCol.ROLE), int(StructRefCol.VOCAB_ID), int(StructRefCol.UPGRADE_LEVEL),
+                 int(StructRefCol.ENCHANT_ID), int(StructRefCol.COUNT)],
+                np.int64,
+            )
+            self.derived_slot[Ent.STRUCT_REF] = {}
+            width = max(width, len(self.slot_cols[Ent.STRUCT_REF]))
         self.width = width
         # FORECAST adds no slot width: Sample.raw and history_width stay the same (contract 3.2)
-        assert not forecast or len(self.slot_cols[Ent.FORECAST]) == 13 <= max(
+        assert not forecast or len(self.slot_cols[Ent.FORECAST]) == (16 if structured_obs else 13) <= max(
             len(self.slot_cols[e]) + len(self.derived_slot[e]) for e in Ent if e != Ent.FORECAST)
         # calc adds no slot width either (contract 3.2): 10 / 4 / 11 slot columns
         assert not calc or tuple(len(self.slot_cols[e]) for e in CALC_ENTS) == (10, 4, 11) and max(
@@ -695,21 +718,35 @@ class TokenizerConfig:
     acting, plus the removal teach term in the loss) | "free" (the removal prompt offers every row the host offers and
     the commit / cycle masks leave; the term continues, fading). "teach" and "free" need ``cycle_ban`` and
     ``removal_rule`` (the rule is the teacher)."""
+    mask_dominated_potion_discard: bool = False
+    """Mask strictly-dominated DISCARD_POTION actions via CycleBan slots (needs ``cycle_ban``)."""
+    mask_reward_relic_before_card: bool = False
+    """Mask Kind.REWARD card-reward actions while a card-add-hook relic is unclaimed (needs ``cycle_ban``)."""
     known_draw_positions: bool = False
     """Opt-in flag matching ``ResetFlag.KNOWN_DRAW_POSITIONS`` (bit 11): when True, requests explicit 0-based
     ``CardCol.POS`` for publicly known top/bottom draw-pile positions (count = 1), keeping unknown/unordered cards
     merged at ``pos = -1``. Default False preserves identical observation semantics for existing checkpoints with
     zero tensor-shape change."""
+    structured_obs: bool = False
+    """Opt-in Structured Obs (AoE per-target var binding, FORECAST CAND/MOVE_ORD/SHOWN_ORD, Table 20 STRUCT_REF).
+
+    Auto-enables ``ResetFlag.STRUCTURED_REFS`` (1 << 12) when True; leaves ``reset_flags`` unchanged when False.
+    Needs ``pool_children``."""
 
     def __post_init__(self) -> None:
         assert self.removal_rule == bool(self.removal_ratings), "tokenizer.removal_rule iff tokenizer.removal_ratings"
         assert self.cycle_ban or not self.removal_rule, "removal_rule uses the cycle-ban mask"
+        assert self.cycle_ban or not self.mask_dominated_potion_discard, \
+            "mask_dominated_potion_discard uses the cycle-ban mask"
+        assert self.cycle_ban or not self.mask_reward_relic_before_card, \
+            "mask_reward_relic_before_card uses the cycle-ban mask"
         assert self.rules_mode in ("mask", "teach", "free"), f"tokenizer.rules_mode {self.rules_mode!r}"
         assert self.rules_mode == "mask" or (self.cycle_ban and self.removal_rule),             "tokenizer.rules_mode teach / free needs cycle_ban and removal_rule"
         assert self.map_tokens in ("frame", "no_combat"), \
             f"tokenizer.map_tokens {self.map_tokens!r}: 'frame' or 'no_combat' (notes/inputs2/v2a.md 1)"
         assert not self.route_summary or (self.calc and self.pool_children and self.map_tokens == "no_combat"), \
             "tokenizer.route_summary needs calc, pool_children and map_tokens = 'no_combat'"
+        assert not self.structured_obs or self.pool_children, "tokenizer.structured_obs needs pool_children"
 
     def bucket(self, n_tokens: int) -> int:
         for e in self.token_buckets:
@@ -729,13 +766,15 @@ class Sample:
     * ``cond`` (6,) int16 - ascension, n_seats, character vocab id of seats 0..3 (0 = no seat).
     """
 
-    __slots__ = ("types", "raw", "rel", "edges", "cond", "counts", "history")
+    __slots__ = ("types", "raw", "rel", "edges", "cond", "counts", "history", "ban_cards")
 
     def __init__(self, types: NDArray[np.int8], raw: NDArray[np.int16], rel: NDArray[np.int16],
                  edges: NDArray[np.int16], cond: NDArray[np.int16], counts: tuple[int, int, int, int],
-                 history: NDArray[np.int16] | None = None) -> None:
+                 history: NDArray[np.int16] | None = None,
+                 ban_cards: NDArray[np.int16] | None = None) -> None:
         self.types, self.raw, self.rel, self.edges, self.cond, self.counts = types, raw, rel, edges, cond, counts
         self.history = np.zeros(history_width(raw.shape[1]), np.int16) if history is None else history
+        self.ban_cards = ban_cards
 
     @property
     def n_tokens(self) -> int:
@@ -747,7 +786,8 @@ class Sample:
 
     @property
     def nbytes(self) -> int:
-        return sum(a.nbytes for a in (self.types, self.raw, self.rel, self.edges, self.cond, self.history))
+        base = sum(a.nbytes for a in (self.types, self.raw, self.rel, self.edges, self.cond, self.history))
+        return base + (0 if self.ban_cards is None else self.ban_cards.nbytes)
 
     def __repr__(self) -> str:
         t, k, v, a = self.counts
@@ -763,15 +803,18 @@ class SampleBlock(Sequence[Sample]):
     open segment; :mod:`spire.ipc` ships the block arrays without re-concatenating them.
     """
 
-    __slots__ = ("types", "raw", "rel", "edges", "cond", "counts", "row0", "edge0", "_rows", "_edges", "_cl", "history")
+    __slots__ = ("types", "raw", "rel", "edges", "cond", "counts", "row0", "edge0", "_rows", "_edges", "_cl",
+                 "history", "ban_cards")
 
     def __init__(self, types: NDArray[np.int8], raw: NDArray[np.int16], rel: NDArray[np.int16],
                  edges: NDArray[np.int16], cond: NDArray[np.int16], counts: NDArray[np.integer],
-                 history: NDArray[np.int16] | None = None) -> None:
+                 history: NDArray[np.int16] | None = None,
+                 ban_cards: NDArray[np.int16] | None = None) -> None:
         self.types, self.raw, self.rel, self.edges, self.cond = types, raw, rel, edges, cond
         self.counts = np.asarray(counts).reshape(-1, 4)
         self.history = (np.zeros((len(self.counts), history_width(raw.shape[1])), np.int16)
                         if history is None else history)
+        self.ban_cards = ban_cards
         n_rows = self.counts.sum(1, dtype=np.int64)
         self.row0 = np.zeros(len(n_rows) + 1, np.int64)
         np.cumsum(n_rows, out=self.row0[1:])
@@ -813,6 +856,9 @@ class SampleBlock(Sequence[Sample]):
                       np.stack(cond), counts)
         blk.set_edge_counts(list(map(len, ed)) if edge_counts is None else edge_counts)
         blk.history = np.stack([s.history for s in samples])
+        if any(s.ban_cards is not None for s in samples):
+            z = np.zeros(MAX_RANDOM_BAN_CARDS, np.int16)
+            blk.ban_cards = np.stack([z if s.ban_cards is None else s.ban_cards for s in samples])
         return blk
 
     @classmethod
@@ -821,11 +867,19 @@ class SampleBlock(Sequence[Sample]):
         its segments back to back, for :meth:`Tokenizer.collate_block_into`)."""
         if not blocks:
             raise ValueError("empty block list")
+        has_ban = any(b.ban_cards is not None for b in blocks)
+        ban_cards = (
+            np.concatenate([
+                b.ban_cards if b.ban_cards is not None else np.zeros((len(b), MAX_RANDOM_BAN_CARDS), np.int16)
+                for b in blocks
+            ])
+            if has_ban else None
+        )
         blk = cls(np.concatenate([b.types for b in blocks]), np.concatenate([b.raw for b in blocks]),
                   np.concatenate([b.rel for b in blocks]), np.concatenate([b.edges for b in blocks]),
                   np.concatenate([b.cond.reshape(-1, b.cond.shape[-1]) for b in blocks]),
                   np.concatenate([b.counts for b in blocks]).astype(np.int64),
-                  np.concatenate([b.history for b in blocks]))
+                  np.concatenate([b.history for b in blocks]), ban_cards)
         blk.set_edge_counts(np.concatenate([np.diff(b.edge0) for b in blocks]))
         return blk
 
@@ -842,7 +896,8 @@ class SampleBlock(Sequence[Sample]):
         r, e, c = self._rows, self._edges, self._cl[i]
         a, b = r[i], r[i + 1]
         return Sample(self.types[a:b], self.raw[a:b], self.rel[a:b], self.edges[e[i]:e[i + 1]], self.cond[i],
-                      (c[0], c[1], c[2], c[3]), self.history[i])
+                      (c[0], c[1], c[2], c[3]), self.history[i],
+                      None if self.ban_cards is None else self.ban_cards[i])
 
     def __getitem__(self, i: Any) -> Any:
         if isinstance(i, slice):
@@ -905,8 +960,12 @@ _TURN, _FOE, _ROUTE = TURN_TABLE, FOE_TABLE, ROUTE_TABLE  # 17, 18, 19: calc tra
 _N_TAB_ALL = ROUTE_TABLE + 1  # 20: v1 + FORECAST + calc (the batch encoder's table count with calc)
 _AHEAD = _N_TAB_ALL  # 20: the AHEAD row, one more "table" of the batch encoder (1 row per frame, AHEAD_SLOTS columns)
 _N_TAB_AH = _AHEAD + 1
+_SREF = _N_TAB_AH  # 21: internal batch-encoder slot for wire Table 20 (STRUCT_REF, 7 cols)
+_N_TAB_SR = _SREF + 1
+_NCOLS_A22 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS), np.int64)
 _NCOLS_A21 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS), np.int64)
 _NCOLS_A20 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS), np.int64)
+_SR_OT, _SR_OR = int(StructRefCol.OWNER_TABLE), int(StructRefCol.OWNER_ROW)
 _TU_OWNER, _FO_OWNER, _RO_OWNER = int(TurnCol.OWNER_ROW), int(FoeCol.OWNER_ROW), int(RouteCol.OWNER_ROW)
 _G_IN_COMBAT, _KIND_MAP, _H_STEP = int(G.IN_COMBAT), int(Kind.MAP), int(H.STEP_ID)
 _MN_PT, _MN_FLAGS = int(MapNodeCol.POINT_TYPE), int(MapNodeCol.FLAGS)
@@ -933,7 +992,7 @@ _TAB_ENT = {_SEATS: Ent.SEAT, _CARDS: Ent.CARD, _CREATURES: Ent.CREATURE, _RELIC
             _POTIONS: Ent.POTION, _ORBS: Ent.ORB, _ARROWS: Ent.ARROW, _NODES: Ent.MAP_NODE, _OPTIONS: Ent.OPTION,
             _CELLS: Ent.CELL, _POWERS: Ent.POWER, _INTENTS: Ent.INTENT, _REFS: Ent.REF, _VARS: Ent.VAR,
             _ACTIONS: Ent.ACTION, _FORECAST: Ent.FORECAST, _TURN: Ent.TURN, _FOE: Ent.FOE, _ROUTE: Ent.ROUTE,
-            _AHEAD: Ent.AHEAD}
+            _AHEAD: Ent.AHEAD, _SREF: Ent.STRUCT_REF}
 _ENT_OF_TAB = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS, _VARS, _ACTIONS))
 # forecast (pooled only): GLOBAL DECISION | tok tables | POWERS INTENTS REFS FORECAST | VARS | ACTIONS
 _BT_TABS_FC = _BT_TABS + (_FORECAST,)
@@ -950,6 +1009,11 @@ _BT_TABS_AH = _BT_TABS_CC + (_AHEAD,)
 _SEG_TABS_AH = _BT_TABS_AH + (_VARS, _ACTIONS)
 _ENT_OF_TAB_AH = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS_AH, _VARS, _ACTIONS))
 _BT_TABS_AH_A, _SEG_TABS_AH_A = np.array(_BT_TABS_AH, np.int64), np.array(_SEG_TABS_AH, np.int64)
+# structured_obs (pooled only): ... | POWERS INTENTS REFS FORECAST TURN FOE ROUTE AHEAD SREF | VARS | ACTIONS
+_BT_TABS_SR = _BT_TABS_AH + (_SREF,)
+_SEG_TABS_SR = _BT_TABS_SR + (_VARS, _ACTIONS)
+_ENT_OF_TAB_SR = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS_SR, _VARS, _ACTIONS))
+_BT_TABS_SR_A, _SEG_TABS_SR_A = np.array(_BT_TABS_SR, np.int64), np.array(_SEG_TABS_SR, np.int64)
 
 
 def _seg_arrays(seg_tabs: tuple[int, ...], pooled: bool, n_tab: int = N_TABLES) -> tuple[NDArray[np.int8], I64]:
@@ -965,6 +1029,7 @@ _SEG_ENT_TOKENS, _SEG_OF_TAB_TOKENS = _seg_arrays(_SEG_TABS_TOKENS, False)
 _SEG_ENT_FC, _SEG_OF_TAB_FC = _seg_arrays(_SEG_TABS_FC, True, N_TABLES_FORECAST)
 _SEG_ENT_CC, _SEG_OF_TAB_CC = _seg_arrays(_SEG_TABS_CC, True, _N_TAB_ALL)
 _SEG_ENT_AH, _SEG_OF_TAB_AH = _seg_arrays(_SEG_TABS_AH, True, _N_TAB_AH)
+_SEG_ENT_SR, _SEG_OF_TAB_SR = _seg_arrays(_SEG_TABS_SR, True, _N_TAB_SR)
 
 # table columns read by the derived slots / relations of each entity type (besides its slot columns)
 _EXTRA: Mapping[Ent, tuple[int, ...]] = {
@@ -981,8 +1046,9 @@ _EXTRA: Mapping[Ent, tuple[int, ...]] = {
     Ent.TURN: (_TU_OWNER,),
     Ent.FOE: (_FO_OWNER,),
     Ent.ROUTE: (_RO_OWNER,),
+    Ent.STRUCT_REF: (_SR_OT, _SR_OR),
     Ent.REF: (_RF_CAT, _RF_VOC, _RF_OT, _RF_OR, _RF_ET, _RF_ER),
-    Ent.VAR: (_V_OWNER_T, _V_OWNER_R),
+    Ent.VAR: (_V_OWNER_T, _V_OWNER_R, _V_TGT),
     Ent.ACTION: (_A_SRC_T, _A_SRC_R, _A_TGT, _A_SEAT),
 }
 
@@ -1020,6 +1086,11 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
             parts.append(np.array([tid, a.shape[0], CALC_N_COLS[k], off + DIR_STRIDE * WORD, f.cc_hash[k]], np.int32))
             parts.append(a.ravel())
             off += DIR_STRIDE * WORD + a.size * WORD
+    sr = f.struct_refs
+    if sr is not None:
+        parts.append(np.array([STRUCT_REF_TABLE, sr.shape[0], STRUCT_REF_N_COLS, off + DIR_STRIDE * WORD, f.sr_hash], np.int32))
+        parts.append(sr.ravel())
+        off += DIR_STRIDE * WORD + sr.size * WORD
     hd = f.hdraw
     if hd is not None:  # the HDRAW trailer closes the chain (never read by the tokenizer: notes/critic/contract.md 1.2)
         parts.append(np.array([HDRAW_TABLE, hd.shape[0], HDRAW_N_COLS, off + DIR_STRIDE * WORD, f.hd_hash], np.int32))
@@ -1028,7 +1099,7 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
     return np.concatenate(parts).astype("<i4").tobytes()
 
 
-_NATIVE_VERSION = 6
+_NATIVE_VERSION = 7
 
 
 def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
@@ -1062,9 +1133,9 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
         _DIR_W0, _GLOB_W0, DIR_STRIDE,
         int(Ent.GLOBAL), int(Ent.DECISION),
         len(L.creature_off), len(L.opt_key_off), len(L.ref_off),
-        *N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS,
-        *_SEG_TABS_AH,
-        *(int(_TAB_ENT[t]) for t in _SEG_TABS_AH),
+        *N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS,
+        *_SEG_TABS_SR,
+        *(int(_TAB_ENT[t]) for t in _SEG_TABS_SR),
         int(tok.config.mend_target), int(tok.config.coop_features),
         d[Ent.OPTION]["vote_count"] if tok.config.coop_features else -1,
         int(G.SEAT_SCREEN0), int(G.SEAT_STATUS0), int(SeatCol.SEAT), int(OptionCol.FLAGS),
@@ -1079,6 +1150,8 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
         # version 6 (notes/critic/contract.md 1.2-1.3): the frames carry the HDRAW trailer iff allow_hidden (checked
         # in the chain, never read); encode_fill writes card_base
         int(tok.allow_hidden), HDRAW_TABLE, HDRAW_N_COLS,
+        # version 7 (STRUCTURED_OBS_CONTRACT.md): opt-in AoE rel1 binding + Table 20 STRUCT_REF kids (slot _SREF)
+        int(tok.config.structured_obs), _SREF, STRUCT_REF_TABLE, STRUCT_REF_N_COLS, STRUCT_REF_MAX_ROWS, _SR_OT, _SR_OR,
     ]
     vals[0] = len(vals)
     if _native is not None and (len(vals) != _native.N_PARAMS or _native.VERSION != _NATIVE_VERSION):
@@ -1175,7 +1248,7 @@ class EncodedBatch:
     """
 
     __slots__ = ("types", "raw", "rel", "edges", "cond", "counts", "row0", "edge0", "order", "words", "act0", "history",
-                 "card_base")
+                 "card_base", "ban_cards")
 
     def __init__(self, types: NDArray[np.int8], raw: NDArray[np.int16], rel: NDArray[np.int16],
                  edges: NDArray[np.int16], cond: NDArray[np.int16], counts: I64, row0: I64, edge0: I64,
@@ -1184,6 +1257,12 @@ class EncodedBatch:
         self.counts, self.row0, self.edge0, self.order, self.words, self.act0 = counts, row0, edge0, order, words, act0
         self.card_base = card_base
         self.history = np.zeros((len(counts), history_width(raw.shape[1])), np.int16)
+        self.ban_cards: NDArray[np.int16] | None = None
+
+    def ensure_ban_cards(self) -> NDArray[np.int16]:
+        if self.ban_cards is None:
+            self.ban_cards = np.zeros((len(self.counts), MAX_RANDOM_BAN_CARDS), np.int16)
+        return self.ban_cards
 
     def __len__(self) -> int:
         return self.cond.shape[0]
@@ -1196,20 +1275,24 @@ class EncodedBatch:
         a, b = int(self.row0[i]), int(self.row0[i + 1])
         e0, e1 = int(self.edge0[i]), int(self.edge0[i + 1])
         c = self.counts[i].tolist()
+        bc_i = None if self.ban_cards is None or not bool(self.ban_cards[i].any()) else self.ban_cards[i]
         return Sample(self.types[a:b], self.raw[a:b], self.rel[a:b], self.edges[e0:e1], self.cond[i],
-                      (c[0], c[1], c[2], c[3]), self.history[i])
+                      (c[0], c[1], c[2], c[3]), self.history[i], bc_i)
 
     def samples(self, copy: bool = False) -> list[Sample]:
         """Per-frame :class:`Sample` records: views into the batch arrays, or (``copy=True``) owned
         copies that do not keep the whole batch alive."""
         r, e, cl = self.row0.tolist(), self.edge0.tolist(), self.counts.tolist()
-        ty, raw, rel, ed, cond = self.types, self.raw, self.rel, self.edges, self.cond
+        ty, raw, rel, ed, cond, bc = self.types, self.raw, self.rel, self.edges, self.cond, self.ban_cards
+        bc_any = None if bc is None else (bc != 0).any(1).tolist()
         if copy:
             return [Sample(ty[r[i]:r[i + 1]].copy(), raw[r[i]:r[i + 1]].copy(), rel[r[i]:r[i + 1]].copy(),
-                           ed[e[i]:e[i + 1]].copy(), cond[i].copy(), (c[0], c[1], c[2], c[3]), self.history[i].copy())
+                           ed[e[i]:e[i + 1]].copy(), cond[i].copy(), (c[0], c[1], c[2], c[3]), self.history[i].copy(),
+                           bc[i].copy() if bc_any is not None and bc_any[i] else None)
                     for i, c in enumerate(cl)]
         return [Sample(ty[r[i]:r[i + 1]], raw[r[i]:r[i + 1]], rel[r[i]:r[i + 1]], ed[e[i]:e[i + 1]], cond[i],
-                       (c[0], c[1], c[2], c[3]), self.history[i])
+                       (c[0], c[1], c[2], c[3]), self.history[i],
+                       bc[i] if bc_any is not None and bc_any[i] else None)
                 for i, c in enumerate(cl)]
 
     def action_column(self, col: int, rows: NDArray[np.integer], lo: int = 0) -> I32:
@@ -1236,10 +1319,10 @@ class Tokenizer:
                                      coop_features=config.coop_features, mend_target=config.mend_target,
                                      forecast=config.forecast, calc=config.calc,
                                      route_summary=config.route_summary, second_boss_table=config.second_boss_table,
-                                     rules_mode=config.rules_mode)
-        # tables the batch encoder reads (with calc all 20: FORECAST has 0 rows when off; the AHEAD row is the 21st)
-        self._n_tab = (_N_TAB_AH if config.route_summary else _N_TAB_ALL if config.calc else
-                       N_TABLES_FORECAST if config.forecast else N_TABLES)
+                                     rules_mode=config.rules_mode, structured_obs=config.structured_obs)
+        # tables the batch encoder reads (with structured_obs all 22: unused intermediate slots have 0 rows)
+        self._n_tab = (_N_TAB_SR if config.structured_obs else _N_TAB_AH if config.route_summary else
+                       _N_TAB_ALL if config.calc else N_TABLES_FORECAST if config.forecast else N_TABLES)
         self._drop = config.map_tokens == "no_combat"  # the DROP rule (notes/inputs2/contract.md 1)
         # vocab ids of the six room types of AHEAD slots 1-6 (unused, 0, without the route summary)
         self._pt_ids = (tuple(vocab.id("enum:MapPointType", n) for n in AHEAD_TYPES) if config.route_summary
@@ -1334,8 +1417,19 @@ class Tokenizer:
         lens >>= 2
         W = np.frombuffer(b"".join(parts), "<i4")  # one copy of every frame, in order
         fb = np.cumsum(lens) - lens
-        # strict: a frame carries the FORECAST trailer iff the tokenizer encodes it (contract 3.2)
-        assert (W[fb + _H_NTAB] == self._n_hdr).all(),             f"frames with N_TABLES {np.unique(W[fb + _H_NTAB]).tolist()} for tokenizer.forecast={self.config.forecast} calc={self.config.calc} allow_hidden={self._allow_hidden}"
+        # strict: a frame carries the FORECAST/calc/HDRAW trailers iff enabled; with structured_obs, Table 20 is
+        # accepted when present (N_TABLES == _n_hdr + 1) and treated as 0 rows when absent (N_TABLES == _n_hdr).
+        ntabs = W[fb + _H_NTAB]
+        if self.config.structured_obs:
+            assert ((ntabs == self._n_hdr) | (ntabs == self._n_hdr + 1)).all(), (
+                f"frames with N_TABLES {np.unique(ntabs).tolist()} for tokenizer.forecast={self.config.forecast} "
+                f"calc={self.config.calc} allow_hidden={self._allow_hidden} structured_obs=True"
+            )
+        else:
+            assert (ntabs == self._n_hdr).all(), (
+                f"frames with N_TABLES {np.unique(ntabs).tolist()} for tokenizer.forecast={self.config.forecast} "
+                f"calc={self.config.calc} allow_hidden={self._allow_hidden}"
+            )
         if self._nat is not None:
             return self._encode_native(W, fb, lens, sort)
         if not sort:
@@ -1405,7 +1499,32 @@ class Tokenizer:
         C = D[:, :, 1].astype(np.int64)  # rows per table
         A = fb[:, None] + (D[:, :, 3] >> 2)  # absolute word of each table's row 0
         ncols = _NCOLS_A
-        if self.config.calc:  # the trailer chain at X0: [FORECAST] TURN FOE ROUTE become tables 16-19
+        if self.config.structured_obs:
+            x = fb + _DATA_W0 + (C * _NCOLS_A).sum(1)
+            CX = np.zeros((B, 4), np.int64)
+            AX = np.repeat(fb[:, None], 4, 1)
+            want = ((_FORECAST,) if self.config.forecast else ()) + (CALC_TABLES if self.config.calc else ())
+            for tid in want:
+                DX = W[x[:, None] + np.arange(DIR_STRIDE)]
+                k = tid - _FORECAST
+                assert (DX[:, 0] == tid).all() and (DX[:, 2] == _NCOLS_A20[tid]).all()
+                CX[:, k] = DX[:, 1]
+                AX[:, k] = fb + (DX[:, 3] >> 2)
+                x = AX[:, k] + CX[:, k] * _NCOLS_A20[tid]
+            CS = np.zeros((B, 1), np.int64)
+            AS = fb[:, None].copy()
+            has_sr = W[fb + _H_NTAB] == self._n_hdr + 1
+            if has_sr.any():
+                xs = x[has_sr]
+                DS = W[xs[:, None] + np.arange(DIR_STRIDE)]
+                assert (DS[:, 0] == STRUCT_REF_TABLE).all() and (DS[:, 2] == STRUCT_REF_N_COLS).all()
+                assert (DS[:, 1] >= 0).all() and (DS[:, 1] <= STRUCT_REF_MAX_ROWS).all()
+                CS[has_sr, 0] = DS[:, 1]
+                AS[has_sr, 0] = fb[has_sr] + (DS[:, 3] >> 2)
+            C = np.concatenate([C, CX], 1)
+            A = np.concatenate([A, AX], 1)
+            ncols = _NCOLS_A20
+        elif self.config.calc:  # the trailer chain at X0: [FORECAST] TURN FOE ROUTE become tables 16-19
             x = fb + _DATA_W0 + (C * _NCOLS_A).sum(1)
             CX = np.zeros((B, 4), np.int64)
             AX = np.repeat(fb[:, None], 4, 1)
@@ -1446,6 +1565,15 @@ class Tokenizer:
             A = np.concatenate([A, (W.shape[0] + AHEAD_SLOTS * ar_b)[:, None]], 1)
             W = np.concatenate([W, AH.ravel()])
             ncols = _NCOLS_A21
+        elif self.config.structured_obs:
+            # Pad absent AHEAD slot (table 20) with 0 rows so _SREF always lives at slot 21.
+            C = np.concatenate([C, np.zeros((B, 1), np.int64)], 1)
+            A = np.concatenate([A, fb[:, None]], 1)
+            ncols = _NCOLS_A21
+        if self.config.structured_obs:
+            C = np.concatenate([C, CS], 1)
+            A = np.concatenate([A, AS], 1)
+            ncols = _NCOLS_A22
 
         # ---- every table row of every frame, table-major then frame (one pass for all tables)
         L_run = C.T.ravel()
@@ -1492,7 +1620,10 @@ class Tokenizer:
         if pooled:
             seg_tabs = _SEG_TABS_POOLED_A
             seg_ent, seg_of_tab = _SEG_ENT_POOLED, _SEG_OF_TAB_POOLED
-            if self.config.route_summary:
+            if self.config.structured_obs:
+                seg_tabs, bt_tabs, ent_of_tab = _SEG_TABS_SR_A, _BT_TABS_SR_A, _ENT_OF_TAB_SR
+                seg_ent, seg_of_tab = _SEG_ENT_SR, _SEG_OF_TAB_SR
+            elif self.config.route_summary:
                 seg_tabs, bt_tabs, ent_of_tab = _SEG_TABS_AH_A, _BT_TABS_AH_A, _ENT_OF_TAB_AH
                 seg_ent, seg_of_tab = _SEG_ENT_AH, _SEG_OF_TAB_AH
             elif self.config.calc:
@@ -1637,6 +1768,14 @@ class Tokenizer:
                 rel[r, 0] = bt[f, _NODES] + Y[:, ex[_RO_OWNER]]
             elif t == _AHEAD:
                 rel[r, 0] = 0  # the sample's GLOBAL token
+            elif t == _SREF:
+                ot, orow = Y[:, ex[_SR_OT]], Y[:, ex[_SR_OR]]
+                ok_t = (ot >= 0) & (ot < N_TABLES)
+                ot_c = np.clip(ot, 0, N_TABLES - 1)
+                b_own = bt_flat[f * NT + ot_c]
+                n_own = C[f, ot_c]
+                ok = ok_t & (b_own >= 0) & (orow >= 0) & (orow < n_own)
+                rel[r, 0] = np.where(ok, b_own + orow, -1)
             elif t == _REFS:
                 Y[:, self._d_ref] = _resolve(L.ref_off, L.ref_rows, Y[:, ex[_RF_CAT]], Y[:, ex[_RF_VOC]])
                 rel[r, 0] = ref(f, Y[:, ex[_RF_OT]], Y[:, ex[_RF_OR]])
@@ -1655,6 +1794,10 @@ class Tokenizer:
                     r = row0[f] + np.where(tok_var, SS[f, _SEG_VT] + e_tok, SS[f, _SEG_VG] + loc - e_tok)
                     dst = np.where(tok_var, own, dst)
                 rel[r, 0] = dst
+                if self.config.structured_obs and tok_var is None:
+                    vt = Y[:, ex[_V_TGT]]
+                    aoe = (var_act < 0) & (Y[:, ex[_V_OWNER_T]] == _CARDS) & (vt >= 0) & (vt < C[f, _CREATURES])
+                    rel[r, 1] = np.where(aoe, bt_cre[f] + vt, -1)
             elif t == _ACTIONS:
                 rel[r, 0] = ref(f, Y[:, ex[_A_SRC_T]], Y[:, ex[_A_SRC_R]])
                 tg = Y[:, ex[_A_TGT]]
@@ -1803,6 +1946,12 @@ class Tokenizer:
             "cond": torch.from_numpy(cond),
             "history": torch.from_numpy(history),
         }
+        if any(s.ban_cards is not None for s in samples):
+            ban_ids = np.zeros((B, MAX_RANDOM_BAN_CARDS), np.int16)
+            for i, s in enumerate(samples):
+                if s.ban_cards is not None:
+                    ban_ids[i] = s.ban_cards
+            out["ban_card_ids"] = torch.from_numpy(ban_ids)
         if pin_memory:
             out = {k: v.pin_memory() for k, v in out.items()}
         return out
@@ -1839,6 +1988,8 @@ class Tokenizer:
              "act_mask": np.empty((B, A), np.bool_), "kid_mask": np.empty(shape.kids, np.bool_),
              "var_mask": np.empty(shape.vars, np.bool_), "cond": np.empty((B, 6), np.int64),
              "history": np.empty((B, history_width(self.width)), np.int16)}
+        if enc.ban_cards is not None:
+            o["ban_card_ids"] = np.empty((B, MAX_RANDOM_BAN_CARDS), np.int16)
         self.collate_encoded_into(enc, lo, hi, shape, o, nat=nat)
         return {k: torch.from_numpy(v) for k, v in o.items()}
 
@@ -1856,6 +2007,12 @@ class Tokenizer:
         B, T, A, Nk, Nv = shape.batch, shape.tokens, shape.actions, shape.kids, shape.vars
         o["history"][:hi - lo] = enc.history[lo:hi]
         o["history"][hi - lo:] = 0
+        if "ban_card_ids" in o:
+            if enc.ban_cards is not None:
+                o["ban_card_ids"][:hi - lo] = enc.ban_cards[lo:hi]
+            else:
+                o["ban_card_ids"][:hi - lo] = 0
+            o["ban_card_ids"][hi - lo:] = 0
         if self._native_collate:
             assert _native is not None
             _native.collate_fill(enc.types, enc.raw, enc.rel, enc.edges, enc.cond, enc.counts, enc.row0, enc.edge0,
@@ -1940,6 +2097,12 @@ class Tokenizer:
         idx = np.ascontiguousarray(idx, np.int64)
         o["history"][:len(idx)] = blk.history[idx]
         o["history"][len(idx):] = 0
+        if "ban_card_ids" in o:
+            if blk.ban_cards is not None:
+                o["ban_card_ids"][:len(idx)] = blk.ban_cards[idx]
+            else:
+                o["ban_card_ids"][:len(idx)] = 0
+            o["ban_card_ids"][len(idx):] = 0
         if _native is not None and hasattr(_native, "collate_idx") and self._native_collate:
             _native.collate_idx(blk.types, blk.raw, blk.rel, blk.edges, blk.cond, blk.counts, blk.row0, blk.edge0,
                                 idx, shape.tokens, shape.actions, shape.kids, shape.vars, o["types"], o["raw"],
@@ -1948,7 +2111,8 @@ class Tokenizer:
             return
         batch = self.collate([blk[int(i)] for i in idx], shape=shape)
         for k, v in batch.items():
-            np.copyto(o[k], v.numpy())
+            if k in o:
+                np.copyto(o[k], v.numpy())
 
     def bucket_batches(self, samples: Sequence[Sample], max_tokens: int,
                        max_batch: int | None = None) -> list[list[int]]:
@@ -2057,14 +2221,14 @@ class FeatureDecoder(nn.Module):
         x, y = xi.float(), yi.float()
         mode, scale = self.num_mode[t], self.num_scale[t]
         sx = x * scale
-        out = torch.where(mode == Mode.LIN, sx, symlog(sx))
-        out = torch.where(mode == Mode.BIT, ((xi >> self.num_arg[t]) & 1).float(), out)
-        out = torch.where(mode == Mode.EQ, (xi == self.num_arg[t]).float(), out)
+        out = torch.where(mode == int(Mode.LIN), sx, symlog(sx))
+        out = torch.where(mode == int(Mode.BIT), ((xi >> self.num_arg[t]) & 1).float(), out)
+        out = torch.where(mode == int(Mode.EQ), (xi == self.num_arg[t]).float(), out)
         missing = xi == -1
-        out = torch.where(mode == Mode.MISS, missing.float(), out)
-        out = torch.where(mode == Mode.RATIO, (x / y.clamp(min=1.0)).clamp(-2.0, 2.0), out)
-        out = torch.where(mode == Mode.SYMDIFF, symlog((x - y) * scale), out)
-        out = torch.where(mode == Mode.SYMPROD, symlog(sx * y), out)
+        out = torch.where(mode == int(Mode.MISS), missing.float(), out)
+        out = torch.where(mode == int(Mode.RATIO), (x / y.clamp(min=1.0)).clamp(-2.0, 2.0), out)
+        out = torch.where(mode == int(Mode.SYMDIFF), symlog((x - y) * scale), out)
+        out = torch.where(mode == int(Mode.SYMPROD), symlog(sx * y), out)
         out = out.masked_fill(self.num_null[t] & missing, 0.0)
         wide = out.new_zeros(out.shape[0], self.n_wide + 1).scatter_(1, self.num_wcol[t], out)
         return ids, wide[:, : self.n_wide]

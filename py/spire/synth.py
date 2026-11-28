@@ -50,6 +50,11 @@ from .schema import (
     HDRAW_MAX_ROWS,
     HDRAW_N_COLS,
     HDRAW_TABLE,
+    STRUCT_REF_MAX_ROWS,
+    STRUCT_REF_N_COLS,
+    STRUCT_REF_TABLE,
+    StructRefCol,
+    StructRefRole,
     G_ERROR_CODE,
     GLOBAL_LEN,
     GLOBAL_OFFSET,
@@ -179,6 +184,7 @@ class FrameBuilder:
         self._last_owner: dict[int, int] = {}
         self.forecast: I64 | None = None  # (n, 17) FORECAST rows: the frame gets the trailer (N_TABLES 17)
         self.calc: tuple[I64, I64, I64] | None = None  # TURN / FOE / ROUTE rows: the calc trailers (N_TABLES + 3)
+        self.struct_refs: I64 | None = None  # (n, 7) STRUCT_REF rows: Table 20 structured refs (N_TABLES + 1)
         self.hdraw: I64 | None = None  # (n, 3) HDRAW rows: the hidden trailer after the calc tables (N_TABLES + 1)
 
     def n_rows(self, t: int) -> int:
@@ -350,6 +356,15 @@ class FrameBuilder:
                 entry = np.array([tid, len(a), nc, (pos + DIR_STRIDE) * WORD, _to_i32_signed(h)], "<i4")
                 out = np.concatenate([out, entry, a.astype("<i4").ravel()])
                 pos += DIR_STRIDE + a.size
+        if self.struct_refs is not None:  # STRUCT_REF (Table 20, 7 cols, STRUCTURED_OBS_CONTRACT.md)
+            a = np.asarray(self.struct_refs, np.int64).reshape(-1, STRUCT_REF_N_COLS)
+            if len(a) > STRUCT_REF_MAX_ROWS or (a.size and (a.min() < _I32_MIN or a.max() > _I32_MAX)):
+                raise ValueError("STRUCT_REF rows exceed the cap or int32")
+            data = a.astype("<i4").tobytes()
+            h = fnv1a32(data) if (hashes or not data) else 0
+            entry = np.array([STRUCT_REF_TABLE, len(a), STRUCT_REF_N_COLS, (pos + DIR_STRIDE) * WORD, _to_i32_signed(h)], "<i4")
+            out = np.concatenate([out, entry, a.astype("<i4").ravel()])
+            pos += DIR_STRIDE + a.size
         if self.hdraw is not None:  # HDRAW closes the chain (notes/critic/contract.md 1.3)
             a = np.asarray(self.hdraw, np.int64).reshape(-1, HDRAW_N_COLS)
             if len(a) > HDRAW_MAX_ROWS or (a.size and (a.min() < _I32_MIN or a.max() > _I32_MAX)):
@@ -372,7 +387,7 @@ class FrameBuilder:
         head[H.STEP_ID] = self.step_id
         head[H.FRAME_BYTES] = out.nbytes
         head[H.N_TABLES] = ((N_TABLES if self.forecast is None else N_TABLES_FORECAST) + 3 * (self.calc is not None)
-                            + (self.hdraw is not None))
+                            + (self.struct_refs is not None) + (self.hdraw is not None))
         head[H.GLOBAL_LEN] = GLOBAL_LEN
         head[H.FLAGS] = self.flags
         head[H.RESULT] = self.result
@@ -422,10 +437,9 @@ def strip_hidden(payload: bytes | bytearray | memoryview) -> bytes:
 
 
 def keep_trailers(payload: bytes | bytearray | memoryview, *, forecast: bool, calc: bool,
-                  hidden: bool = False) -> bytes:
+                  hidden: bool = False, structured_obs: bool = False) -> bytes:
     """The frame with only the named trailers (each must be present): the v1 data, then [FORECAST], then [TURN FOE
-    ROUTE], then [HDRAW], entries re-addressed; header FRAME_BYTES / N_TABLES set. The host's frame of the same state
-    with those RESET flags is exactly this (notes/calc/contract.md 2.2, notes/critic/contract.md 1.3)."""
+    ROUTE], then [STRUCT_REF], then [HDRAW], entries re-addressed; header FRAME_BYTES / N_TABLES set."""
     f = parse_frame(payload)
     assert not f.elided, "resolve elided tables first"
     w = f.words
@@ -439,6 +453,9 @@ def keep_trailers(payload: bytes | bytearray | memoryview, *, forecast: bool, ca
     if calc:
         assert f.cc_rows is not None and f.cc_hash is not None
         trailers += [(tid, nc, f.calc_table(k), f.cc_hash[k]) for k, (tid, nc) in enumerate(zip(CALC_TABLES, CALC_N_COLS))]
+    if structured_obs:
+        assert f.struct_refs is not None
+        trailers.append((STRUCT_REF_TABLE, STRUCT_REF_N_COLS, f.struct_refs, f.sr_hash))
     if hidden:
         assert f.hdraw is not None
         trailers.append((HDRAW_TABLE, HDRAW_N_COLS, f.hdraw, f.hd_hash))
@@ -448,7 +465,7 @@ def keep_trailers(payload: bytes | bytearray | memoryview, *, forecast: bool, ca
         pos += DIR_STRIDE + a.size
     out = np.concatenate(parts).astype("<i4")
     out[H.FRAME_BYTES] = out.nbytes
-    out[H.N_TABLES] = N_TABLES + int(forecast) + 3 * int(calc) + int(hidden)
+    out[H.N_TABLES] = N_TABLES + int(forecast) + 3 * int(calc) + int(structured_obs) + int(hidden)
     return out.tobytes()
 
 
@@ -915,9 +932,45 @@ class _Draft:
             self.b.forecast = self.forecast_rows()
         if self.ctx.reset_flags & ResetFlag.CALC:
             self.b.calc = self.calc_rows()
+        if self.ctx.reset_flags & ResetFlag.STRUCTURED_REFS:
+            self.b.struct_refs = self.struct_ref_rows()
         if self.ctx.reset_flags & ResetFlag.HIDDEN:
             self.b.hdraw = self.hdraw_rows()
         return self.b
+
+    def struct_ref_rows(self) -> I64:
+        """Canonical sorted STRUCT_REF rows (Table 20, STRUCTURED_OBS_CONTRACT.md) covering all 5 roles."""
+        r, g, b = self.rng, self.g, self.b
+        rows: list[tuple[int, int, int, int, int, int, int]] = []
+        n_opt = b.n_rows(Table.OPTIONS)
+        if n_opt and r.random() < 0.6:
+            o = int(r.integers(0, n_opt))
+            if r.random() < 0.5:
+                rows.append((int(Table.OPTIONS), o, int(StructRefRole.OPTION_CARD_TYPE), g.rid(r, "enum:CardType"), 0, 0, 1))
+            else:
+                rows.append((int(Table.OPTIONS), o, int(StructRefRole.OPTION_CHARACTER), g.rid(r, "character"), 0, 0, 1))
+        n_pow = b.n_rows(Table.POWERS)
+        if n_pow and r.random() < 0.5:
+            p = int(r.integers(0, n_pow))
+            rows.append((int(Table.POWERS), p, int(StructRefRole.POWER_CARD), g.rid(r, "card"),
+                         int(r.integers(0, 3)), g.rid(r, "enchantment") if r.random() < 0.3 else 0, 1))
+        n_rel = b.n_rows(Table.RELICS)
+        if n_rel and r.random() < 0.6:
+            rl = int(r.integers(0, n_rel))
+            if r.random() < 0.4:
+                rows.append((int(Table.RELICS), rl, int(StructRefRole.RELIC_CHARACTER), g.rid(r, "character"), 0, 0, 1))
+            else:
+                seen_k: set[tuple[int, int, int]] = set()
+                for _ in range(int(r.integers(1, 4))):
+                    k = (g.rid(r, "card"), int(r.integers(0, 2)), g.rid(r, "enchantment") if r.random() < 0.2 else 0)
+                    if k not in seen_k:
+                        seen_k.add(k)
+                        rows.append((int(Table.RELICS), rl, int(StructRefRole.RELIC_STORED_CARD), k[0], k[1], k[2],
+                                     int(r.integers(1, 3))))
+        if not rows:
+            return np.zeros((0, STRUCT_REF_N_COLS), np.int64)
+        rows.sort(key=lambda x: x[:6])
+        return np.array(rows[:STRUCT_REF_MAX_ROWS], np.int64)
 
     def hdraw_rows(self) -> I64:
         """HDRAW rows (notes/critic/contract.md 1.3): every card instance of every visible seat's draw pile in a
