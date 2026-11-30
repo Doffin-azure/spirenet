@@ -173,6 +173,8 @@ public sealed class FrameWriter
         return row;
     }
 
+    public Span<int> CalcRow(int k, int row) => new Span<int>(_calc[k], row * CalcCols[k], CalcCols[k]);
+
     public int StructRefCount => _structRefRows;
 
     /// <summary>Stages one STRUCT_REF row (sorted canonically at Build time; written only when structuredRefs is true).</summary>

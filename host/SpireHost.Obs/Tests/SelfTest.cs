@@ -55,7 +55,7 @@ public static class SelfTest
         l.Vocab.UnknownLog.Clear();
         List<Case> cases = new List<Case>();
         bool quick = a.Has("quick");
-        string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "public_inputs_v2", "calc_truth2", "calc_truth3", "leak" };
+        string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "public_inputs_v2", "calc_truth2", "calc_truth3", "calc_truth4", "leak" };
         // Phase H5: the multi-seat cases are opt-in (--cases frames_mp,protocol_mp,leak_team); the default list is the H1 list.
         string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team" };
         string[] only = (a.Get("cases") ?? string.Join(",", all)).Split(',', StringSplitOptions.RemoveEmptyEntries);
@@ -151,6 +151,11 @@ public static class SelfTest
         {
             object ct3 = CalcTruth3Tests.Run(session, l, out bool ct3Ok);
             cases.Add(new Case { Name = "calc_truth3", Ok = ct3Ok, Detail = ct3 });
+        }
+        if (Want("calc_truth4"))
+        {
+            object ct4 = CalcTruth4Tests.Run(session, l, out bool ct4Ok);
+            cases.Add(new Case { Name = "calc_truth4", Ok = ct4Ok, Detail = ct4 });
         }
         if (Want("leak"))
         {

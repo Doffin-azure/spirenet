@@ -1491,7 +1491,34 @@ public sealed partial class ObsEncoder
                 }
             }
         }
-        int aoePassive = playerSide ? glassPassive + (frostCount >= 1 ? hailstormAmt : 0) : 0;
+        int eotAoeRelicPower = 0;
+        if (Options.Calc4Truth && playerSide)
+        {
+            int turnNum = pcs.TurnNumber;
+            int curHandCount = pcs.Hand.Cards.Count;
+            IReadOnlyList<RelicModel> pRelics = player.Relics;
+            for (int ri = 0; ri < pRelics.Count; ri++)
+            {
+                RelicModel rel = pRelics[ri];
+                if (rel is StoneCalendar sc && turnNum == sc.DynamicVars["DamageTurn"].IntValue)
+                {
+                    eotAoeRelicPower += Math.Max(0, sc.DynamicVars.Damage.IntValue);
+                }
+                else if (rel is ScreamingFlagon sf && curHandCount == 0)
+                {
+                    eotAoeRelicPower += Math.Max(0, sf.DynamicVars.Damage.IntValue);
+                }
+            }
+            IReadOnlyList<PowerModel> pPowers = player.Creature.Powers;
+            for (int pi = 0; pi < pPowers.Count; pi++)
+            {
+                if (pPowers[pi] is TheBombPower bomb && bomb.Amount == 1)
+                {
+                    eotAoeRelicPower += Math.Max(0, bomb.DynamicVars.Damage.IntValue);
+                }
+            }
+        }
+        int aoePassive = playerSide ? glassPassive + (frostCount >= 1 ? hailstormAmt : 0) + eotAoeRelicPower : 0;
         if (Options.CalcClassTruthMisc && playerSide && consumingShadowAmt > 0 && nSeatOrbs > 0)
         {
             // ConsumingShadowPower.AfterSideTurnEnd evokes the last min(amount, count) orbs AFTER BeforeTurnEnd passives.
@@ -2436,13 +2463,14 @@ public sealed partial class ObsEncoder
             foeHpSpan[f] = ehp;
             foeBlockSpan[f] = Math.Max(0, eblk);
             int orbEndFoe = guarOrbEndDmg + (playerSide ? csDarkPerFoe[f] : 0);
-            bool orbKills = playerSide && (Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc) && orbEndFoe > 0
-                && _w.Get(T.Creatures, e, CreatureC.Hittable) == 1 && ehp >= 0 && !guarded[f]
+            bool foeNotEotGuarded = !guarded[f] && !(Options.Calc4Truth && foeSteamEruption[f] > 0);
+            bool orbKills = playerSide && (Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc || Options.Calc4Truth) && orbEndFoe > 0
+                && _w.Get(T.Creatures, e, CreatureC.Hittable) == 1 && ehp >= 0 && foeNotEotGuarded
                 && orbEndFoe >= ehp + Math.Max(0, eblk);
             int poison = skipEnemyTurn ? 0 : Math.Max(0, _w.Get(T.Creatures, e, CreatureC.PoisonNextTurn));
             bool purePoisonKills = playerSide && !skipEnemyTurn && (Options.PublicInputsV2 || Options.CalcSteamEruption) && ehp >= 0 && !guarded[f] && poison >= ehp;
-            bool combinedOrbPoisonKills = Options.CalcClassTruthMisc && playerSide && !skipEnemyTurn && !orbKills && !purePoisonKills
-                && orbEndFoe > 0 && poison > 0 && _w.Get(T.Creatures, e, CreatureC.Hittable) == 1 && ehp >= 0 && !guarded[f]
+            bool combinedOrbPoisonKills = (Options.CalcClassTruthMisc || Options.Calc4Truth) && playerSide && !skipEnemyTurn && !orbKills && !purePoisonKills
+                && orbEndFoe > 0 && poison > 0 && _w.Get(T.Creatures, e, CreatureC.Hittable) == 1 && ehp >= 0 && foeNotEotGuarded
                 && (ehp - Math.Max(0, orbEndFoe - Math.Max(0, eblk))) <= poison;
             bool poisonKills = purePoisonKills || combinedOrbPoisonKills;
             bool foeDeathGuarded = deathGuarded[f] || (Options.CalcSteamEruption && foeSteamEruption[f] > 0);
@@ -2471,12 +2499,41 @@ public sealed partial class ObsEncoder
                 }
             }
         }
+        // ---- SandpitPower (TheInsatiable): instant kill at AfterSideTurnStartLate(Enemy) when Amount <= 1 ----
+        Span<bool> sandpitLethalFoe = stackalloc bool[SchemaX1.FoeMaxRows];
+        sandpitLethalFoe.Clear();
+        bool sandpitLethalNow = false;
+        if (Options.Calc4Truth && playerSide && !skipEnemyTurn)
+        {
+            for (int f = 0; f < nFoe; f++)
+            {
+                if (diesToOrbAtEnd[f] || diesBeforeEnemyActsNow[f])
+                {
+                    continue;
+                }
+                int ei = _calcFoes[f] - allyCount;
+                if (ei < 0 || ei >= _cs._enemies.Count)
+                {
+                    continue;
+                }
+                IReadOnlyList<PowerModel> epws = _cs._enemies[ei].Powers;
+                for (int pi = 0; pi < epws.Count; pi++)
+                {
+                    if (epws[pi] is SandpitPower sp && ReferenceEquals(sp.Target, player.Creature) && sp.Amount <= 1)
+                    {
+                        sandpitLethalFoe[f] = true;
+                        sandpitLethalNow = true;
+                        break;
+                    }
+                }
+            }
+        }
         Span<int> incomingFrom = stackalloc int[SchemaX1.FoeMaxRows];
         incomingFrom.Clear();
-        // Guaranteed end-of-turn orb/Hailstorm (or Poison) kills on ExplosivePower enemies deal unpowered blockable death burst damage!
-        if (playerSide && (Options.UseThornsTruncCalc || Options.CalcSteamEruption || (Options.CalcBlockAndLethalGuards && Options.UsePoisonDoomPhaseFix) || Options.CalcClassTruthMisc))
+        // Guaranteed end-of-turn orb/Hailstorm/EOT-AoE (or Poison) kills on ExplosivePower enemies deal unpowered blockable death burst damage!
+        if (playerSide && (Options.UseThornsTruncCalc || Options.CalcSteamEruption || (Options.CalcBlockAndLethalGuards && Options.UsePoisonDoomPhaseFix) || Options.CalcClassTruthMisc || Options.Calc4Truth))
         {
-            bool orbExplosiveEnabled = Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc;
+            bool orbExplosiveEnabled = Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc || Options.Calc4Truth;
             bool poisonExplosiveEnabled = Options.UsePoisonDoomPhaseFix || Options.CalcSteamEruption;
             for (int f = 0; f < nFoe; f++)
             {
@@ -2512,8 +2569,8 @@ public sealed partial class ObsEncoder
             {
                 int f = _calcFoeOf[_w.Get(T.Intents, i, IntentC.OwnerRow)];
                 if (f < 0
-                    || ((Options.UsePoisonDoomPhaseFix || Options.CalcSteamEruption || Options.CalcClassTruthMisc) && diesBeforeEnemyActsNow[f])
-                    || ((Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc) && diesToOrbAtEnd[f]))
+                    || ((Options.UsePoisonDoomPhaseFix || Options.CalcSteamEruption || Options.CalcClassTruthMisc || Options.Calc4Truth) && diesBeforeEnemyActsNow[f])
+                    || ((Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc || Options.Calc4Truth) && diesToOrbAtEnd[f]))
                 {
                     continue;
                 }
@@ -2817,6 +2874,47 @@ public sealed partial class ObsEncoder
                 }
             }
         }
+        bool hasAffordableFranticEscape = false;
+        if (sandpitLethalNow)
+        {
+            lossNow = hp;
+            if (limits.MaxCards > 0)
+            {
+                for (int ci = 0; ci < nCand; ci++)
+                {
+                    ref CalcCard cc = ref _calcCards[ci];
+                    if (cc.Model is not FranticEscape)
+                    {
+                        continue;
+                    }
+                    int feEffC = cc.Cost;
+                    int feEffS = cc.Star;
+                    if (cc.FreeMask != 0)
+                    {
+                        if ((cc.FreeMask & FreeBitAnyBoth) != 0 && limits.FreeAnyBoth > 0)
+                        {
+                            feEffC = 0;
+                            feEffS = 0;
+                        }
+                        else if (((cc.FreeMask & FreeBitAnyEng) != 0 && limits.FreeAnyEng > 0)
+                            || ((cc.FreeMask & FreeBitEthereal) != 0 && limits.FreeEth > 0))
+                        {
+                            feEffC = 0;
+                        }
+                    }
+                    if (feEffC <= energy && feEffS <= stars)
+                    {
+                        hasAffordableFranticEscape = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasAffordableFranticEscape && !emitFoe)
+            {
+                lossMin = hp;
+            }
+        }
+        int turnRowIdx = _w.CalcCount(FrameWriter.CalcTurn);
         Span<int> tr = _w.AddCalcRow(FrameWriter.CalcTurn);
         tr[TurnC.OwnerRow] = p;
         tr[TurnC.Hp] = hp;
@@ -2850,6 +2948,7 @@ public sealed partial class ObsEncoder
         if (Options.PublicInputsV2)
         {
             _calcFoePhaseFlagsValid = true;
+            _calcFoeGuardedValid = true;
         }
         int mementoMoriTargetRow = -1;
         if (Options.CalcClassTruthMisc && nHittable > 0)
@@ -2932,6 +3031,7 @@ public sealed partial class ObsEncoder
             _calcShivInky!._owner = player;
             _calcShivUpgInky!._owner = player;
         }
+        bool allSandpitKillableBeforeAct = true;
         try
         {
             for (int f = 0; f < nFoe; f++)
@@ -2980,7 +3080,12 @@ public sealed partial class ObsEncoder
                 }
                 bool foeDeathGuarded = deathGuarded[f] || (Options.CalcSteamEruption && foeSteamEruption[f] > 0);
                 bool foeGuarded = guarded[f] || (Options.CalcSteamEruption && foeSteamEruption[f] > 0);
+                if (Options.PublicInputsV2 && e < _calcFoeGuarded.Length)
+                {
+                    _calcFoeGuarded[e] = foeGuarded || (Options.Calc4Truth && foeSteamEruption[f] > 0);
+                }
                 bool kill = false;
+                bool killBeforeAct = false;
                 int phaseFlags = 0;
                 int poison = skipEnemyTurn ? 0 : Math.Max(0, _w.Get(T.Creatures, e, CreatureC.PoisonNextTurn));
                 int doom = skipEnemyTurn ? 0 : doomAmt[f];
@@ -3049,11 +3154,12 @@ public sealed partial class ObsEncoder
                             }
                         }
                     }
-                    kill = hpAfterDmg <= 0 || judgementKills
-                        || (playerSide && !skipEnemyTurn && (hpAfterDmg <= poison || (doom > 0 && !foeHeals[f] && hpAfterDmg - poison <= doom)));
+                    killBeforeAct = hpAfterDmg <= 0 || judgementKills || (playerSide && !skipEnemyTurn && hpAfterDmg <= poison);
+                    kill = killBeforeAct
+                        || (playerSide && !skipEnemyTurn && doom > 0 && !foeHeals[f] && hpAfterDmg - poison <= doom);
                     if (Options.PublicInputsV2 && e < _calcFoePhaseFlags.Length)
                     {
-                        bool diesOrbNow = Options.CalcClassTruthMisc && diesToOrbAtEnd[f];
+                        bool diesOrbNow = (Options.CalcClassTruthMisc || Options.Calc4Truth) && diesToOrbAtEnd[f];
                         bool diesBeforeNowFlag = diesBeforeEnemyActsNow[f] || diesOrbNow;
                         bool anyPhase = diesBeforeNowFlag || kill || (playerSide && !skipEnemyTurn && doom > 0 && !foeHeals[f] && ehp - poison <= doom);
                         if (anyPhase)
@@ -3065,7 +3171,7 @@ public sealed partial class ObsEncoder
                             {
                                 bool diesBeforeNow = diesBeforeNowFlag;
                                 bool diesAfterNow = playerSide && !skipEnemyTurn && !diesBeforeNow && doom > 0 && !foeHeals[f] && (ehp - poison) <= doom;
-                                bool killBeforeReach = hpAfterDmg <= 0 || judgementKills || (playerSide && !skipEnemyTurn && hpAfterDmg <= poison);
+                                bool killBeforeReach = killBeforeAct;
                                 bool killAfterOnlyReach = playerSide && !skipEnemyTurn && !killBeforeReach && doom > 0 && !foeHeals[f] && (hpAfterDmg - poison) <= doom;
                                 if (diesBeforeNow)
                                 {
@@ -3099,6 +3205,7 @@ public sealed partial class ObsEncoder
                         if (canDie)
                         {
                             kill = true;
+                            killBeforeAct = directJudgementKills;
                             if (Options.PublicInputsV2 && e < _calcFoePhaseFlags.Length)
                             {
                                 if (directJudgementKills)
@@ -3118,6 +3225,19 @@ public sealed partial class ObsEncoder
                         }
                     }
                 }
+                if (sandpitLethalFoe[f])
+                {
+                    bool spKillable = killBeforeAct;
+                    if (spKillable)
+                    {
+                        int ei = e - allyCount;
+                        spKillable = ei >= 0 && ei < _cs._enemies.Count && Hook.ShouldDie(_run, _cs, _cs._enemies[ei], out _);
+                    }
+                    if (!spKillable)
+                    {
+                        allSandpitKillableBeforeAct = false;
+                    }
+                }
                 Span<int> fr = _w.AddCalcRow(FrameWriter.CalcFoe);
                 fr[FoeC.OwnerRow] = e;
                 fr[FoeC.ToKill] = toKill;
@@ -3126,6 +3246,12 @@ public sealed partial class ObsEncoder
                 fr[FoeC.Flags] = (kill ? FoeFlag.Kill : 0) | (foeGuarded ? FoeFlag.Guarded : 0)
                     | (ehp < 0 ? FoeFlag.HpHidden : 0) | (capped ? FoeFlag.Capped : 0) | (hittable ? 0 : FoeFlag.Unhittable);
                 Stats.CalcFoeRows++;
+            }
+            if (sandpitLethalNow && !hasAffordableFranticEscape && !allSandpitKillableBeforeAct)
+            {
+                Span<int> trPatch = _w.CalcRow(FrameWriter.CalcTurn, turnRowIdx);
+                trPatch[TurnC.HpLossMin] = hp;
+                trPatch[TurnC.Flags] |= TurnFlag.LethalUnavoidable;
             }
         }
         finally

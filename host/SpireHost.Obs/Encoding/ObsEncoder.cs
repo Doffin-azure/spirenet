@@ -178,6 +178,8 @@ public sealed partial class ObsEncoder
         _lastTurnEndBlock = 0;
         _calcFoePhaseFlagsValid = false;
         Array.Clear(_calcFoePhaseFlags);
+        _calcFoeGuardedValid = false;
+        Array.Clear(_calcFoeGuarded);
         Array.Clear(_intentAttacks);
         Array.Clear(_drawAllSkill);
         Array.Clear(_discardAllSkill);
@@ -188,6 +190,8 @@ public sealed partial class ObsEncoder
     private int _lastTurnEndBlock;
     private readonly int[] _calcFoePhaseFlags = new int[SchemaV1.MaxRows[T.Creatures]];
     private bool _calcFoePhaseFlagsValid;
+    private readonly bool[] _calcFoeGuarded = new bool[SchemaV1.MaxRows[T.Creatures]];
+    private bool _calcFoeGuardedValid;
     private readonly AttackIntent?[] _intentAttacks = new AttackIntent?[SchemaV1.MaxRows[T.Intents]];
     private readonly bool[] _drawAllSkill = new bool[4];
     private readonly bool[] _discardAllSkill = new bool[4];

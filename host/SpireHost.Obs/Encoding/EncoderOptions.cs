@@ -55,6 +55,9 @@ public sealed class EncoderOptions
     /// <summary>RESET flag CALC_CLASS_TRUTH_MISC (bit 23): Ironclad/Defect/Fool/Silent class-specific Calc truth fixes (default OFF).</summary>
     public bool CalcClassTruthMisc;
 
+    /// <summary>RESET flag CALC4_TRUTH (bit 24): Sandpit instant-kill, EOT AoE kill deduction, PublicV2 EndTurnCanKill/TriggerArmed truth, and STRUCT_REF EventLoseRelic/EventGainRelic (default OFF).</summary>
+    public bool Calc4Truth;
+
     /// <summary>
     /// Independent switches for all PublicInputsV2 rule-truth corrections (active iff PublicInputsV2 && Fix*).
     /// Each defaults to true when PublicInputsV2 is ON and may be disabled independently via env vars
@@ -116,6 +119,7 @@ public sealed class EncoderOptions
             CalcBlockAndLethalGuards = (flags & ResetFlag.CalcBlockAndLethalGuards) != 0,
             CalcNecroRegentTruth = (flags & ResetFlag.CalcNecroRegentTruth) != 0,
             CalcClassTruthMisc = (flags & ResetFlag.CalcClassTruthMisc) != 0,
+            Calc4Truth = (flags & ResetFlag.Calc4Truth) != 0,
             FixDisintegrationCalc = !EnvDisabled("SPIREHOST_DISABLE_DISINTEGRATION_FIX"),
             FixPoisonDoomPhase = !EnvDisabled("SPIREHOST_DISABLE_POISON_PHASE_FIX"),
             FixAdroitBlock = !EnvDisabled("SPIREHOST_DISABLE_ADROIT_BLOCK_FIX"),

@@ -314,13 +314,13 @@ public static class CalcTruth3Tests
                 if (phase == masksToAccept.Length)
                 {
                     phase++;
-                    return ScriptTransport.Reset(defect, 10, SeedCodec.Encode("CALC3PROTO01"), flags: AllCalc3Mask | (1 << 24));
+                    return ScriptTransport.Reset(defect, 10, SeedCodec.Encode("CALC3PROTO01"), flags: AllCalc3Mask | (1 << 25));
                 }
                 if (phase == masksToAccept.Length + 1)
                 {
                     phase++;
                     Check(last != null && ScriptTransport.Msg(last) == MsgType.Error && ScriptTransport.GlobalOf(last, 0) == ErrorCode.BadMessage,
-                        "protocol: undefined bit 24 must be rejected");
+                        "protocol: undefined bit 25 must be rejected");
                     return ScriptTransport.Quit();
                 }
                 return null;
@@ -333,7 +333,7 @@ public static class CalcTruth3Tests
                 List<string> probs = FrameCheck.Problems(frame, out FrameCheck.View fv);
                 Check(probs.Count == 0 && fv.H(Hd.NTables) == 27, $"protocol accepted frame invalid: {string.Join("; ", probs)}");
             }
-            facts["protocol"] = new { masks = masksToAccept, rejected_bit = 24, n_tables = 27 };
+            facts["protocol"] = new { masks = masksToAccept, rejected_bit = 25, n_tables = 27 };
         }
 
         // =========================================================================

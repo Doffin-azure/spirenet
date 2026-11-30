@@ -270,6 +270,15 @@ public static class ResetFlag
     /// </summary>
     public const int CalcClassTruthMisc = 1 << 23;
 
+    /// <summary>
+    /// Bit 24 (16777216; default OFF): Calc4 truth &amp; macro event ref fixes:
+    ///   - SandpitPower (TheInsatiable) instant-kill in TURN (LethalNow / LethalUnavoidable w/ FranticEscape &amp; FOE.KILL)
+    ///   - End-of-turn AoE kill incoming-damage deduction (StoneCalendar T7, TheBomb(1), ScreamingFlagon)
+    ///   - PublicV2 EndTurnCanKill/NextTurnCanKill foeGuarded + Hook.ShouldDie guard, and LavaLamp/MusicBox TriggerArmed
+    ///   - STRUCT_REF EventLoseRelic/EventGainRelic for RelicTrader, WuppyInTrouble, TeaMaster, ThermaeNonupeipe
+    /// </summary>
+    public const int Calc4Truth = 1 << 24;
+
     /// <summary>Errata-v1: the default Python sends (DECISIONS-H1 F.2: combat frames carry neither map nor deck).</summary>
     public const int Default = AutoSingle | UpgradePreviews | TargetPreviews;
 }
@@ -438,7 +447,8 @@ public static class StructRefC
 /// <summary>STRUCT_REF.Role values (host/README.md, "Observation options").</summary>
 public static class StructRefRole
 {
-    public const int OptionRewardCardType = 1, OptionCharacter = 2, RelicCharacter = 3, PowerCard = 4, RelicStoredCard = 5;
+    public const int OptionRewardCardType = 1, OptionCharacter = 2, RelicCharacter = 3, PowerCard = 4, RelicStoredCard = 5,
+        EventLoseRelic = 6, EventGainRelic = 7;
 }
 
 /// <summary>PUB_RUN (trailer table 21, CONTRACT_INPUT_1129.md): 1 row per OBS/TERMINAL frame (owned by GLOBAL).</summary>

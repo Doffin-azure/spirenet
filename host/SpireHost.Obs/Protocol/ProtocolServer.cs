@@ -361,9 +361,11 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         // Bit 12 STRUCTURED_REFS (table 20) and Bit 13 PUBLIC_INPUTS_V2 (tables 21-26, CONTRACT_INPUT_1129.md) for 1-4 seats.
         // Bits 14-18: independent Calc truth-fix flags (CalcTainted, CalcWitheringPresence, CalcSteamEruption, CalcFoolDoubleBlock, CalcFoolStretchOnce).
         // Bits 19-23: independent calc3 truth-fix flags (CalcReplayPowers, CalcOnceModifiers, CalcBlockAndLethalGuards, CalcNecroRegentTruth, CalcClassTruthMisc).
+        // Bit 24: Calc4Truth (SandpitPower lethal, EOT AoE deduction, PublicV2 truth, STRUCT_REF EventLoseRelic/EventGainRelic).
         int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions | ResetFlag.StructuredRefs | ResetFlag.PublicInputsV2
             | ResetFlag.CalcTainted | ResetFlag.CalcWitheringPresence | ResetFlag.CalcSteamEruption | ResetFlag.CalcFoolDoubleBlock | ResetFlag.CalcFoolStretchOnce
-            | ResetFlag.CalcReplayPowers | ResetFlag.CalcOnceModifiers | ResetFlag.CalcBlockAndLethalGuards | ResetFlag.CalcNecroRegentTruth | ResetFlag.CalcClassTruthMisc;
+            | ResetFlag.CalcReplayPowers | ResetFlag.CalcOnceModifiers | ResetFlag.CalcBlockAndLethalGuards | ResetFlag.CalcNecroRegentTruth | ResetFlag.CalcClassTruthMisc
+            | ResetFlag.Calc4Truth;
         if ((c.Flags & ~definedFlags) != 0)
         {
             why = "RESET flags 0x" + c.Flags.ToString("X") + " contain undefined bits";

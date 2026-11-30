@@ -70,6 +70,8 @@ public sealed partial class ObsEncoder
             VenerableTeaSet vts => vts.GainEnergyInNextCombat,
             FakeVenerableTeaSet fvts => fvts.GainEnergyInNextCombat,
             ConductorsBaton cb => _inCombat && !cb._triggeredThisTurn,
+            LavaLamp ll => Options.Calc4Truth && _inCombat && !ll.TookDamageThisCombat,
+            MusicBox mb => Options.Calc4Truth && _inCombat && !mb._wasUsedThisTurn,
             _ => false,
         };
     }
@@ -872,11 +874,13 @@ public sealed partial class ObsEncoder
             }
 
             int flags = 0;
-            if (hittable && toKill >= 0 && endDmg >= toKill)
+            bool canPassiveKill = !Options.Calc4Truth
+                || (!IsFoePassiveKillGuarded(r, enemy) && enemy != null && Hook.ShouldDie(_run, _cs, enemy, out _));
+            if (hittable && toKill >= 0 && endDmg >= toKill && canPassiveKill)
             {
                 flags |= PubFoePassiveFlag.EndTurnCanKill;
             }
-            if (hittable && toKill >= 0 && nextDmg >= toKill)
+            if (hittable && toKill >= 0 && nextDmg >= toKill && canPassiveKill)
             {
                 flags |= PubFoePassiveFlag.NextTurnCanKill;
             }
@@ -910,6 +914,54 @@ public sealed partial class ObsEncoder
             row[PubFoePassiveC.StuckArrows] = stuckArrows;
             row[PubFoePassiveC.Flags] = flags;
         }
+    }
+
+    private bool IsFoePassiveKillGuarded(int creatureRow, Creature? enemy)
+    {
+        if (_calcFoeGuardedValid && creatureRow >= 0 && creatureRow < _calcFoeGuarded.Length)
+        {
+            return _calcFoeGuarded[creatureRow];
+        }
+        if (enemy == null || _cs == null)
+        {
+            return true;
+        }
+        bool hasReattach = false;
+        IReadOnlyList<PowerModel> ep = enemy.Powers;
+        for (int i = 0; i < ep.Count; i++)
+        {
+            PowerModel pw = ep[i];
+            if (pw is HardenedShellPower or SlipperyPower or BufferPower or IntangiblePower
+                or HardToKillPower or CurlUpPower or AdaptablePower or IllusionPower or SteamEruptionPower)
+            {
+                return true;
+            }
+            if (pw is SkittishPower sk && !sk.HasGainedBlockThisTurn)
+            {
+                return true;
+            }
+            if (pw is ReattachPower)
+            {
+                hasReattach = true;
+            }
+        }
+        if (hasReattach)
+        {
+            int aliveReattach = 0;
+            List<Creature> enemies = _cs._enemies;
+            for (int i = 0; i < enemies.Count; i++)
+            {
+                if (enemies[i].IsAlive && enemies[i].HasPower<ReattachPower>())
+                {
+                    aliveReattach++;
+                }
+            }
+            if (aliveReattach >= 2)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // =====================================================================================================

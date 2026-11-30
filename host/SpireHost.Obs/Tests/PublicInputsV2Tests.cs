@@ -276,10 +276,10 @@ public static class PublicInputsV2Tests
                     case 2: f8987 = last; return ScriptTransport.Reset(silent, 10, SeedCodec.Encode("PUBV2PROTO01"), flags: Flags6939);
                     case 3: f6939 = last; return ScriptTransport.Reset(silent, 10, SeedCodec.Encode("PUBV2PROTO01"), flags: Flags6939 | ResetFlag.PublicInputsV2, maxDecisions: 1);
                     case 4: f15131 = last; return ScriptTransport.Step(ScriptTransport.StepOf(last!), 0);
-                    case 5: term15131 = last; return ScriptTransport.Reset(silent, 10, SeedCodec.Encode("PUBV2PROTO01"), flags: Flags6939 | (1 << 24));
+                    case 5: term15131 = last; return ScriptTransport.Reset(silent, 10, SeedCodec.Encode("PUBV2PROTO01"), flags: Flags6939 | (1 << 25));
                     case 6:
                         Check(last != null && ScriptTransport.Msg(last) == MsgType.Error && ScriptTransport.GlobalOf(last, 0) == ErrorCode.BadMessage,
-                            "protocol: undefined bit 24 must be rejected");
+                            "protocol: undefined bit 25 must be rejected");
                         return ScriptTransport.Quit();
                     default: return null;
                 }

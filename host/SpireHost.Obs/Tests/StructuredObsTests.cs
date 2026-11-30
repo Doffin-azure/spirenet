@@ -181,10 +181,10 @@ public static class StructuredObsTests
                         return ScriptTransport.Step(ScriptTransport.StepOf(last!), 0);
                     case 4:
                         termOn = last;
-                        return ScriptTransport.Reset(ironclad, 0, SeedCodec.Encode("STRUCTOBS001"), flags: ResetFlag.Default | (1 << 24));
+                        return ScriptTransport.Reset(ironclad, 0, SeedCodec.Encode("STRUCTOBS001"), flags: ResetFlag.Default | (1 << 25));
                     case 5:
                         Check(last != null && ScriptTransport.Msg(last) == MsgType.Error && ScriptTransport.GlobalOf(last, 0) == ErrorCode.BadMessage,
-                            "protocol: undefined bit 24 must be rejected");
+                            "protocol: undefined bit 25 must be rejected");
                         return ScriptTransport.Quit();
                     default:
                         return null;

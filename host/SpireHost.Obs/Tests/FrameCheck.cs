@@ -463,7 +463,8 @@ public static class FrameCheck
             }
             int expectedTable = role switch
             {
-                StructRefRole.OptionRewardCardType or StructRefRole.OptionCharacter => T.Options,
+                StructRefRole.OptionRewardCardType or StructRefRole.OptionCharacter
+                    or StructRefRole.EventLoseRelic or StructRefRole.EventGainRelic => T.Options,
                 StructRefRole.RelicCharacter or StructRefRole.RelicStoredCard => T.Relics,
                 StructRefRole.PowerCard => T.Powers,
                 _ => -1,

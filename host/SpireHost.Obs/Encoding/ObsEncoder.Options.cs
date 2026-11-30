@@ -326,6 +326,7 @@ public sealed partial class ObsEncoder
                     _w.AddStructRef(T.Options, r, StructRefRole.OptionRewardCardType, typeId, 0, 0, 1);
                 }
             }
+            EncodeEventStructRefs(ev, b, r);
             for (int c = 0; c < b.Cards.Count; c++)
             {
                 int cr = OfferCard(b.Cards[c], seat, i, -1);
