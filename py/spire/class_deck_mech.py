@@ -961,6 +961,15 @@ def build_class_deck_relic_table(
     return tbl, cd_th
 
 
+_BBCODE_TAG_RE = re.compile(r"\[/?[a-zA-Z0-9_#=.-]+\]")
+_TRADER_ENERGY_GAIN_RE = re.compile(
+    r"(?:(?:gain|with)\s+(?:an?\s+additional\s+)?(?:\{[^}]*energyicons[^}]*\}|\d+\s+energy)"
+    r"|energy\s+is\s+now\s+conserved)"
+)
+_TRADER_POS_DRAW_RE = re.compile(r"\bdraw\s+(?:a\s+card|that\s+many|\d+|\{[^}]+\})")
+_TRADER_NEG_DRAW_RE = re.compile(r"\bdraw\s+(?:\{[^}]+\}|\d+)\s+(?:fewer|less)\b|\bdraw\s+(?:fewer|less)\b")
+
+
 def parse_relic_trader_desc(name: str, rec: Mapping[str, Any] | None) -> np.ndarray:
     """Build 22-dim static relic descriptor ``[rarity(7), pool(8), traits(7)]`` for ``RELIC_TRADER``."""
     vec = np.zeros(N_TRADER_RELIC_DESC, dtype=np.float32)
@@ -969,7 +978,9 @@ def parse_relic_trader_desc(name: str, rec: Mapping[str, Any] | None) -> np.ndar
         return vec
     rar = str(rec.get("rarity") or "")
     pool = str(rec.get("pool") or "")
-    tl = str(rec.get("text") or "").lower()
+    # Strip BBCode markup (e.g. [gold]...[/gold], [blue]...[/blue]) BEFORE keyword matching so
+    # [gold] highlight tags never falsely trigger col 21 (economy/gold).
+    tl = _BBCODE_TAG_RE.sub("", str(rec.get("text") or "")).lower()
 
     for i, r in enumerate(_TRADER_RARITIES):
         if rar == r:
@@ -985,11 +996,12 @@ def parse_relic_trader_desc(name: str, rec: Mapping[str, Any] | None) -> np.ndar
         "FAKE_MERCHANTS_RUG", "WONGO_CUSTOMER_APPRECIATION_BADGE", "CIRCLET",
     ):
         vec[15] = 1.0
-    # [16]: energy relic
-    if "energyicons" in tl or "energy is now conserved" in tl or "gain an additional" in tl and "energy" in tl:
+    # [16]: energy gain relic (guard against cost-threshold conditions like INTIMIDATING_HELMET)
+    if bool(_TRADER_ENERGY_GAIN_RE.search(tl)):
         vec[16] = 1.0
-    # [17]: draw relic
-    if "draw" in tl and "draw pile" not in tl.replace("draw [blue]", "").replace("draw 1", ""):
+    # [17]: draw relic (guard against "draw pile", negative draw like BIG_MUSHROOM, and "Hand you draw" like BELLOWS)
+    tl_no_pile = tl.replace("draw pile", "")
+    if bool(_TRADER_POS_DRAW_RE.search(tl_no_pile)) and not bool(_TRADER_NEG_DRAW_RE.search(tl_no_pile)):
         vec[17] = 1.0
     # [18]: heal / max HP
     if "heal" in tl or "max hp" in tl:
@@ -1001,7 +1013,7 @@ def parse_relic_trader_desc(name: str, rec: Mapping[str, Any] | None) -> np.ndar
     if any(k in tl for k in ("strength", "vigor", "deal", "vulnerable", "double damage", "poison", "doom")):
         vec[20] = 1.0
     # [21]: economy / meta utility
-    if any(k in tl for k in ("gold", "merchant", "shop", "rest site", "potion", "upgrade", "card reward")):
+    if any(k in tl for k in ("gold", "merchant", "shop", "discount", "rest site", "potion", "upgrade", "card reward")):
         vec[21] = 1.0
 
     return vec

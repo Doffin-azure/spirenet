@@ -72,6 +72,7 @@ public sealed partial class ObsEncoder
             ConductorsBaton cb => _inCombat && !cb._triggeredThisTurn,
             LavaLamp ll => Options.Calc4Truth && _inCombat && !ll.TookDamageThisCombat,
             MusicBox mb => Options.Calc4Truth && _inCombat && !mb._wasUsedThisTurn,
+            CentennialPuzzle cp => Options.Calc4Truth && _inCombat && !cp.UsedThisCombat,
             _ => false,
         };
     }

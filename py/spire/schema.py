@@ -132,6 +132,7 @@ class G(IntEnum):
     SEAT_STATUS1 = 57
     SEAT_STATUS2 = 58
     SEAT_STATUS3 = 59
+    SEL_ENCHANT_ID = 60  # CARD_SELECT DECK_ENCHANT: target enchantment vocab id (0 when absent)
 
 
 # GLOBAL slots that only carry protocol information in TERMINAL frames (never policy features).

@@ -2463,7 +2463,7 @@ public sealed partial class ObsEncoder
             foeHpSpan[f] = ehp;
             foeBlockSpan[f] = Math.Max(0, eblk);
             int orbEndFoe = guarOrbEndDmg + (playerSide ? csDarkPerFoe[f] : 0);
-            bool foeNotEotGuarded = !guarded[f] && !(Options.Calc4Truth && foeSteamEruption[f] > 0);
+            bool foeNotEotGuarded = !guarded[f];
             bool orbKills = playerSide && (Options.UseThornsTruncCalc || Options.CalcSteamEruption || Options.CalcClassTruthMisc || Options.Calc4Truth) && orbEndFoe > 0
                 && _w.Get(T.Creatures, e, CreatureC.Hittable) == 1 && ehp >= 0 && foeNotEotGuarded
                 && orbEndFoe >= ehp + Math.Max(0, eblk);
@@ -2664,222 +2664,299 @@ public sealed partial class ObsEncoder
         bool useOnceBlk = onceBlk.Active;
         bool needOstySplit = Options.CalcNecroRegentTruth && hasAnyOstySacBlockCand && ostyHp > 0;
 
-        _paying.Clear();
-        _payKeys.Clear();
-        int freeSum = 0, freeCount = 0, freeStretchBonus = 0;
-        bool freeUsedAttack = false;
-        if (limits.MaxCards > 0)
+        bool BuildBlockCands(in CalcLimits bLim, int bNonAtkOther, int excludeCi,
+            out int bFreeSum, out int bFreeCount, out int bFreeStretchBonus, out bool bFreeUsedAttack, out int bNk)
         {
-            for (int i = 0; i < nCand; i++)
+            _paying.Clear();
+            _payKeys.Clear();
+            bFreeSum = 0;
+            bFreeCount = 0;
+            bFreeStretchBonus = 0;
+            bFreeUsedAttack = false;
+            if (bLim.MaxCards > 0)
             {
-                ref CalcCard c = ref _calcCards[i];
-                bool swHasBlk = c.IsSecondWind && c.SecondWindPer > 0 && nonAtkOther > 0;
-                if (c.Block <= 0 && c.StretchBonus <= 0 && c.OnceBlkSlot0Bonus <= 0 && !swHasBlk)
+                for (int i = 0; i < nCand; i++)
                 {
-                    continue; // X / StarX cards have block 0
-                }
-                if (c.IsSkill && limits.MaxSkills <= 0)
-                {
-                    continue;
-                }
-                bool replayCanApply = replay.HasAny && c.BlockSingle > 0 && replay.AppliesTo(c.IsSkill, c.IsAttack, c.IsWahOrCho);
-                bool mustOptimize = c.FreeMask != 0
-                    || limits.MaxCards < int.MaxValue
-                    || (c.IsSkill && limits.MaxSkills < int.MaxValue)
-                    || replayCanApply
-                    || witherActive
-                    || (taintedActive && c.IsTainted)
-                    || (bloodWallActive && c.SelfHpLoss > 0 && c.Model is BloodWall)
-                    || (useOnceBlk && (c.OnceBlkSlot0Bonus > 0 || c.OnceBlk2xBonus > 0 || (swHasBlk && c.SecondWindSlot0Per > 0)))
-                    || c.IsOstySacrifice
-                    || c.IsRepeatableParticleWall
-                    || hasAnySecondWindCand;
-                if (!mustOptimize && c.Cost == 0 && c.Star == 0 && !c.UsesArrow)
-                {
-                    freeSum += c.Block;
-                    freeCount++;
-                    if (c.StretchBonus > freeStretchBonus)
+                    if (i == excludeCi)
                     {
-                        freeStretchBonus = c.StretchBonus;
+                        continue;
                     }
-                    if (c.IsAttack)
+                    ref CalcCard c = ref _calcCards[i];
+                    bool swHasBlk = c.IsSecondWind && c.SecondWindPer > 0 && bNonAtkOther > 0;
+                    if (c.Block <= 0 && c.StretchBonus <= 0 && c.OnceBlkSlot0Bonus <= 0 && !swHasBlk)
                     {
-                        freeUsedAttack = true;
+                        continue; // X / StarX cards have block 0
                     }
-                }
-                else
-                {
-                    _paying.Add(i);
-                    int swEst = swHasBlk ? nonAtkOther * (c.SecondWindPer + c.SecondWindSlot0Per) : 0;
-                    int pwEst = c.IsRepeatableParticleWall && c.Star > 0 ? c.Block * Math.Max(1, stars / c.Star) : 0;
-                    long keyVal = Math.Max(pwEst, c.Block + swEst + c.StretchBonus + c.OnceBlkSlot0Bonus + (replayCanApply ? c.BlockSingle : 0));
-                    _payKeys.Add(CalcKey(keyVal, c.Pos));
+                    if (c.IsSkill && bLim.MaxSkills <= 0)
+                    {
+                        continue;
+                    }
+                    bool replayCanApply = replay.HasAny && c.BlockSingle > 0 && replay.AppliesTo(c.IsSkill, c.IsAttack, c.IsWahOrCho);
+                    bool mustOptimize = c.FreeMask != 0
+                        || bLim.MaxCards < int.MaxValue
+                        || (c.IsSkill && bLim.MaxSkills < int.MaxValue)
+                        || replayCanApply
+                        || witherActive
+                        || (taintedActive && c.IsTainted)
+                        || (bloodWallActive && c.SelfHpLoss > 0 && c.Model is BloodWall)
+                        || (useOnceBlk && (c.OnceBlkSlot0Bonus > 0 || c.OnceBlk2xBonus > 0 || (swHasBlk && c.SecondWindSlot0Per > 0)))
+                        || c.IsOstySacrifice
+                        || c.IsRepeatableParticleWall
+                        || hasAnySecondWindCand;
+                    if (!mustOptimize && c.Cost == 0 && c.Star == 0 && !c.UsesArrow)
+                    {
+                        bFreeSum += c.Block;
+                        bFreeCount++;
+                        if (c.StretchBonus > bFreeStretchBonus)
+                        {
+                            bFreeStretchBonus = c.StretchBonus;
+                        }
+                        if (c.IsAttack)
+                        {
+                            bFreeUsedAttack = true;
+                        }
+                    }
+                    else
+                    {
+                        _paying.Add(i);
+                        int swEst = swHasBlk ? bNonAtkOther * (c.SecondWindPer + c.SecondWindSlot0Per) : 0;
+                        int pwEst = c.IsRepeatableParticleWall && c.Star > 0 ? c.Block * Math.Max(1, stars / c.Star) : 0;
+                        long keyVal = Math.Max(pwEst, c.Block + swEst + c.StretchBonus + c.OnceBlkSlot0Bonus + (replayCanApply ? c.BlockSingle : 0));
+                        _payKeys.Add(CalcKey(keyVal, c.Pos));
+                    }
                 }
             }
+            bool capped = CalcCap();
+            bNk = _paying.Count;
+            for (int k = 0; k < bNk; k++)
+            {
+                ref CalcCard c = ref _calcCards[_paying[k]];
+                _kCost[k] = c.Cost;
+                _kStar[k] = c.Star;
+                _kArrow[k] = c.UsesArrow ? 1 : 0;
+                _kFreeMask[k] = c.FreeMask;
+                _kVal[k] = c.Block;
+                _kDupBonus[k] = replay.HasAny ? c.BlockSingle : 0;
+                _kStretchBonus[k] = c.StretchBonus;
+                _kOnceBlkSlot0[k] = c.OnceBlkSlot0Bonus;
+                _kOnceBlk2x[k] = c.OnceBlk2xBonus;
+                _kPlays[k] = c.ReplayMult;
+                _kIsTainted[k] = c.IsTainted;
+                _kTaintedPlays[k] = c.IsTainted ? c.ReplayMult : 0;
+                _kX[k] = false;
+                _kStarX[k] = false;
+                _kSkill[k] = c.IsSkill;
+                _kAttack[k] = c.IsAttack;
+                _kWahOrCho[k] = c.IsWahOrCho;
+                _kOstySac[k] = c.IsOstySacrifice;
+                _kParticleWall[k] = c.IsRepeatableParticleWall;
+                _kSecondWind[k] = c.IsSecondWind;
+                _kSecondWindPer[k] = c.SecondWindPer;
+                _kSecondWindSlot0Per[k] = c.SecondWindSlot0Per;
+                _kSecondWind2xPer[k] = c.SecondWind2xPer;
+                _kLeavesHandNonAtk[k] = !c.IsAttack && !c.IsRepeatableParticleWall;
+                _kSelfHpLoss[k] = (Options.CalcClassTruthMisc && c.Model is BloodWall) ? c.SelfHpLoss : 0;
+            }
+            return capped;
         }
-        bool blockCapped = CalcCap();
-        int nk = _paying.Count;
-        for (int k = 0; k < nk; k++)
-        {
-            ref CalcCard c = ref _calcCards[_paying[k]];
-            _kCost[k] = c.Cost;
-            _kStar[k] = c.Star;
-            _kArrow[k] = c.UsesArrow ? 1 : 0;
-            _kFreeMask[k] = c.FreeMask;
-            _kVal[k] = c.Block;
-            _kDupBonus[k] = replay.HasAny ? c.BlockSingle : 0;
-            _kStretchBonus[k] = c.StretchBonus;
-            _kOnceBlkSlot0[k] = c.OnceBlkSlot0Bonus;
-            _kOnceBlk2x[k] = c.OnceBlk2xBonus;
-            _kPlays[k] = c.ReplayMult;
-            _kIsTainted[k] = c.IsTainted;
-            _kTaintedPlays[k] = c.IsTainted ? c.ReplayMult : 0;
-            _kX[k] = false;
-            _kStarX[k] = false;
-            _kSkill[k] = c.IsSkill;
-            _kAttack[k] = c.IsAttack;
-            _kWahOrCho[k] = c.IsWahOrCho;
-            _kOstySac[k] = c.IsOstySacrifice;
-            _kParticleWall[k] = c.IsRepeatableParticleWall;
-            _kSecondWind[k] = c.IsSecondWind;
-            _kSecondWindPer[k] = c.SecondWindPer;
-            _kSecondWindSlot0Per[k] = c.SecondWindSlot0Per;
-            _kSecondWind2xPer[k] = c.SecondWind2xPer;
-            _kLeavesHandNonAtk[k] = !c.IsAttack && !c.IsRepeatableParticleWall;
-            _kSelfHpLoss[k] = (Options.CalcClassTruthMisc && c.Model is BloodWall) ? c.SelfHpLoss : 0;
-        }
+
+        bool blockCapped = BuildBlockCands(in limits, nonAtkOther, excludeCi: -1, out int freeSum, out int freeCount, out int freeStretchBonus, out bool freeUsedAttack, out int nk);
 
         // ---- 1.5 TURN row ----
         int effPlayerDoom = Options.CalcNecroRegentTruth && playerSide ? playerDoom : 0;
         int effFlameBarrier = Options.CalcClassTruthMisc && playerSide ? flameBarrier : 0;
         int aNow = block + endBlock;
         int lossNow = CalcSimLoss(nHits, aNow, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
-        int blockReachable;
-        int lossMin;
-        if (!useJointBlock)
-        {
-            if (!needOstySplit)
-            {
-                int sacMode = hasAnyOstySacBlockCand ? 3 : 0;
-                int bestBlock = CalcBest(nk, energy, stars, arrows, limits, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
-                    out int bestBlockCards, out bool bestBlockUsedAttack, freeStretchBonus: freeStretchBonus, useStretchBonus: useStretchBonus,
-                    replay: in replay, onceBlk: in onceBlk, nonAtkOther: nonAtkOther, ostySacMode: sacMode, hasParticleWall: hasAnyParticleWallCand,
-                    hasSecondWind: hasAnySecondWindCand, out int bestExtraExhausted);
-                blockReachable = CalcCheck(freeSum + bestBlock, 0, "TURN.BLOCK_REACHABLE");
-                int blockCardsUsed = freeCount + bestBlockCards + bestExtraExhausted;
-                bool blockUsedAttack = freeUsedAttack || bestBlockUsedAttack;
-                int rawBestEnd = plating + frostBlock
-                    + (cloakClasp ? Math.Max(0, hand.Count - blockCardsUsed) * _cCloakClaspBlock : 0)
-                    + (rippleBasin && attacksPlayedTurn == 0 && !blockUsedAttack ? _cRippleBasinBlock : 0);
-                int bestAlwaysEndBlock = playerSide
-                    ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawBestEnd, shadowmeldAmt) : rawBestEnd) + csFrostEff
-                    : 0;
-                int aBest = Math.Max(aNow, block + bestAlwaysEndBlock + blockReachable);
-                lossMin = Math.Min(lossNow, CalcSimLoss(nHits, aBest, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom));
-            }
-            else
-            {
-                // World A: no Osty sacrifice played (ostyHp preserved)
-                int bestA = CalcBest(nk, energy, stars, arrows, limits, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
-                    out int cardsA, out bool atkA, freeStretchBonus: freeStretchBonus, useStretchBonus: useStretchBonus,
-                    replay: in replay, onceBlk: in onceBlk, nonAtkOther: nonAtkOther, ostySacMode: 1, hasParticleWall: hasAnyParticleWallCand,
-                    hasSecondWind: hasAnySecondWindCand, out int exhA);
-                int brA = CalcCheck(freeSum + bestA, 0, "TURN.BLOCK_REACHABLE");
-                int rawEndA = plating + frostBlock
-                    + (cloakClasp ? Math.Max(0, hand.Count - (freeCount + cardsA + exhA)) * _cCloakClaspBlock : 0)
-                    + (rippleBasin && attacksPlayedTurn == 0 && !(freeUsedAttack || atkA) ? _cRippleBasinBlock : 0);
-                int endA = playerSide ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawEndA, shadowmeldAmt) : rawEndA) + csFrostEff : 0;
-                int lossA = Math.Min(lossNow, CalcSimLoss(nHits, Math.Max(aNow, block + endA + brA), hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom));
 
-                // World B: exactly 1 Osty sacrifice played (ostyHp = 0)
-                int bestB = CalcBest(nk, energy, stars, arrows, limits, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
-                    out int cardsB, out bool atkB, freeStretchBonus: freeStretchBonus, useStretchBonus: useStretchBonus,
-                    replay: in replay, onceBlk: in onceBlk, nonAtkOther: nonAtkOther, ostySacMode: 2, hasParticleWall: hasAnyParticleWallCand,
-                    hasSecondWind: hasAnySecondWindCand, out int exhB);
-                int brB = bestB >= 0 ? CalcCheck(freeSum + bestB, 0, "TURN.BLOCK_REACHABLE") : 0;
-                int lossB = lossNow;
-                if (bestB >= 0)
-                {
-                    int rawEndB = plating + frostBlock
-                        + (cloakClasp ? Math.Max(0, hand.Count - (freeCount + cardsB + exhB)) * _cCloakClaspBlock : 0)
-                        + (rippleBasin && attacksPlayedTurn == 0 && !(freeUsedAttack || atkB) ? _cRippleBasinBlock : 0);
-                    int endB = playerSide ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawEndB, shadowmeldAmt) : rawEndB) + csFrostEff : 0;
-                    lossB = CalcSimLoss(nHits, block + endB + brB, hp, wuppyHp, 0, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
-                }
-                blockReachable = Math.Max(brA, brB);
-                lossMin = Math.Min(lossA, lossB);
-            }
-        }
-        else
+        void SolveBlockBudget(
+            int bEnergy, int bStars, in CalcLimits bLim,
+            int bHandCount, int bNonAtkOther, int bBlock, int bANow, int bLossNow,
+            int bFreeSum, int bFreeCount, int bFreeStretchBonus, bool bFreeUsedAttack, int bNk,
+            int initPlays, int initTaintedPlays, bool forceJoint, bool bWitherActive,
+            ReadOnlySpan<int> fHp, ReadOnlySpan<int> fBlk, ReadOnlySpan<bool> fCanDie, ReadOnlySpan<int> fExp,
+            ReadOnlySpan<int> vsSources, ReadOnlySpan<int> wLeft,
+            out int outBlockReachable, out int outLossMin)
         {
-            if (!needOstySplit)
+            if (!(useJointBlock || forceJoint))
             {
-                CalcBestJointBlock(
-                    player, hand.Count, nk, nHits, nFoe,
-                    energy, stars, arrows, in limits,
-                    hp, block, lossNow,
-                    plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
-                    orichalcum, fakeOrichalcum,
-                    wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect,
-                    foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
-                    freeSum, freeCount, freeStretchBonus, freeUsedAttack,
-                    dupStacks, useStretchBonus,
-                    taintedActive, vitalSparkSources[..nVitalSpark], artifact,
-                    witherActive, witherCardsLeft[..nWitherPw], nextWitherDmg,
-                    in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
-                    nonAtkOther, hasAnyOstySacBlockCand ? 3 : 0, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
-                    out blockReachable, out lossMin);
-            }
-            else
-            {
-                CalcBestJointBlock(
-                    player, hand.Count, nk, nHits, nFoe,
-                    energy, stars, arrows, in limits,
-                    hp, block, lossNow,
-                    plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
-                    orichalcum, fakeOrichalcum,
-                    wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect,
-                    foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
-                    freeSum, freeCount, freeStretchBonus, freeUsedAttack,
-                    dupStacks, useStretchBonus,
-                    taintedActive, vitalSparkSources[..nVitalSpark], artifact,
-                    witherActive, witherCardsLeft[..nWitherPw], nextWitherDmg,
-                    in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
-                    nonAtkOther, 1, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
-                    out int brA, out int lmA);
-                CalcBestJointBlock(
-                    player, hand.Count, nk, nHits, nFoe,
-                    energy, stars, arrows, in limits,
-                    hp, block, lossNow,
-                    plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
-                    orichalcum, fakeOrichalcum,
-                    wuppyHp, 0, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect,
-                    foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
-                    freeSum, freeCount, freeStretchBonus, freeUsedAttack,
-                    dupStacks, useStretchBonus,
-                    taintedActive, vitalSparkSources[..nVitalSpark], artifact,
-                    witherActive, witherCardsLeft[..nWitherPw], nextWitherDmg,
-                    in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
-                    nonAtkOther, 2, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
-                    out int brB, out int lmB);
-                if (lmB < lmA || (lmB == lmA && brB > brA))
+                if (!needOstySplit)
                 {
-                    lossMin = lmB;
-                    blockReachable = brB;
+                    int sacMode = hasAnyOstySacBlockCand ? 3 : 0;
+                    int bestBlock = CalcBest(bNk, bEnergy, bStars, arrows, bLim, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
+                        out int bestBlockCards, out bool bestBlockUsedAttack, freeStretchBonus: bFreeStretchBonus, useStretchBonus: useStretchBonus,
+                        replay: in replay, onceBlk: in onceBlk, nonAtkOther: bNonAtkOther, ostySacMode: sacMode, hasParticleWall: hasAnyParticleWallCand,
+                        hasSecondWind: hasAnySecondWindCand, out int bestExtraExhausted);
+                    outBlockReachable = CalcCheck(bFreeSum + bestBlock, 0, "TURN.BLOCK_REACHABLE");
+                    int blockCardsUsed = bFreeCount + bestBlockCards + bestExtraExhausted;
+                    bool blockUsedAttack = bFreeUsedAttack || bestBlockUsedAttack;
+                    int rawBestEnd = plating + frostBlock
+                        + (cloakClasp ? Math.Max(0, bHandCount - blockCardsUsed) * _cCloakClaspBlock : 0)
+                        + (rippleBasin && attacksPlayedTurn == 0 && !blockUsedAttack ? _cRippleBasinBlock : 0);
+                    int bestAlwaysEndBlock = playerSide
+                        ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawBestEnd, shadowmeldAmt) : rawBestEnd) + csFrostEff
+                        : 0;
+                    int aBest = Math.Max(bANow, bBlock + bestAlwaysEndBlock + outBlockReachable);
+                    outLossMin = Math.Min(bLossNow, CalcSimLoss(nHits, aBest, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom));
                 }
                 else
                 {
-                    lossMin = lmA;
-                    blockReachable = brA;
+                    // World A: no Osty sacrifice played (ostyHp preserved)
+                    int bestA = CalcBest(bNk, bEnergy, bStars, arrows, bLim, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
+                        out int cardsA, out bool atkA, freeStretchBonus: bFreeStretchBonus, useStretchBonus: useStretchBonus,
+                        replay: in replay, onceBlk: in onceBlk, nonAtkOther: bNonAtkOther, ostySacMode: 1, hasParticleWall: hasAnyParticleWallCand,
+                        hasSecondWind: hasAnySecondWindCand, out int exhA);
+                    int brA = CalcCheck(bFreeSum + bestA, 0, "TURN.BLOCK_REACHABLE");
+                    int rawEndA = plating + frostBlock
+                        + (cloakClasp ? Math.Max(0, bHandCount - (bFreeCount + cardsA + exhA)) * _cCloakClaspBlock : 0)
+                        + (rippleBasin && attacksPlayedTurn == 0 && !(bFreeUsedAttack || atkA) ? _cRippleBasinBlock : 0);
+                    int endA = playerSide ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawEndA, shadowmeldAmt) : rawEndA) + csFrostEff : 0;
+                    int lossA = Math.Min(bLossNow, CalcSimLoss(nHits, Math.Max(bANow, bBlock + endA + brA), hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom));
+
+                    // World B: exactly 1 Osty sacrifice played (ostyHp = 0)
+                    int bestB = CalcBest(bNk, bEnergy, bStars, arrows, bLim, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
+                        out int cardsB, out bool atkB, freeStretchBonus: bFreeStretchBonus, useStretchBonus: useStretchBonus,
+                        replay: in replay, onceBlk: in onceBlk, nonAtkOther: bNonAtkOther, ostySacMode: 2, hasParticleWall: hasAnyParticleWallCand,
+                        hasSecondWind: hasAnySecondWindCand, out int exhB);
+                    int brB = bestB >= 0 ? CalcCheck(bFreeSum + bestB, 0, "TURN.BLOCK_REACHABLE") : 0;
+                    int lossB = bLossNow;
+                    if (bestB >= 0)
+                    {
+                        int rawEndB = plating + frostBlock
+                            + (cloakClasp ? Math.Max(0, bHandCount - (bFreeCount + cardsB + exhB)) * _cCloakClaspBlock : 0)
+                            + (rippleBasin && attacksPlayedTurn == 0 && !(bFreeUsedAttack || atkB) ? _cRippleBasinBlock : 0);
+                        int endB = playerSide ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawEndB, shadowmeldAmt) : rawEndB) + csFrostEff : 0;
+                        lossB = CalcSimLoss(nHits, bBlock + endB + brB, hp, wuppyHp, 0, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
+                    }
+                    outBlockReachable = Math.Max(brA, brB);
+                    outLossMin = Math.Min(lossA, lossB);
+                }
+            }
+            else
+            {
+                bool effTainted = taintedActive || initTaintedPlays > 0;
+                bool effWither = witherActive || bWitherActive;
+                if (!needOstySplit)
+                {
+                    CalcBestJointBlock(
+                        player, bHandCount, bNk, nHits, nFoe,
+                        bEnergy, bStars, arrows, in bLim,
+                        hp, bBlock, bLossNow,
+                        plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
+                        orichalcum, fakeOrichalcum,
+                        wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect,
+                        fHp, fBlk, fCanDie, fExp,
+                        bFreeSum, bFreeCount, bFreeStretchBonus, bFreeUsedAttack,
+                        dupStacks, useStretchBonus,
+                        effTainted, vsSources, artifact,
+                        effWither, wLeft, nextWitherDmg,
+                        in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
+                        bNonAtkOther, hasAnyOstySacBlockCand ? 3 : 0, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
+                        out outBlockReachable, out outLossMin,
+                        initPlays: initPlays, initTaintedPlays: initTaintedPlays);
+                }
+                else
+                {
+                    CalcBestJointBlock(
+                        player, bHandCount, bNk, nHits, nFoe,
+                        bEnergy, bStars, arrows, in bLim,
+                        hp, bBlock, bLossNow,
+                        plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
+                        orichalcum, fakeOrichalcum,
+                        wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect,
+                        fHp, fBlk, fCanDie, fExp,
+                        bFreeSum, bFreeCount, bFreeStretchBonus, bFreeUsedAttack,
+                        dupStacks, useStretchBonus,
+                        effTainted, vsSources, artifact,
+                        effWither, wLeft, nextWitherDmg,
+                        in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
+                        bNonAtkOther, 1, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
+                        out int brA, out int lmA,
+                        initPlays: initPlays, initTaintedPlays: initTaintedPlays);
+                    CalcBestJointBlock(
+                        player, bHandCount, bNk, nHits, nFoe,
+                        bEnergy, bStars, arrows, in bLim,
+                        hp, bBlock, bLossNow,
+                        plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
+                        orichalcum, fakeOrichalcum,
+                        wuppyHp, 0, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect,
+                        fHp, fBlk, fCanDie, fExp,
+                        bFreeSum, bFreeCount, bFreeStretchBonus, bFreeUsedAttack,
+                        dupStacks, useStretchBonus,
+                        effTainted, vsSources, artifact,
+                        effWither, wLeft, nextWitherDmg,
+                        in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
+                        bNonAtkOther, 2, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
+                        out int brB, out int lmB,
+                        initPlays: initPlays, initTaintedPlays: initTaintedPlays);
+                    if (lmB < lmA || (lmB == lmA && brB > brA))
+                    {
+                        outLossMin = lmB;
+                        outBlockReachable = brB;
+                    }
+                    else
+                    {
+                        outLossMin = lmA;
+                        outBlockReachable = brA;
+                    }
                 }
             }
         }
-        bool hasAffordableFranticEscape = false;
+
+        SolveBlockBudget(
+            energy, stars, in limits,
+            hand.Count, nonAtkOther, block, aNow, lossNow,
+            freeSum, freeCount, freeStretchBonus, freeUsedAttack, nk,
+            initPlays: 0, initTaintedPlays: 0, forceJoint: false, bWitherActive: witherActive,
+            foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+            vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw],
+            out int blockReachable, out int lossMin);
+
+        int sandpitEscapeLossMin = hp;
         if (sandpitLethalNow)
         {
             lossNow = hp;
             if (limits.MaxCards > 0)
             {
+                void TryEscapeOption(
+                    int feCi, int remE, int remS, in CalcLimits remLim,
+                    ReadOnlySpan<int> fHp, ReadOnlySpan<int> fBlk, ReadOnlySpan<bool> fCanDie, ReadOnlySpan<int> fExp,
+                    ReadOnlySpan<int> vsSources, ReadOnlySpan<int> wLeft)
+                {
+                    ref CalcCard cc = ref _calcCards[feCi];
+                    int feBlock = block + cc.Block;
+                    int feHandCount = Math.Max(0, hand.Count - 1);
+                    int feNonAtkOther = Math.Max(0, nonAtkOther - 1);
+                    int feRawEnd = plating + frostBlock
+                        + (cloakClasp ? feHandCount * _cCloakClaspBlock : 0)
+                        + (rippleBasin && attacksPlayedTurn == 0 ? _cRippleBasinBlock : 0);
+                    if (feBlock == 0)
+                    {
+                        feRawEnd += (orichalcum ? _cOrichalcumBlock : 0) + (fakeOrichalcum ? _cFakeOrichalcumBlock : 0);
+                    }
+                    int feEndBlock = playerSide
+                        ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(feRawEnd, shadowmeldAmt) : feRawEnd) + csFrostEff
+                        : 0;
+                    int feANow = feBlock + feEndBlock;
+                    int feLossNow = CalcSimLoss(nHits, feANow, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
+                    BuildBlockCands(in remLim, feNonAtkOther, excludeCi: feCi, out int feFreeSum, out int feFreeCount, out int feFreeStretch, out bool feFreeAtk, out int feNk);
+                    bool feWither = Options.CalcWitheringPresence && playerSide && nWitherPw > 0;
+                    bool feTainted = Options.CalcTainted && playerSide && totalVitalSpark > 0 && survivingAttackHits > 0 && cc.IsTainted;
+                    bool feForceJoint = feWither || feTainted;
+                    int feInitPlays = feWither ? cc.ReplayMult : 0;
+                    int feInitTainted = feTainted ? cc.ReplayMult : 0;
+                    SolveBlockBudget(
+                        remE, remS, in remLim,
+                        feHandCount, feNonAtkOther, feBlock, feANow, feLossNow,
+                        feFreeSum, feFreeCount, feFreeStretch, feFreeAtk, feNk,
+                        feInitPlays, feInitTainted, feForceJoint, feWither,
+                        fHp, fBlk, fCanDie, fExp, vsSources, wLeft,
+                        out _, out int candLoss);
+                    if (candLoss < sandpitEscapeLossMin)
+                    {
+                        sandpitEscapeLossMin = candLoss;
+                    }
+                }
+
                 for (int ci = 0; ci < nCand; ci++)
                 {
                     ref CalcCard cc = ref _calcCards[ci];
@@ -2887,31 +2964,49 @@ public sealed partial class ObsEncoder
                     {
                         continue;
                     }
-                    int feEffC = cc.Cost;
-                    int feEffS = cc.Star;
+                    CalcLimits baseLim = limits;
+                    if (baseLim.MaxCards < int.MaxValue)
+                    {
+                        baseLim.MaxCards = Math.Max(0, baseLim.MaxCards - 1);
+                    }
+                    if (cc.Cost <= energy && cc.Star <= stars)
+                    {
+                        TryEscapeOption(ci, energy - cc.Cost, stars - cc.Star, in baseLim,
+                            foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+                            vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw]);
+                    }
                     if (cc.FreeMask != 0)
                     {
-                        if ((cc.FreeMask & FreeBitAnyBoth) != 0 && limits.FreeAnyBoth > 0)
+                        if ((cc.FreeMask & FreeBitAnyBoth) != 0 && baseLim.FreeAnyBoth > 0)
                         {
-                            feEffC = 0;
-                            feEffS = 0;
+                            CalcLimits wLim = baseLim;
+                            wLim.FreeAnyBoth--;
+                            TryEscapeOption(ci, energy, stars, in wLim,
+                                foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+                                vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw]);
                         }
-                        else if (((cc.FreeMask & FreeBitAnyEng) != 0 && limits.FreeAnyEng > 0)
-                            || ((cc.FreeMask & FreeBitEthereal) != 0 && limits.FreeEth > 0))
+                        if ((cc.FreeMask & FreeBitAnyEng) != 0 && baseLim.FreeAnyEng > 0 && cc.Star <= stars)
                         {
-                            feEffC = 0;
+                            CalcLimits wLim = baseLim;
+                            wLim.FreeAnyEng--;
+                            TryEscapeOption(ci, energy, stars - cc.Star, in wLim,
+                                foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+                                vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw]);
                         }
-                    }
-                    if (feEffC <= energy && feEffS <= stars)
-                    {
-                        hasAffordableFranticEscape = true;
-                        break;
+                        if ((cc.FreeMask & FreeBitEthereal) != 0 && baseLim.FreeEth > 0 && cc.Star <= stars)
+                        {
+                            CalcLimits wLim = baseLim;
+                            wLim.FreeEth--;
+                            TryEscapeOption(ci, energy, stars - cc.Star, in wLim,
+                                foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+                                vitalSparkSources[..nVitalSpark], witherCardsLeft[..nWitherPw]);
+                        }
                     }
                 }
             }
-            if (!hasAffordableFranticEscape && !emitFoe)
+            if (!emitFoe)
             {
-                lossMin = hp;
+                lossMin = sandpitEscapeLossMin;
             }
         }
         int turnRowIdx = _w.CalcCount(FrameWriter.CalcTurn);
@@ -3247,11 +3342,18 @@ public sealed partial class ObsEncoder
                     | (ehp < 0 ? FoeFlag.HpHidden : 0) | (capped ? FoeFlag.Capped : 0) | (hittable ? 0 : FoeFlag.Unhittable);
                 Stats.CalcFoeRows++;
             }
-            if (sandpitLethalNow && !hasAffordableFranticEscape && !allSandpitKillableBeforeAct)
+            if (sandpitLethalNow && !allSandpitKillableBeforeAct)
             {
                 Span<int> trPatch = _w.CalcRow(FrameWriter.CalcTurn, turnRowIdx);
-                trPatch[TurnC.HpLossMin] = hp;
-                trPatch[TurnC.Flags] |= TurnFlag.LethalUnavoidable;
+                trPatch[TurnC.HpLossMin] = sandpitEscapeLossMin;
+                if (sandpitEscapeLossMin >= hp)
+                {
+                    trPatch[TurnC.Flags] |= TurnFlag.LethalUnavoidable;
+                }
+                else
+                {
+                    trPatch[TurnC.Flags] &= ~TurnFlag.LethalUnavoidable;
+                }
             }
         }
         finally
@@ -5379,12 +5481,14 @@ public sealed partial class ObsEncoder
         bool hasSecondWind,
         bool bloodWallActive,
         out int blockReachable,
-        out int lossMin)
+        out int lossMin,
+        int initPlays = 0,
+        int initTaintedPlays = 0)
     {
         bool useOnceBlk = onceBlk.Active;
         bool useCalc3Replay = replay.HasCalc3 || (replay.HasAny && (useOnceBlk || hasParticleWall || bloodWallActive));
         // Precompute hit damage rows per Tainted play count t = 0..maxTaintedPlays.
-        int maxTaintedPlays = 0;
+        int maxTaintedPlays = initTaintedPlays;
         int stride = Math.Max(1, nHits);
         if (taintedActive)
         {
@@ -5489,7 +5593,7 @@ public sealed partial class ObsEncoder
             }
         }
 
-        int bestLoss = ostySacMode == 2 ? int.MaxValue : lossNow;
+        int bestLoss = (ostySacMode == 2 || initPlays > 0 || initTaintedPlays > 0) ? int.MaxValue : lossNow;
         int bestNetBlock = 0;
         int witherHitDmg = intangible ? Math.Min(nextWitherDmg, 1) : nextWitherDmg;
         Span<int> witherHitsBuf = stackalloc int[16];
@@ -5550,10 +5654,10 @@ public sealed partial class ObsEncoder
             }
         }
 
-        if (freeCount > 0 && ostySacMode != 2)
+        if ((freeCount > 0 || initPlays > 0 || initTaintedPlays > 0) && ostySacMode != 2)
         {
             int freeBlk = freeSum + (useStretchBonus ? freeStretchBonus : 0);
-            EvalCandidate(freeBlk, freeCount, 0, freeUsedAttack, totalPlays: 0, taintedPlays: 0, bwPlays: 0, bwDmg: 0, witherHitsBuf, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, witherCardsLeft);
+            EvalCandidate(freeBlk, freeCount, 0, freeUsedAttack, totalPlays: initPlays, taintedPlays: initTaintedPlays, bwPlays: 0, bwDmg: 0, witherHitsBuf, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, witherCardsLeft);
         }
 
         int full = 1 << nk;
@@ -5692,8 +5796,8 @@ public sealed partial class ObsEncoder
             int baseBlk0 = freeSum + _mVal[m] + swBlk + (useStretchBonus ? Math.Max(freeStretchBonus, _mStretchMax[m]) : 0);
             int cardsUsed = freeCount + _mCards[m];
             bool usedAttack = freeUsedAttack || _mUsedAttack[m];
-            int basePlays0 = _mPlays[m];
-            int baseTainted0 = _mTaintedPlays[m];
+            int basePlays0 = initPlays + _mPlays[m];
+            int baseTainted0 = initTaintedPlays + _mTaintedPlays[m];
             for (int exPw = 0; exPw <= maxExtraPw; exPw++)
             {
                 int baseBlk = baseBlk0 + (pwK >= 0 ? exPw * _kVal[pwK] : 0);

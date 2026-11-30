@@ -936,14 +936,18 @@ class SpireNet(nn.Module):
         cond = batch["cond"]
         chars = cond[:, 2:].clamp(0, self.cond_char.num_embeddings - 1)
         plan_idx: Tensor | None = None
+        plan_is_free: Tensor | None = None
         if self.plan_cond_emb is not None:
             cond0 = cond[:, 0].long()
             asc_idx = (cond0 & PLAN_ASC_MASK).clamp(0, 15)
             plan_idx = ((cond0 >> PLAN_ID_SHIFT) & 0xFF).clamp(0, self.config.plan_slots)
+            plan_is_free = (plan_idx == 0).unsqueeze(-1)
             c = (self.cond_asc(asc_idx) + self.cond_seats(cond[:, 1].clamp(0, 4))
                  + self.character_condition(chars))
             c = self.cond_mlp(c)
-            c = c + self.plan_cond_emb(plan_idx).to(c.dtype)
+            p_cond = self.plan_cond_emb(plan_idx)
+            p_cond = torch.where(plan_is_free, p_cond.detach(), p_cond)
+            c = c + p_cond.to(c.dtype)
         else:
             c = (self.cond_asc(cond[:, 0].clamp(0, 15)) + self.cond_seats(cond[:, 1].clamp(0, 4))
                  + self.character_condition(chars))
@@ -1004,8 +1008,9 @@ class SpireNet(nn.Module):
             mg = mech_global_delta.to(h.dtype)
             pre_global_delta = mg if pre_global_delta is None else pre_global_delta + mg
         if plan_idx is not None:
-            assert self.plan_global_emb is not None
-            pg = self.plan_global_emb(plan_idx).to(h.dtype)
+            assert self.plan_global_emb is not None and plan_is_free is not None
+            pg = self.plan_global_emb(plan_idx)
+            pg = torch.where(plan_is_free, pg.detach(), pg).to(h.dtype)
             pre_global_delta = pg if pre_global_delta is None else pre_global_delta + pg
         glob_tok_idx: Tensor | None = None
         if pre_global_delta is not None or mech_post_delta is not None or plan_idx is not None:
@@ -1023,8 +1028,9 @@ class SpireNet(nn.Module):
             h = blk(h, attn_mask, c, char_id) if char_id is not None else blk(h, attn_mask, c)
         h = self.out_norm(h)
         if plan_idx is not None:
-            assert self.plan_post_emb is not None and glob_tok_idx is not None
-            pp = self.plan_post_emb(plan_idx).to(h.dtype)
+            assert self.plan_post_emb is not None and glob_tok_idx is not None and plan_is_free is not None
+            pp = self.plan_post_emb(plan_idx)
+            pp = torch.where(plan_is_free, pp.detach(), pp).to(h.dtype)
             post_delta = pp if mech_post_delta is None else mech_post_delta.to(h.dtype) + pp
             h = h.reshape(BT, d).index_add(0, glob_tok_idx, post_delta).view(B, T, d)
         elif mech_post_delta is not None:

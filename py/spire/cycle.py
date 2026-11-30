@@ -721,7 +721,7 @@ class CycleBan:
             and int(g[G.SEL_COUNT]) < int(g[G.SEL_MAX])
         ):
             is_beneficial = False
-            if len(g) > 60 and int(g[60]) in self._beneficial_enchants:
+            if len(g) > int(G.SEL_ENCHANT_ID) and int(g[G.SEL_ENCHANT_ID]) in self._beneficial_enchants:
                 is_beneficial = True
             else:
                 cards = frame.table(Table.CARDS)

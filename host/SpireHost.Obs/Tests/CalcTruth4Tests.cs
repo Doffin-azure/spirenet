@@ -12,6 +12,7 @@ using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Models.Orbs;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
@@ -297,6 +298,34 @@ public static class CalcTruth4Tests
                 mm.SetMoveImmediate(ms, forceTransition: true);
                 return;
             }
+        }
+    }
+
+    private static void ForceMoveById(Creature enemy, string stateId)
+    {
+        MonsterModel? mm = enemy.Monster;
+        MonsterMoveStateMachine? sm = mm?.MoveStateMachine;
+        if (mm != null && sm != null && sm.States.TryGetValue(stateId, out MonsterState? st) && st is MoveState ms)
+        {
+            mm.SetMoveImmediate(ms, forceTransition: true);
+        }
+    }
+
+    private sealed class PlayCardByIdPolicy : IPolicy
+    {
+        private readonly string _cardEntry;
+        public PlayCardByIdPolicy(string cardEntry) => _cardEntry = cardEntry;
+        public int Decide(Decision d)
+        {
+            for (int i = 0; i < d.Actions.Count; i++)
+            {
+                LegalAction act = d.Actions[i];
+                if (act.Verb == Verb.PlayCard && act.Source.Card != null && act.Source.Card.Id.Entry == _cardEntry)
+                {
+                    return i;
+                }
+            }
+            return 0;
         }
     }
 
@@ -705,6 +734,234 @@ public static class CalcTruth4Tests
                     $"sandpit-1f expected non-lethal & DiesBeforeNow=1, got flags={on1fEarly.Turn.Flags} pubFlags={on1fEarly.PubFoes[0].Flags}");
             }
 
+            // 1g: SandpitPower + FranticEscape joint energy contention (Test A: 1E lethal; Test B: 2E survives; Test B2: 2E + 2 Defends -> 10 not 5)
+            EncodedView? jcOff1E = null, jcOn1E = null, jcOn2E = null, jcOff2E2D = null, jcOn2E2D = null;
+            bool stop1g = false;
+            var obs1g = new ScriptedObserver
+            {
+                On = (ctx, d) =>
+                {
+                    if (d.Kind != DecisionKind.Combat || stop1g) return;
+                    Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                    ForceMoveById(foe, "LUNGING_BITE_MOVE"); // A10 base 31 - 16 Strength = exact 15 incoming dmg
+                    foe.SetMaxHpInternal(100);
+                    foe.SetCurrentHpInternal(100);
+                    SandpitPower? sp = foe.GetPower<SandpitPower>();
+                    if (sp != null) sp.SetAmount(1, silent: true);
+                    PlayerCombatState pcs = ctx.LocalPlayer.PlayerCombatState!;
+                    int savedE = pcs.Energy;
+                    try
+                    {
+                        pcs.Energy = 1;
+                        jcOff1E = EncodeOne(l, ctx, d, AllCalc3Mask);
+                        jcOn1E = EncodeOne(l, ctx, d, AllCalc4Mask);
+                        pcs.Energy = 2;
+                        jcOn2E = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    }
+                    finally
+                    {
+                        pcs.Energy = savedE;
+                    }
+                    stop1g = true;
+                },
+            };
+            EpisodeResult r1g = session.RunEpisode(new EpisodeSpec
+            {
+                Seed = "CALC4SAND007",
+                Characters = new[] { "IRONCLAD" },
+                Ascension = 10,
+                Scenario = new Scenario
+                {
+                    Name = "calc4-sandpit-joint-energy",
+                    Setup = async ctx =>
+                    {
+                        await ScenarioTools.JumpToEncounter(ctx, "THE_INSATIABLE_BOSS");
+                        await ctx.Quiescence();
+                        await ClearHandAsync(ctx);
+                        ctx.LocalPlayer.Creature.SetCurrentHpInternal(12);
+                        await ScenarioTools.SetResources(ctx, 1, 0);
+                        await ScenarioTools.AddCard(ctx, "FRANTIC_ESCAPE", PileType.Hand);
+                        await ScenarioTools.AddCard(ctx, "DEFEND_IRONCLAD", PileType.Hand);
+                        Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                        await ScenarioTools.ApplyPower(ctx, "STRENGTH_POWER", -16, foe);
+                        if (!foe.HasPower<SandpitPower>())
+                        {
+                            SandpitPower sp = (SandpitPower)ModelDb.Power<SandpitPower>().ToMutable();
+                            sp.Target = ctx.LocalPlayer.Creature;
+                            await PowerCmd.Apply(new ThrowingPlayerChoiceContext(), sp, foe, 1m, foe, null);
+                        }
+                    },
+                    StopWhen = _ => stop1g,
+                },
+            }, new FirstActionPolicy(), new EpisodeOptions { MaxPolicyDecisions = 5 }, obs1g);
+            Check(r1g.Abort == null && jcOff1E != null && jcOn1E != null && jcOn2E != null, $"sandpit-1g aborted: {r1g.Abort?.Message}");
+            if (jcOff1E != null && jcOn1E != null && jcOn2E != null)
+            {
+                CheckClean(jcOff1E, "sandpit-1g-off-1e");
+                CheckClean(jcOn1E, "sandpit-1g-on-1e");
+                CheckClean(jcOn2E, "sandpit-1g-on-2e");
+                Check(jcOn1E.Turn.Incoming == 15 && jcOn1E.Turn.Hp == 12,
+                    $"sandpit-1g setup expected incoming=15 hp=12, got inc={jcOn1E.Turn.Incoming} hp={jcOn1E.Turn.Hp}");
+                Check(jcOff1E.Turn.HpLossMin == 10 && !jcOff1E.Turn.LethalUnav,
+                    $"sandpit-1g OFF 1E expected lossMin=10 unav=0, got lossMin={jcOff1E.Turn.HpLossMin} flags={jcOff1E.Turn.Flags}");
+                Check(jcOn1E.Turn.HpLossNow == 12 && jcOn1E.Turn.HpLossMin == 12 && jcOn1E.Turn.LethalNow && jcOn1E.Turn.LethalUnav,
+                    $"sandpit-1g Test A (1E) expected lossMin=12 LethalUnav=1, got lossNow={jcOn1E.Turn.HpLossNow} lossMin={jcOn1E.Turn.HpLossMin} flags={jcOn1E.Turn.Flags}");
+                Check(jcOn2E.Turn.HpLossNow == 12 && jcOn2E.Turn.HpLossMin == 10 && jcOn2E.Turn.LethalNow && !jcOn2E.Turn.LethalUnav,
+                    $"sandpit-1g Test B (2E) expected lossMin=10 LethalUnav=0, got lossNow={jcOn2E.Turn.HpLossNow} lossMin={jcOn2E.Turn.HpLossMin} flags={jcOn2E.Turn.Flags}");
+            }
+
+            // 1g-b2: 2 Energy + {FranticEscape(1), Defend(1,5), Defend(1,5)} -> must reserve 1E for FE, so HpLossMin=10 (not 5!)
+            // Also checks multiple FranticEscapes of different costs: {FranticEscape(2), FranticEscape(1), Defend(1,5)} at 2E -> 10 (picks cheaper FE!)
+            EncodedView? jcMultiFe2E = null;
+            bool stop1gb2 = false;
+            var obs1gb2 = new ScriptedObserver
+            {
+                On = (ctx, d) =>
+                {
+                    if (d.Kind != DecisionKind.Combat || stop1gb2) return;
+                    Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                    ForceMoveById(foe, "LUNGING_BITE_MOVE");
+                    foe.SetMaxHpInternal(100);
+                    foe.SetCurrentHpInternal(100);
+                    SandpitPower? sp = foe.GetPower<SandpitPower>();
+                    if (sp != null) sp.SetAmount(1, silent: true);
+                    jcOff2E2D = EncodeOne(l, ctx, d, AllCalc3Mask);
+                    jcOn2E2D = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    // Now test multiple FranticEscapes with different costs (cost 2 + cost 1)
+                    List<FranticEscape> fes = ctx.LocalPlayer.PlayerCombatState!.Hand.Cards.OfType<FranticEscape>().ToList();
+                    if (fes.Count >= 2)
+                    {
+                        fes[0].EnergyCost.SetThisTurnOrUntilPlayed(2);
+                        fes[1].EnergyCost.SetThisTurnOrUntilPlayed(1);
+                        jcMultiFe2E = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    }
+                    stop1gb2 = true;
+                },
+            };
+            EpisodeResult r1gb2 = session.RunEpisode(new EpisodeSpec
+            {
+                Seed = "CALC4SAND008",
+                Characters = new[] { "IRONCLAD" },
+                Ascension = 10,
+                Scenario = new Scenario
+                {
+                    Name = "calc4-sandpit-joint-2def",
+                    Setup = async ctx =>
+                    {
+                        await ScenarioTools.JumpToEncounter(ctx, "THE_INSATIABLE_BOSS");
+                        await ctx.Quiescence();
+                        await ClearHandAsync(ctx);
+                        ctx.LocalPlayer.Creature.SetCurrentHpInternal(12);
+                        await ScenarioTools.SetResources(ctx, 2, 0);
+                        await ScenarioTools.AddCard(ctx, "FRANTIC_ESCAPE", PileType.Hand);
+                        await ScenarioTools.AddCard(ctx, "FRANTIC_ESCAPE", PileType.Hand);
+                        await ScenarioTools.AddCard(ctx, "DEFEND_IRONCLAD", PileType.Hand);
+                        await ScenarioTools.AddCard(ctx, "DEFEND_IRONCLAD", PileType.Hand);
+                        Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                        await ScenarioTools.ApplyPower(ctx, "STRENGTH_POWER", -16, foe);
+                        if (!foe.HasPower<SandpitPower>())
+                        {
+                            SandpitPower sp = (SandpitPower)ModelDb.Power<SandpitPower>().ToMutable();
+                            sp.Target = ctx.LocalPlayer.Creature;
+                            await PowerCmd.Apply(new ThrowingPlayerChoiceContext(), sp, foe, 1m, foe, null);
+                        }
+                    },
+                    StopWhen = _ => stop1gb2,
+                },
+            }, new FirstActionPolicy(), new EpisodeOptions { MaxPolicyDecisions = 5 }, obs1gb2);
+            Check(r1gb2.Abort == null && jcOff2E2D != null && jcOn2E2D != null && jcMultiFe2E != null, $"sandpit-1gb2 aborted: {r1gb2.Abort?.Message}");
+            if (jcOff2E2D != null && jcOn2E2D != null && jcMultiFe2E != null)
+            {
+                CheckClean(jcOff2E2D, "sandpit-1gb2-off");
+                CheckClean(jcOn2E2D, "sandpit-1gb2-on");
+                CheckClean(jcMultiFe2E, "sandpit-1gb2-multife");
+                Check(jcOff2E2D.Turn.HpLossMin == 5 && !jcOff2E2D.Turn.LethalUnav,
+                    $"sandpit-1gb2 OFF expected lossMin=5, got {jcOff2E2D.Turn.HpLossMin}");
+                Check(jcOn2E2D.Turn.HpLossMin == 10 && !jcOn2E2D.Turn.LethalUnav,
+                    $"sandpit-1gb2 ON expected lossMin=10 (1E reserved for FE), got {jcOn2E2D.Turn.HpLossMin} flags={jcOn2E2D.Turn.Flags}");
+                Check(jcMultiFe2E.Turn.HpLossMin == 10 && !jcMultiFe2E.Turn.LethalUnav,
+                    $"sandpit-1gb2 multi-FE (cost 2 + cost 1 at 2E) expected lossMin=10, got {jcMultiFe2E.Turn.HpLossMin} flags={jcMultiFe2E.Turn.Flags}");
+            }
+
+            // 1h: Test C — 0-cost FranticEscape + Defend(1, 5 blk) with 1 Energy under Normality MaxCards=2 vs MaxCards=1
+            EncodedView? jcMax2On = null, jcMax1Off = null, jcMax1On = null;
+            int step1h = 0;
+            bool stop1h = false;
+            var obs1h = new ScriptedObserver
+            {
+                On = (ctx, d) =>
+                {
+                    if (d.Kind != DecisionKind.Combat || stop1h) return;
+                    Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                    ForceMoveById(foe, "LUNGING_BITE_MOVE");
+                    foe.SetMaxHpInternal(100);
+                    foe.SetCurrentHpInternal(100);
+                    SandpitPower? sp = foe.GetPower<SandpitPower>();
+                    if (sp != null) sp.SetAmount(1, silent: true);
+                    step1h++;
+                    if (step1h == 2)
+                    {
+                        // 1 Inflame played -> Normality leaves MaxCards = 2 (enough for FranticEscape(0) + Defend(1))
+                        jcMax2On = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    }
+                    else if (step1h == 3)
+                    {
+                        // 2 Inflames played -> Normality leaves MaxCards = 1 (FranticEscape(0) consumes the only slot!)
+                        jcMax1Off = EncodeOne(l, ctx, d, AllCalc3Mask);
+                        jcMax1On = EncodeOne(l, ctx, d, AllCalc4Mask);
+                        stop1h = true;
+                    }
+                },
+            };
+            EpisodeResult r1h = session.RunEpisode(new EpisodeSpec
+            {
+                Seed = "CALC4SAND009",
+                Characters = new[] { "IRONCLAD" },
+                Ascension = 10,
+                Scenario = new Scenario
+                {
+                    Name = "calc4-sandpit-maxcards",
+                    Setup = async ctx =>
+                    {
+                        await ScenarioTools.JumpToEncounter(ctx, "THE_INSATIABLE_BOSS");
+                        await ctx.Quiescence();
+                        await ClearHandAsync(ctx);
+                        ctx.LocalPlayer.Creature.SetCurrentHpInternal(12);
+                        await ScenarioTools.SetResources(ctx, 1, 0);
+                        CardModel inf1 = await ScenarioTools.AddCard(ctx, "INFLAME", PileType.Hand);
+                        CardModel inf2 = await ScenarioTools.AddCard(ctx, "INFLAME", PileType.Hand);
+                        CardModel fe = await ScenarioTools.AddCard(ctx, "FRANTIC_ESCAPE", PileType.Hand);
+                        await ScenarioTools.AddCard(ctx, "DEFEND_IRONCLAD", PileType.Hand);
+                        await ScenarioTools.AddCard(ctx, "NORMALITY", PileType.Hand);
+                        inf1.EnergyCost.SetThisTurnOrUntilPlayed(0);
+                        inf2.EnergyCost.SetThisTurnOrUntilPlayed(0);
+                        fe.EnergyCost.SetThisTurnOrUntilPlayed(0);
+                        Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                        await ScenarioTools.ApplyPower(ctx, "STRENGTH_POWER", -16, foe);
+                        if (!foe.HasPower<SandpitPower>())
+                        {
+                            SandpitPower sp = (SandpitPower)ModelDb.Power<SandpitPower>().ToMutable();
+                            sp.Target = ctx.LocalPlayer.Creature;
+                            await PowerCmd.Apply(new ThrowingPlayerChoiceContext(), sp, foe, 1m, foe, null);
+                        }
+                    },
+                    StopWhen = _ => stop1h,
+                },
+            }, new PlayCardByIdPolicy("INFLAME"), new EpisodeOptions { MaxPolicyDecisions = 6 }, obs1h);
+            Check(r1h.Abort == null && jcMax2On != null && jcMax1Off != null && jcMax1On != null, $"sandpit-1h aborted: {r1h.Abort?.Message}");
+            if (jcMax2On != null && jcMax1Off != null && jcMax1On != null)
+            {
+                CheckClean(jcMax2On, "sandpit-1h-max2-on");
+                CheckClean(jcMax1Off, "sandpit-1h-max1-off");
+                CheckClean(jcMax1On, "sandpit-1h-max1-on");
+                Check(jcMax2On.Turn.HpLossMin == 10 && !jcMax2On.Turn.LethalUnav && jcMax2On.Turn.LethalNow,
+                    $"sandpit-1h Test C (MaxCards=2) expected lossMin=10 unav=0, got lossMin={jcMax2On.Turn.HpLossMin} flags={jcMax2On.Turn.Flags}");
+                Check(jcMax1Off.Turn.HpLossMin == 10 && !jcMax1Off.Turn.LethalUnav,
+                    $"sandpit-1h Test C OFF (MaxCards=1) expected lossMin=10 unav=0, got lossMin={jcMax1Off.Turn.HpLossMin} flags={jcMax1Off.Turn.Flags}");
+                Check(jcMax1On.Turn.HpLossMin == 12 && jcMax1On.Turn.LethalUnav && jcMax1On.Turn.LethalNow,
+                    $"sandpit-1h Test C (MaxCards=1) expected lossMin=12 unav=1, got lossMin={jcMax1On.Turn.HpLossMin} flags={jcMax1On.Turn.Flags}");
+            }
+
             facts["sandpit"] = new
             {
                 unav_off = off1a?.Turn.Flags,
@@ -715,6 +972,11 @@ public static class CalcTruth4Tests
                 amt2 = on1dAmt2?.Turn.Flags,
                 extra_turn = on1eExtra?.Turn.Flags,
                 early_sc_kill = on1fEarly?.Turn.Flags,
+                joint_1e_loss = jcOn1E?.Turn.HpLossMin,
+                joint_2e_loss = jcOn2E?.Turn.HpLossMin,
+                joint_2e2d_loss = jcOn2E2D?.Turn.HpLossMin,
+                maxcards2_loss = jcMax2On?.Turn.HpLossMin,
+                maxcards1_loss = jcMax1On?.Turn.HpLossMin,
             };
         }
 
@@ -977,6 +1239,144 @@ public static class CalcTruth4Tests
                     $"eot-sc-guard expected incoming>0 EndTurnCanKill=0, got inc={scGuardOn.Turn.Incoming} flags={scGuardOn.PubFoes[0].Flags}");
             }
 
+            // 2e: WaterfallGiant + SteamEruptionPower symmetry across EOT AoE (StoneCalendar T7, TheBomb(1)) & Lightning Orb
+            EncodedView? wgScOff = null, wgScOn = null, wgBombOff = null, wgBombOn = null, wgOrbOff = null, wgOrbOn = null, wgBufOn = null;
+            bool stop2e = false;
+            var obs2e = new ScriptedObserver
+            {
+                On = (ctx, d) =>
+                {
+                    if (d.Kind != DecisionKind.Combat || stop2e) return;
+                    PlayerCombatState pcs = ctx.LocalPlayer.PlayerCombatState!;
+                    Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                    ForceMoveById(foe, "STOMP_MOVE"); // A10 16 attack dmg
+                    foe.SetMaxHpInternal(30);
+                    foe.SetCurrentHpInternal(30);
+                    TheBombPower? bp = ctx.LocalPlayer.Creature.GetPower<TheBombPower>();
+                    int savedTurn = pcs.TurnNumber;
+                    try
+                    {
+                        // (i) StoneCalendar T7 (52 AoE >= 30 HP), TheBomb at 2 (inactive)
+                        if (bp != null) bp.SetAmount(2, silent: true);
+                        pcs.TurnNumber = 7;
+                        wgScOff = EncodeOne(l, ctx, d, AllCalc3Mask);
+                        wgScOn = EncodeOne(l, ctx, d, AllCalc4Mask);
+
+                        // (ii) TheBomb(1) (40 AoE >= 30 HP), Turn 2 (StoneCalendar inactive)
+                        pcs.TurnNumber = 2;
+                        if (bp != null) bp.SetAmount(1, silent: true);
+                        wgBombOff = EncodeOne(l, ctx, d, AllCalc3Mask);
+                        wgBombOn = EncodeOne(l, ctx, d, AllCalc4Mask);
+
+                        // (iii) Lightning Orb (3 passive dmg >= 3 HP), Turn 2, TheBomb at 2 (inactive)
+                        if (bp != null) bp.SetAmount(2, silent: true);
+                        foe.SetMaxHpInternal(3);
+                        foe.SetCurrentHpInternal(3);
+                        wgOrbOff = EncodeOne(l, ctx, d, AllCalc3Mask);
+                        wgOrbOn = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    }
+                    finally
+                    {
+                        pcs.TurnNumber = savedTurn;
+                    }
+                    stop2e = true;
+                },
+            };
+            EpisodeResult r2e = session.RunEpisode(new EpisodeSpec
+            {
+                Seed = "CALC4EOA0006",
+                Characters = new[] { "DEFECT" },
+                Ascension = 10,
+                Scenario = new Scenario
+                {
+                    Name = "calc4-waterfall-steam-eot",
+                    Setup = async ctx =>
+                    {
+                        await ScenarioTools.GiveRelic(ctx, "STONE_CALENDAR");
+                        await ScenarioTools.JumpToEncounter(ctx, "WATERFALL_GIANT_BOSS");
+                        await ctx.Quiescence();
+                        await ClearHandAsync(ctx);
+                        Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                        await ScenarioTools.ApplyPower(ctx, "STEAM_ERUPTION_POWER", 20, foe);
+                        TheBombPower bp = (TheBombPower)ModelDb.Power<TheBombPower>().ToMutable();
+                        bp.SetDamage(40m);
+                        await PowerCmd.Apply(new ThrowingPlayerChoiceContext(), bp, ctx.LocalPlayer.Creature, 2m, ctx.LocalPlayer.Creature, null);
+                    },
+                    StopWhen = _ => stop2e,
+                },
+            }, new FirstActionPolicy(), new EpisodeOptions { MaxPolicyDecisions = 5 }, obs2e);
+            Check(r2e.Abort == null && wgScOff != null && wgScOn != null && wgBombOff != null && wgBombOn != null && wgOrbOff != null && wgOrbOn != null,
+                $"eot-2e aborted: {r2e.Abort?.Message}");
+            if (wgScOff != null && wgScOn != null && wgBombOff != null && wgBombOn != null && wgOrbOff != null && wgOrbOn != null)
+            {
+                CheckClean(wgScOff, "eot-wg-sc-off");
+                CheckClean(wgScOn, "eot-wg-sc-on");
+                CheckClean(wgBombOff, "eot-wg-bomb-off");
+                CheckClean(wgBombOn, "eot-wg-bomb-on");
+                CheckClean(wgOrbOff, "eot-wg-orb-off");
+                CheckClean(wgOrbOn, "eot-wg-orb-on");
+                Check(wgScOff.Turn.Incoming == 16 && wgScOn.Turn.Incoming == 0 && wgScOn.Foes[0].IncomingFrom == 0 && wgScOn.Turn.HpLossNow == 0
+                    && wgScOn.Foes[0].Guarded && !wgScOn.Foes[0].Kill && !wgScOn.PubFoes[0].EndTurnCanKill,
+                    $"eot-wg-sc expected OFF inc=16, ON inc=0 Guarded=1 Kill=0 EndTurnCanKill=0; got off={wgScOff.Turn.Incoming} on={wgScOn.Turn.Incoming} fFlags={wgScOn.Foes[0].Flags} pFlags={wgScOn.PubFoes[0].Flags}");
+                Check(wgBombOff.Turn.Incoming == 16 && wgBombOn.Turn.Incoming == 0 && wgBombOn.Foes[0].IncomingFrom == 0 && wgBombOn.Turn.HpLossNow == 0,
+                    $"eot-wg-bomb expected OFF inc=16, ON inc=0; got off={wgBombOff.Turn.Incoming} on={wgBombOn.Turn.Incoming}");
+                Check(wgOrbOff.Turn.Incoming == 0 && wgOrbOn.Turn.Incoming == 0 && wgOrbOn.Foes[0].IncomingFrom == 0 && wgOrbOn.Turn.HpLossNow == 0,
+                    $"eot-wg-orb expected OFF inc=0, ON inc=0 (symmetric); got off={wgOrbOff.Turn.Incoming} on={wgOrbOn.Turn.Incoming}");
+            }
+
+            // 2e-guard: WaterfallGiant + SteamEruptionPower + BufferPower(1) MUST still NOT be zeroed by StoneCalendar T7
+            bool stop2eg = false;
+            var obs2eg = new ScriptedObserver
+            {
+                On = (ctx, d) =>
+                {
+                    if (d.Kind != DecisionKind.Combat || stop2eg) return;
+                    PlayerCombatState pcs = ctx.LocalPlayer.PlayerCombatState!;
+                    Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                    ForceMoveById(foe, "STOMP_MOVE");
+                    foe.SetMaxHpInternal(30);
+                    foe.SetCurrentHpInternal(30);
+                    int savedTurn = pcs.TurnNumber;
+                    try
+                    {
+                        pcs.TurnNumber = 7;
+                        wgBufOn = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    }
+                    finally
+                    {
+                        pcs.TurnNumber = savedTurn;
+                    }
+                    stop2eg = true;
+                },
+            };
+            EpisodeResult r2eg = session.RunEpisode(new EpisodeSpec
+            {
+                Seed = "CALC4EOA0007",
+                Characters = new[] { "IRONCLAD" },
+                Ascension = 10,
+                Scenario = new Scenario
+                {
+                    Name = "calc4-waterfall-steam-buffer",
+                    Setup = async ctx =>
+                    {
+                        await ScenarioTools.GiveRelic(ctx, "STONE_CALENDAR");
+                        await ScenarioTools.JumpToEncounter(ctx, "WATERFALL_GIANT_BOSS");
+                        await ctx.Quiescence();
+                        await ClearHandAsync(ctx);
+                        Creature foe = ScenarioTools.CombatState(ctx)._enemies[0];
+                        await ScenarioTools.ApplyPower(ctx, "STEAM_ERUPTION_POWER", 20, foe);
+                        await ScenarioTools.ApplyPower(ctx, "BUFFER_POWER", 1, foe);
+                    },
+                    StopWhen = _ => stop2eg,
+                },
+            }, new FirstActionPolicy(), new EpisodeOptions { MaxPolicyDecisions = 5 }, obs2eg);
+            Check(r2eg.Abort == null && wgBufOn != null, $"eot-2eg aborted: {r2eg.Abort?.Message}");
+            if (wgBufOn != null)
+            {
+                CheckClean(wgBufOn, "eot-wg-buf-on");
+                Check(wgBufOn.Turn.Incoming == 16, $"eot-wg-buf expected incoming=16 (Buffer guards EOT kill), got {wgBufOn.Turn.Incoming}");
+            }
+
             facts["eot_aoe"] = new
             {
                 sc_t6_inc = scT6On?.Turn.Incoming,
@@ -985,6 +1385,10 @@ public static class CalcTruth4Tests
                 bomb1_on_inc = bomb1On?.Turn.Incoming,
                 flagon_empty_on_inc = sfEmptyOn?.Turn.Incoming,
                 sc_guard_inc = scGuardOn?.Turn.Incoming,
+                wg_sc_on_inc = wgScOn?.Turn.Incoming,
+                wg_bomb_on_inc = wgBombOn?.Turn.Incoming,
+                wg_orb_on_inc = wgOrbOn?.Turn.Incoming,
+                wg_buf_on_inc = wgBufOn?.Turn.Incoming,
             };
         }
 
@@ -1053,9 +1457,10 @@ public static class CalcTruth4Tests
                     $"pubv2-ts NoCalc ON expected guarded 0/0, got flags={tsNoCalcOn.PubFoes[0].Flags}");
             }
 
-            // 3b: LavaLamp & MusicBox TriggerArmed bit
+            // 3b: LavaLamp, MusicBox & CentennialPuzzle TriggerArmed bit
             int lavaId = l.Vocab.Id("relic", "LAVA_LAMP");
             int musicId = l.Vocab.Id("relic", "MUSIC_BOX");
+            int centennialId = l.Vocab.Id("relic", "CENTENNIAL_PUZZLE");
             EncodedView? armOff = null, armOn = null, disarmedOn = null;
             bool stop3b = false;
             var obs3b = new ScriptedObserver
@@ -1065,13 +1470,16 @@ public static class CalcTruth4Tests
                     if (d.Kind != DecisionKind.Combat || stop3b) return;
                     LavaLamp ll = ctx.LocalPlayer.Relics.OfType<LavaLamp>().First();
                     MusicBox mb = ctx.LocalPlayer.Relics.OfType<MusicBox>().First();
+                    CentennialPuzzle cp = ctx.LocalPlayer.Relics.OfType<CentennialPuzzle>().First();
                     armOff = EncodeOne(l, ctx, d, AllCalc3Mask);
                     armOn = EncodeOne(l, ctx, d, AllCalc4Mask);
                     ll._tookDamageThisCombat = true;
                     mb._wasUsedThisTurn = true;
+                    cp._usedThisCombat = true;
                     disarmedOn = EncodeOne(l, ctx, d, AllCalc4Mask);
                     ll._tookDamageThisCombat = false;
                     mb._wasUsedThisTurn = false;
+                    cp._usedThisCombat = false;
                     stop3b = true;
                 },
             };
@@ -1087,6 +1495,7 @@ public static class CalcTruth4Tests
                     {
                         await ScenarioTools.GiveRelic(ctx, "LAVA_LAMP");
                         await ScenarioTools.GiveRelic(ctx, "MUSIC_BOX");
+                        await ScenarioTools.GiveRelic(ctx, "CENTENNIAL_PUZZLE");
                         await ScenarioTools.JumpToEncounter(ctx, "NIBBITS_WEAK");
                         await ctx.Quiescence();
                     },
@@ -1099,12 +1508,12 @@ public static class CalcTruth4Tests
                 CheckClean(armOff, "pubv2-armed-off");
                 CheckClean(armOn, "pubv2-armed-on");
                 CheckClean(disarmedOn, "pubv2-disarmed-on");
-                Check(!HasRelicTriggerArmed(armOff.View, lavaId) && !HasRelicTriggerArmed(armOff.View, musicId),
-                    "pubv2-armed OFF must keep LavaLamp/MusicBox TriggerArmed=0");
-                Check(HasRelicTriggerArmed(armOn.View, lavaId) && HasRelicTriggerArmed(armOn.View, musicId),
-                    "pubv2-armed ON must set LavaLamp/MusicBox TriggerArmed=1");
-                Check(!HasRelicTriggerArmed(disarmedOn.View, lavaId) && !HasRelicTriggerArmed(disarmedOn.View, musicId),
-                    "pubv2-disarmed ON must clear LavaLamp/MusicBox TriggerArmed=0");
+                Check(!HasRelicTriggerArmed(armOff.View, lavaId) && !HasRelicTriggerArmed(armOff.View, musicId) && !HasRelicTriggerArmed(armOff.View, centennialId),
+                    "pubv2-armed OFF must keep LavaLamp/MusicBox/CentennialPuzzle TriggerArmed=0");
+                Check(HasRelicTriggerArmed(armOn.View, lavaId) && HasRelicTriggerArmed(armOn.View, musicId) && HasRelicTriggerArmed(armOn.View, centennialId),
+                    "pubv2-armed ON must set LavaLamp/MusicBox/CentennialPuzzle TriggerArmed=1");
+                Check(!HasRelicTriggerArmed(disarmedOn.View, lavaId) && !HasRelicTriggerArmed(disarmedOn.View, musicId) && !HasRelicTriggerArmed(disarmedOn.View, centennialId),
+                    "pubv2-disarmed ON must clear LavaLamp/MusicBox/CentennialPuzzle TriggerArmed=0");
             }
 
             facts["pubv2"] = new
@@ -1114,6 +1523,7 @@ public static class CalcTruth4Tests
                 adaptable_nocalc_flags = tsNoCalcOn?.PubFoes[0].Flags,
                 lava_armed_on = armOn != null && HasRelicTriggerArmed(armOn.View, lavaId),
                 music_armed_on = armOn != null && HasRelicTriggerArmed(armOn.View, musicId),
+                centennial_armed_on = armOn != null && HasRelicTriggerArmed(armOn.View, centennialId),
             };
         }
 
@@ -1246,7 +1656,7 @@ public static class CalcTruth4Tests
                 options: new EpisodeOptions { MaxPolicyDecisions = 10 }, observer: obs4c);
             Check(r4c.Abort == null && stop4c, $"TeaMaster scenario failed (abort={r4c.Abort?.Message})");
 
-            // 4d: ThermaeNonupeipe
+            // 4d: ThermaeNonupeipe (incl. DRINK_WATERS random DrinkRelic)
             int towelId = l.Vocab.Id("relic", "BATH_TOWEL");
             int robesId = l.Vocab.Id("relic", "BATH_ROBES");
             int thermaeRows = 0;
@@ -1255,7 +1665,7 @@ public static class CalcTruth4Tests
             {
                 On = (ctx, d) =>
                 {
-                    if (stop4d || d.Kind != DecisionKind.Event || d.Context is not EventContext ec || ec.Event is not ThermaeNonupeipe)
+                    if (stop4d || d.Kind != DecisionKind.Event || d.Context is not EventContext ec || ec.Event is not ThermaeNonupeipe tn)
                     {
                         return;
                     }
@@ -1265,12 +1675,18 @@ public static class CalcTruth4Tests
                     CheckClean(off, "thermae-off");
                     CheckClean(on, "thermae-on");
                     Check(SameLegacyRefs(off.View, on.View), "ThermaeNonupeipe: legacy REFS altered!");
+                    Check(!off.StructRefs.Any(r => r.Role == StructRefRole.EventLoseRelic || r.Role == StructRefRole.EventGainRelic),
+                        "ThermaeNonupeipe OFF must emit 0 EventLoseRelic/EventGainRelic rows");
+                    Check(tn._drinkRelic != null, "ThermaeNonupeipe._drinkRelic was null");
+                    int drinkId = tn._drinkRelic != null ? l.Vocab.Model("relic", tn._drinkRelic) : 0;
                     List<StructRefRow> gains = on.StructRefs.Where(r => r.Role == StructRefRole.EventGainRelic).ToList();
                     thermaeRows = gains.Count;
-                    Check(gains.Count == 2
-                        && gains.Any(r => r.OwnerRow == 0 && r.VocabId == towelId)
-                        && gains.Any(r => r.OwnerRow == 1 && r.VocabId == robesId),
-                        $"ThermaeNonupeipe expected 2 EventGainRelic rows (BATH_TOWEL, BATH_ROBES), got count={gains.Count}");
+                    Check(gains.Count == 3
+                        && gains.Any(r => r.OwnerTable == T.Options && r.OwnerRow == 0 && r.VocabId == towelId && r.Count == 1)
+                        && gains.Any(r => r.OwnerTable == T.Options && r.OwnerRow == 1 && r.VocabId == robesId && r.Count == 1)
+                        && drinkId > 1
+                        && gains.Any(r => r.OwnerTable == T.Options && r.OwnerRow == 2 && r.VocabId == drinkId && r.Count == 1),
+                        $"ThermaeNonupeipe expected 3 EventGainRelic rows (BATH_TOWEL, BATH_ROBES, {tn._drinkRelic?.Id.Entry}), got count={gains.Count}");
                 },
             };
             EpisodeResult r4d = ScenarioRunner.Run(session, "calc4-thermae", async ctx =>
@@ -1282,7 +1698,51 @@ public static class CalcTruth4Tests
                 options: new EpisodeOptions { MaxPolicyDecisions = 10 }, observer: obs4d);
             Check(r4d.Abort == null && stop4d, $"ThermaeNonupeipe scenario failed (abort={r4d.Abort?.Message})");
 
-            facts["struct_refs"] = new { relic_trader_lose = rtLoseCnt, relic_trader_gain = rtGainCnt, wuppy = wuppyRows, tea_master = teaRows, thermae = thermaeRows };
+            // 4e: RanwidTheElder (RELIC option -> EventLoseRelic role 6)
+            int ranwidLoseRows = 0;
+            bool stop4e = false;
+            var obs4e = new ScriptedObserver
+            {
+                On = (ctx, d) =>
+                {
+                    if (stop4e || d.Kind != DecisionKind.Event || d.Context is not EventContext ec || ec.Event is not RanwidTheElder)
+                    {
+                        return;
+                    }
+                    stop4e = true;
+                    EncodedView off = EncodeOne(l, ctx, d, AllCalc3Mask);
+                    EncodedView on = EncodeOne(l, ctx, d, AllCalc4Mask);
+                    CheckClean(off, "ranwid-off");
+                    CheckClean(on, "ranwid-on");
+                    Check(SameLegacyRefs(off.View, on.View), "RanwidTheElder: legacy REFS altered!");
+                    Check(!off.StructRefs.Any(r => r.Role == StructRefRole.EventLoseRelic || r.Role == StructRefRole.EventGainRelic),
+                        "RanwidTheElder OFF must emit 0 EventLoseRelic/EventGainRelic rows");
+                    EventOptionInfo? relicOpt = ec.Options.FirstOrDefault(o => o.TextKey == "RANWID_THE_ELDER.pages.INITIAL.options.RELIC");
+                    RelicModel? offeredLose = relicOpt?.Models.OfType<RelicModel>().FirstOrDefault();
+                    Check(relicOpt != null && offeredLose != null, "RanwidTheElder expected RELIC option with RelicModel hover tip");
+                    int wantLoseId = offeredLose != null ? l.Vocab.Model("relic", offeredLose) : 0;
+                    bool isOwnedTradable = offeredLose != null && ctx.LocalPlayer.Relics.Any(r => r.IsTradable && r.Id.Entry == offeredLose.Id.Entry);
+                    Check(isOwnedTradable, $"RanwidTheElder lose relic {offeredLose?.Id.Entry} not among owned tradable relics");
+                    List<StructRefRow> loses = on.StructRefs.Where(r => r.Role == StructRefRole.EventLoseRelic).ToList();
+                    List<StructRefRow> gains = on.StructRefs.Where(r => r.Role == StructRefRole.EventGainRelic).ToList();
+                    ranwidLoseRows = loses.Count;
+                    Check(loses.Count == 1 && gains.Count == 0 && relicOpt != null && wantLoseId > 1
+                        && loses[0].OwnerTable == T.Options && loses[0].OwnerRow == relicOpt.Index && loses[0].VocabId == wantLoseId && loses[0].Count == 1,
+                        $"RanwidTheElder expected 1 EventLoseRelic on opt {relicOpt?.Index} ({offeredLose?.Id.Entry}), got loses={loses.Count} gains={gains.Count}");
+                },
+            };
+            EpisodeResult r4e = ScenarioRunner.Run(session, "calc4-ranwid", async ctx =>
+            {
+                await PlayerCmd.GainGold(200m, ctx.LocalPlayer);
+                await ScenarioTools.GivePotion(ctx, "FIRE_POTION");
+                await ScenarioTools.GiveRelic(ctx, "ANCHOR");
+                await ScenarioTools.GiveRelic(ctx, "LANTERN");
+                await ScenarioTools.JumpToEvent(ctx, "RANWID_THE_ELDER");
+            }, character: "IRONCLAD", policy: new FirstActionPolicy(), stopWhen: _ => stop4e,
+                options: new EpisodeOptions { MaxPolicyDecisions = 10 }, observer: obs4e);
+            Check(r4e.Abort == null && stop4e, $"RanwidTheElder scenario failed (abort={r4e.Abort?.Message})");
+
+            facts["struct_refs"] = new { relic_trader_lose = rtLoseCnt, relic_trader_gain = rtGainCnt, wuppy = wuppyRows, tea_master = teaRows, thermae = thermaeRows, ranwid_lose = ranwidLoseRows };
         }
 
         ok = failures.Count == 0;
