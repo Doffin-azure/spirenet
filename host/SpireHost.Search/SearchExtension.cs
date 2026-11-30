@@ -175,7 +175,9 @@ public sealed class SearchExtension : IServeExtension
     /// Fair-play gate deciding whether FORK is permitted at <paramref name="decision"/>.
     /// Combat decisions allow fight-mode or game-mode forks (subject to fork-room scoping in fight-mode children).
     /// Non-combat decisions require <see cref="SearchWire.FlagGame"/> and strictly exclude <see cref="DecisionKind.Crystal"/>
-    /// (hidden fogged grid) and <see cref="DecisionKind.Reward"/> (unopened pre-populated CardReward._cards).
+    /// (hidden fogged grid), <see cref="DecisionKind.Reward"/> (unopened pre-populated CardReward._cards),
+    /// <see cref="DecisionKind.Treasure"/> (unopened pre-generated chest relics), and <see cref="DecisionKind.Event"/>
+    /// (events that pre-roll and cache hidden state/rewards in EventModel fields on room entry).
     /// </summary>
     public static bool CanForkAt(
         Decision decision,
@@ -194,7 +196,7 @@ public sealed class SearchExtension : IServeExtension
         {
             return false;
         }
-        return decision.Kind != DecisionKind.Crystal && decision.Kind != DecisionKind.Reward;
+        return decision.Kind is not (DecisionKind.Crystal or DecisionKind.Reward or DecisionKind.Treasure or DecisionKind.Event);
     }
 
     // ---------------------------------------------------------------------------------------------- FORK

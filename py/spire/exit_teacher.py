@@ -114,17 +114,15 @@ def make_scout_seed(stream: SeedStream) -> str:
 # =========================================================================== teacher config & filters
 
 
-# Non-combat kinds eligible for fair-play Macro ExIt (Kind.CRYSTAL & Kind.REWARD strictly excluded!)
+# Non-combat kinds eligible for fair-play Macro ExIt (Kind.CRYSTAL, REWARD, TREASURE & EVENT strictly excluded!)
 MACRO_ELIGIBLE_KINDS = frozenset(
     {
         Kind.CARD_REWARD,
-        Kind.EVENT,
         Kind.SHOP,
         Kind.REST,
         Kind.MAP,
         Kind.CARD_SELECT,
         Kind.BUNDLE,
-        Kind.TREASURE,
     }
 )
 MACRO_CARD_SELECT_SUBS = frozenset(
@@ -534,7 +532,7 @@ def should_trigger_macro(
     probe_u: float = 1.0,
     act_idx: int = 0,
 ) -> tuple[bool, str]:
-    """Fair-play Macro ExIt trigger (excludes CRYSTAL/REWARD; MAP triggers ONLY on greedy_gp < 0.70)."""
+    """Fair-play Macro ExIt trigger (excludes CRYSTAL/REWARD/TREASURE/EVENT; MAP triggers ONLY on greedy_gp < 0.70)."""
     if not (cfg.enable_macro or cfg.macro_v3) or n_unique <= 1:
         return False, ""
     if kind not in MACRO_ELIGIBLE_KINDS or kind not in cfg.macro_kinds:

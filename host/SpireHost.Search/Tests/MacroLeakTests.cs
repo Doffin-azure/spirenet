@@ -32,8 +32,8 @@ namespace SpireHost.Search.Tests;
 ///      unvisited current-Act RoomSet suffixes, future Acts, and active EventRoom.LocalMutableEvent.Rng) BEFORE
 ///      resampling with seed 3003, while leakB resamples the untouched truth with the same seed 3003;
 ///   3. rerand2 (seed 7007) genuinely diverges from leakB and from truth;
-///   4. SearchExtension.CanForkAt refuses DecisionKind.Reward and DecisionKind.Crystal even with FlagGame,
-///      refuses non-combat screens without FlagGame, and allows non-combat screens with FlagGame.
+///   4. SearchExtension.CanForkAt refuses DecisionKind.Reward, Crystal, Treasure, and Event even with FlagGame,
+///      refuses non-combat screens without FlagGame, and allows safe non-combat screens with FlagGame.
 ///
 /// --mode macro-leak runs on BOTH Windows and Linux (deterministic episode replay to the exact target decision);
 /// --mode macro-fork-leak runs on Linux using real OS fork() children.
@@ -90,7 +90,7 @@ public static class MacroLeakTests
         int ascension = a.GetInt("ascension", 10);
         int horizonDecisions = a.GetInt("horizon-decisions", 260);
         string seedBase = a.Get("seed-base", "MACROLEAK");
-        string[] targetKinds = a.Get("kinds", "Map,CardReward,Shop,Rest,Event").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string[] targetKinds = a.Get("kinds", "Map,CardReward,Shop,Rest").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         string[] lineups = a.Get("lineups", "SILENT").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
         EpisodeOptions options = DriverCommands.EpisodeOptionsFrom(a);
@@ -492,7 +492,7 @@ public static class MacroLeakTests
         {
             return false;
         }
-        if (d.Kind == DecisionKind.Crystal || d.Kind == DecisionKind.Reward)
+        if (d.Kind is DecisionKind.Crystal or DecisionKind.Reward or DecisionKind.Treasure or DecisionKind.Event)
         {
             return false;
         }
@@ -515,9 +515,9 @@ public static class MacroLeakTests
         bool okNoGame = !SearchExtension.CanForkAt(d, SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
         if (okNoGame) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
 
-        // 2. Reward & Crystal MUST be refused even WITH FlagGame; other non-combat screens allowed WITH FlagGame
+        // 2. Reward, Crystal, Treasure & Event MUST be refused even WITH FlagGame; other non-combat screens allowed WITH FlagGame
         bool canGame = SearchExtension.CanForkAt(d, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
-        bool expected = d.Kind != DecisionKind.Reward && d.Kind != DecisionKind.Crystal;
+        bool expected = d.Kind is not (DecisionKind.Reward or DecisionKind.Crystal or DecisionKind.Treasure or DecisionKind.Event);
         if (canGame == expected) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
 
         // 3. Explicit Crystal refusal check using a synthetic Decision(DecisionKind.Crystal, null)
@@ -529,6 +529,16 @@ public static class MacroLeakTests
         Decision synthReward = new Decision(DecisionKind.Reward, null) { Episode = ctx };
         bool okReward = !SearchExtension.CanForkAt(synthReward, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
         if (okReward) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
+
+        // 5. Explicit Treasure refusal check using a synthetic Decision(DecisionKind.Treasure, null)
+        Decision synthTreasure = new Decision(DecisionKind.Treasure, null) { Episode = ctx };
+        bool okTreasure = !SearchExtension.CanForkAt(synthTreasure, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
+        if (okTreasure) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
+
+        // 6. Explicit Event refusal check using a synthetic Decision(DecisionKind.Event, null)
+        Decision synthEvent = new Decision(DecisionKind.Event, null) { Episode = ctx };
+        bool okEvent = !SearchExtension.CanForkAt(synthEvent, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
+        if (okEvent) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
     }
 
     /// <summary>

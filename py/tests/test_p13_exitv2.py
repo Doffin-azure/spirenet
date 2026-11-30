@@ -402,6 +402,8 @@ def test_exit_teacher_macro_defaults_triggers_and_fair_play() -> None:
     assert cfg_off.macro_map_uncertain == pytest.approx(0.70)
     assert Kind.CRYSTAL not in MACRO_ELIGIBLE_KINDS
     assert Kind.REWARD not in MACRO_ELIGIBLE_KINDS
+    assert Kind.TREASURE not in MACRO_ELIGIBLE_KINDS
+    assert Kind.EVENT not in MACRO_ELIGIBLE_KINDS
 
     # Off by default: never triggers macro
     assert not should_trigger_macro(
@@ -410,8 +412,8 @@ def test_exit_teacher_macro_defaults_triggers_and_fair_play() -> None:
     )[0]
 
     cfg_on = ExitTeacherConfig(enable_macro=True)
-    # CRYSTAL & REWARD strictly refused even with enable_macro=True
-    for bad_kind in (Kind.CRYSTAL, Kind.REWARD):
+    # CRYSTAL, REWARD, TREASURE & EVENT strictly refused even with enable_macro=True
+    for bad_kind in (Kind.CRYSTAL, Kind.REWARD, Kind.TREASURE, Kind.EVENT):
         assert not should_trigger_macro(
             kind=bad_kind, kind_sub=0, room_name="Event", event_flags=int(EventFlag.ANCIENT), gold=300,
             n_unique=4, greedy_gp=0.30, cur_pwin=0.50, macro_decs_episode=0, shop_decs_visit=0, cfg=cfg_on,
@@ -429,11 +431,11 @@ def test_exit_teacher_macro_defaults_triggers_and_fair_play() -> None:
         cfg=ExitTeacherConfig(enable_macro=True, macro_enable_map=True),
     ) == (True, "map_fork")
 
-    # Ancient relic always triggers (below skip_pwin)
+    # Boss card reward triggers (below skip_pwin)
     assert should_trigger_macro(
-        kind=Kind.EVENT, kind_sub=0, room_name="Event", event_flags=int(EventFlag.ANCIENT), gold=99,
+        kind=Kind.CARD_REWARD, kind_sub=0, room_name="Boss", event_flags=0, gold=99,
         n_unique=3, greedy_gp=0.98, cur_pwin=0.70, macro_decs_episode=0, shop_decs_visit=0, cfg=cfg_on,
-    ) == (True, "ancient_relic")
+    ) == (True, "card_reward_boss")
 
     # Candidate reservation works cleanly across ALL 8 macro screen kinds (SHOP, CARD_REWARD, REST, EVENT, MAP, CARD_SELECT, BUNDLE, TREASURE)
     reps_cr = [
@@ -614,25 +616,23 @@ def test_macro_v3_defaults_and_triggers() -> None:
     # v3 enabled standalone (even without enable_macro=True)
     cfg_v3 = ExitTeacherConfig(macro_v3=True)
 
-    # Every Ancient / Relic EVENT triggers in Acts 1, 2, 3 even at high confidence & pwin
+    # EVENT (including Ancient) and TREASURE strictly excluded even under macro_v3=True
     for a_idx in (0, 1, 2):
         assert should_trigger_macro(
             kind=Kind.EVENT, kind_sub=0, room_name="Event", event_flags=int(EventFlag.ANCIENT), gold=0,
             n_unique=3, greedy_gp=0.99, cur_pwin=0.99, macro_decs_episode=0, shop_decs_visit=0,
             cfg=cfg_v3, act_idx=a_idx,
-        ) == (True, "ancient_relic")
-
-    # Non-Ancient EVENT keeps uncertainty & skip_pwin gates
-    assert should_trigger_macro(
-        kind=Kind.EVENT, kind_sub=0, room_name="Event", event_flags=0, gold=100,
-        n_unique=3, greedy_gp=0.95, cur_pwin=0.80, macro_decs_episode=0, shop_decs_visit=0,
-        cfg=cfg_v3, act_idx=2,
-    ) == (False, "")
-    assert should_trigger_macro(
-        kind=Kind.EVENT, kind_sub=0, room_name="Event", event_flags=0, gold=100,
-        n_unique=3, greedy_gp=0.70, cur_pwin=0.80, macro_decs_episode=0, shop_decs_visit=0,
-        cfg=cfg_v3, act_idx=2,
-    ) == (True, "event_uncertain")
+        ) == (False, "")
+        assert should_trigger_macro(
+            kind=Kind.EVENT, kind_sub=0, room_name="Event", event_flags=0, gold=100,
+            n_unique=3, greedy_gp=0.50, cur_pwin=0.50, macro_decs_episode=0, shop_decs_visit=0,
+            cfg=cfg_v3, act_idx=a_idx,
+        ) == (False, "")
+        assert should_trigger_macro(
+            kind=Kind.TREASURE, kind_sub=0, room_name="Treasure", event_flags=0, gold=100,
+            n_unique=2, greedy_gp=0.40, cur_pwin=0.50, macro_decs_episode=0, shop_decs_visit=0,
+            cfg=cfg_v3, act_idx=a_idx,
+        ) == (False, "")
 
     # Act 3 (act_idx=2): EVERY REST, CARD_REWARD, and funded SHOP triggers even at greedy_gp=0.99, cur_pwin=0.99
     assert should_trigger_macro(
@@ -685,8 +685,8 @@ def test_macro_v3_defaults_and_triggers() -> None:
             cfg=cfg_v3, act_idx=a_idx,
         ) == (False, "")
 
-    # REWARD & CRYSTAL strictly refused even in Act 3; episode cap & n_unique<=1 respected
-    for banned in (Kind.REWARD, Kind.CRYSTAL):
+    # REWARD, CRYSTAL, TREASURE & EVENT strictly refused even in Act 3; episode cap & n_unique<=1 respected
+    for banned in (Kind.REWARD, Kind.CRYSTAL, Kind.TREASURE, Kind.EVENT):
         assert banned not in MACRO_ELIGIBLE_KINDS
         assert should_trigger_macro(
             kind=banned, kind_sub=0, room_name="Boss", event_flags=int(EventFlag.ANCIENT), gold=500,

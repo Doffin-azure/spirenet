@@ -331,21 +331,24 @@ def test_stage3_confirmation_and_candidate_slot_reservation() -> None:
 
 def test_macro_kinds_fair_play_and_horizon_modes() -> None:
     """Verify --macro-kinds fair-play bans, macro_min_pwin, and all 4 macro_horizon_modes."""
-    kinds, has_map = parse_macro_kinds("card_reward, SHOP , rest, event")
-    assert kinds == frozenset({int(Kind.CARD_REWARD), int(Kind.SHOP), int(Kind.REST), int(Kind.EVENT)})
+    kinds, has_map = parse_macro_kinds("card_reward, SHOP , rest, bundle")
+    assert kinds == frozenset({int(Kind.CARD_REWARD), int(Kind.SHOP), int(Kind.REST), int(Kind.BUNDLE)})
     assert has_map is False
 
     kinds_map, has_map2 = parse_macro_kinds("CARD_REWARD,MAP")
     assert int(Kind.MAP) in kinds_map and has_map2 is True
 
-    # STRICT FAIR-PLAY BANS
-    for bad in ("CRYSTAL", "REWARD", "CARD_REWARD,CRYSTAL", "COMBAT", "", "BOGUS"):
+    # STRICT FAIR-PLAY BANS (CRYSTAL, REWARD, TREASURE, EVENT)
+    for bad in ("CRYSTAL", "REWARD", "TREASURE", "EVENT", "CARD_REWARD,CRYSTAL", "CARD_REWARD,EVENT", "COMBAT", "", "BOGUS"):
         with pytest.raises(ValueError):
             parse_macro_kinds(bad)
 
     # Double fair-play defense even if manually constructed
-    cfg_bad = ExitTeacherConfig(enable_macro=True, macro_kinds=frozenset({int(Kind.CRYSTAL), int(Kind.REWARD)}))
-    for k in (Kind.CRYSTAL, Kind.REWARD):
+    cfg_bad = ExitTeacherConfig(
+        enable_macro=True,
+        macro_kinds=frozenset({int(Kind.CRYSTAL), int(Kind.REWARD), int(Kind.TREASURE), int(Kind.EVENT)}),
+    )
+    for k in (Kind.CRYSTAL, Kind.REWARD, Kind.TREASURE, Kind.EVENT):
         assert should_trigger_macro(
             kind=k, kind_sub=0, room_name="Event", event_flags=int(EventFlag.ANCIENT), gold=300,
             n_unique=4, greedy_gp=0.30, cur_pwin=0.50, macro_decs_episode=0, shop_decs_visit=0, cfg=cfg_bad,
