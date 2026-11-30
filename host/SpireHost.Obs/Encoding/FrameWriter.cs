@@ -44,6 +44,24 @@ public sealed class FrameWriter
     private int[] _structRefOrder = new int[32];
     private int _structRefRows;
 
+    // extension tables PUB_RUN (21), PUB_CARD_META (22), PUB_FOE_PASSIVE (23), PUB_CARD_ROW_EXTRA (24),
+    // PUB_MAP_NODE_ODDS (25), PUB_PARENT_MENU (26) (CONTRACT_INPUT_1129.md): written only by Build(..., publicInputsV2: true)
+    private readonly int[] _pubRun = new int[SchemaX1.PubRunMaxRows * SchemaX1.PubRunNCols];
+    private int _pubRunRows;
+    private int[] _pubCardMeta = new int[SchemaX1.PubCardMetaNCols * 32];
+    private int[] _pubCardMetaOrder = new int[32];
+    private int _pubCardMetaRows;
+    private readonly int[] _pubFoePassive = new int[SchemaX1.PubFoePassiveMaxRows * SchemaX1.PubFoePassiveNCols];
+    private int _pubFoePassiveRows;
+    private int[] _pubCardRowExtra = new int[SchemaX1.PubCardRowExtraNCols * 32];
+    private int[] _pubCardRowExtraOrder = new int[32];
+    private int _pubCardRowExtraRows;
+    private readonly int[] _pubMapNodeOdds = new int[SchemaX1.PubMapNodeOddsMaxRows * SchemaX1.PubMapNodeOddsNCols];
+    private int _pubMapNodeOddsRows;
+    private int[] _pubParentMenu = new int[SchemaX1.PubParentMenuNCols * 32];
+    private int[] _pubParentMenuOrder = new int[32];
+    private int _pubParentMenuRows;
+
     // VARS staging: rows + sort keys
     private int[] _vars = new int[256 * 8];
     private long[] _varKeys = new long[256];
@@ -79,6 +97,12 @@ public sealed class FrameWriter
         _forecastRows = 0;
         Array.Clear(_calcRows);
         _structRefRows = 0;
+        _pubRunRows = 0;
+        _pubCardMetaRows = 0;
+        _pubFoePassiveRows = 0;
+        _pubCardRowExtraRows = 0;
+        _pubMapNodeOddsRows = 0;
+        _pubParentMenuRows = 0;
         Array.Clear(Global);
         Array.Clear(Header);
         _varCount = 0;
@@ -189,6 +213,210 @@ public sealed class FrameWriter
             }
         }
         return 0;
+    }
+
+    public int PubRunCount => _pubRunRows;
+    public int PubCardMetaCount => _pubCardMetaRows;
+    public int PubFoePassiveCount => _pubFoePassiveRows;
+    public int PubCardRowExtraCount => _pubCardRowExtraRows;
+    public int PubMapNodeOddsCount => _pubMapNodeOddsRows;
+    public int PubParentMenuCount => _pubParentMenuRows;
+
+    /// <summary>Appends the single PUB_RUN row (table 21, 12 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddPubRunRow()
+    {
+        if (_pubRunRows >= SchemaX1.PubRunMaxRows)
+        {
+            throw new InvalidOperationException($"PUB_RUN table {SchemaX1.PubRunTable}: more than {SchemaX1.PubRunMaxRows} row");
+        }
+        Span<int> row = new Span<int>(_pubRun, _pubRunRows * SchemaX1.PubRunNCols, SchemaX1.PubRunNCols);
+        row.Clear();
+        _pubRunRows++;
+        return row;
+    }
+
+    /// <summary>Stages one PUB_CARD_META row (table 22, 13 cols; sorted canonically at Build time).</summary>
+    public void AddPubCardMeta(
+        int ownerTable, int ownerRow, int role, int cardId, int upgradeLevel, int enchantId,
+        int enchantAmount, int energyCost, int baseDamage, int baseBlock, int replayCount, int flags, int count)
+    {
+        if (count < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count), "PUB_CARD_META count must be >= 1");
+        }
+        int cols = SchemaX1.PubCardMetaNCols;
+        int r = _pubCardMetaRows;
+        if ((r + 1) * cols > _pubCardMeta.Length)
+        {
+            Array.Resize(ref _pubCardMeta, _pubCardMeta.Length * 2);
+            Array.Resize(ref _pubCardMetaOrder, _pubCardMetaOrder.Length * 2);
+        }
+        int o = r * cols;
+        _pubCardMeta[o + PubCardMetaC.OwnerTable] = ownerTable;
+        _pubCardMeta[o + PubCardMetaC.OwnerRow] = ownerRow;
+        _pubCardMeta[o + PubCardMetaC.Role] = role;
+        _pubCardMeta[o + PubCardMetaC.CardId] = cardId;
+        _pubCardMeta[o + PubCardMetaC.UpgradeLevel] = upgradeLevel;
+        _pubCardMeta[o + PubCardMetaC.EnchantId] = enchantId;
+        _pubCardMeta[o + PubCardMetaC.EnchantAmount] = enchantAmount;
+        _pubCardMeta[o + PubCardMetaC.EnergyCost] = energyCost;
+        _pubCardMeta[o + PubCardMetaC.BaseDamage] = baseDamage;
+        _pubCardMeta[o + PubCardMetaC.BaseBlock] = baseBlock;
+        _pubCardMeta[o + PubCardMetaC.ReplayCount] = replayCount;
+        _pubCardMeta[o + PubCardMetaC.Flags] = flags;
+        _pubCardMeta[o + PubCardMetaC.Count] = count;
+        _pubCardMetaRows = r + 1;
+    }
+
+    private int ComparePubCardMeta(int a, int b)
+    {
+        int oa = a * SchemaX1.PubCardMetaNCols;
+        int ob = b * SchemaX1.PubCardMetaNCols;
+        for (int c = 0; c < PubCardMetaC.Count; c++)
+        {
+            int cmp = _pubCardMeta[oa + c].CompareTo(_pubCardMeta[ob + c]);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>Appends one PUB_FOE_PASSIVE row (table 23, 5 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddPubFoePassiveRow()
+    {
+        int r = _pubFoePassiveRows;
+        if (r >= SchemaX1.PubFoePassiveMaxRows)
+        {
+            throw new InvalidOperationException($"PUB_FOE_PASSIVE table {SchemaX1.PubFoePassiveTable}: more than {SchemaX1.PubFoePassiveMaxRows} rows");
+        }
+        Span<int> row = new Span<int>(_pubFoePassive, r * SchemaX1.PubFoePassiveNCols, SchemaX1.PubFoePassiveNCols);
+        row.Clear();
+        _pubFoePassiveRows = r + 1;
+        return row;
+    }
+
+    /// <summary>Stages one PUB_CARD_ROW_EXTRA row (table 24, 6 cols; sorted canonically by (OwnerCardRow, MadScienceCardType, MadScienceRider) at Build time).</summary>
+    public void AddPubCardRowExtra(int ownerCardRow, int returnsNextTurnCount, int madScienceCardType, int madScienceRider, int variantCount, int flags)
+    {
+        int cols = SchemaX1.PubCardRowExtraNCols;
+        int r = _pubCardRowExtraRows;
+        if ((r + 1) * cols > _pubCardRowExtra.Length)
+        {
+            Array.Resize(ref _pubCardRowExtra, _pubCardRowExtra.Length * 2);
+            Array.Resize(ref _pubCardRowExtraOrder, _pubCardRowExtraOrder.Length * 2);
+        }
+        int o = r * cols;
+        _pubCardRowExtra[o + PubCardRowExtraC.OwnerCardRow] = ownerCardRow;
+        _pubCardRowExtra[o + PubCardRowExtraC.ReturnsNextTurnCount] = returnsNextTurnCount;
+        _pubCardRowExtra[o + PubCardRowExtraC.MadScienceCardType] = madScienceCardType;
+        _pubCardRowExtra[o + PubCardRowExtraC.MadScienceRider] = madScienceRider;
+        _pubCardRowExtra[o + PubCardRowExtraC.VariantCount] = variantCount;
+        _pubCardRowExtra[o + PubCardRowExtraC.Flags] = flags;
+        _pubCardRowExtraRows = r + 1;
+    }
+
+    /// <summary>Copies all staged PUB_CARD_ROW_EXTRA rows belonging to <paramref name="srcOwnerRow"/> onto <paramref name="dstOwnerRow"/>.</summary>
+    public int CopyPubCardRowExtraFromOwner(int srcOwnerRow, int dstOwnerRow)
+    {
+        int cols = SchemaX1.PubCardRowExtraNCols;
+        int snap = _pubCardRowExtraRows;
+        int copied = 0;
+        for (int i = 0; i < snap; i++)
+        {
+            int o = i * cols;
+            if (_pubCardRowExtra[o + PubCardRowExtraC.OwnerCardRow] == srcOwnerRow)
+            {
+                AddPubCardRowExtra(
+                    dstOwnerRow,
+                    _pubCardRowExtra[o + PubCardRowExtraC.ReturnsNextTurnCount],
+                    _pubCardRowExtra[o + PubCardRowExtraC.MadScienceCardType],
+                    _pubCardRowExtra[o + PubCardRowExtraC.MadScienceRider],
+                    _pubCardRowExtra[o + PubCardRowExtraC.VariantCount],
+                    _pubCardRowExtra[o + PubCardRowExtraC.Flags]);
+                copied++;
+            }
+        }
+        return copied;
+    }
+
+    private int ComparePubCardRowExtra(int a, int b)
+    {
+        int oa = a * SchemaX1.PubCardRowExtraNCols;
+        int ob = b * SchemaX1.PubCardRowExtraNCols;
+        int cmp = _pubCardRowExtra[oa + PubCardRowExtraC.OwnerCardRow].CompareTo(_pubCardRowExtra[ob + PubCardRowExtraC.OwnerCardRow]);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        cmp = _pubCardRowExtra[oa + PubCardRowExtraC.MadScienceCardType].CompareTo(_pubCardRowExtra[ob + PubCardRowExtraC.MadScienceCardType]);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+        return _pubCardRowExtra[oa + PubCardRowExtraC.MadScienceRider].CompareTo(_pubCardRowExtra[ob + PubCardRowExtraC.MadScienceRider]);
+    }
+
+    /// <summary>Appends one PUB_MAP_NODE_ODDS row (table 25, 7 cols; callers emit in ascending OwnerMapNodeRow order).</summary>
+    public void AddPubMapNodeOdds(int ownerMapNodeRow, int probMonster, int probElite, int probTreasure, int probShop, int probEvent, int flags)
+    {
+        int r = _pubMapNodeOddsRows;
+        if (r >= SchemaX1.PubMapNodeOddsMaxRows)
+        {
+            throw new InvalidOperationException($"PUB_MAP_NODE_ODDS table {SchemaX1.PubMapNodeOddsTable}: more than {SchemaX1.PubMapNodeOddsMaxRows} rows");
+        }
+        int o = r * SchemaX1.PubMapNodeOddsNCols;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.OwnerMapNodeRow] = ownerMapNodeRow;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.ProbMonster] = probMonster;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.ProbElite] = probElite;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.ProbTreasure] = probTreasure;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.ProbShop] = probShop;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.ProbEvent] = probEvent;
+        _pubMapNodeOdds[o + PubMapNodeOddsC.Flags] = flags;
+        _pubMapNodeOddsRows = r + 1;
+    }
+
+    /// <summary>Stages one PUB_PARENT_MENU row (table 26, 8 cols; sorted canonically at Build time).</summary>
+    public void AddPubParentMenu(int parentKind, int itemKind, int vocabCat, int vocabId, int price, int amount, int flags, int slotPos)
+    {
+        int cols = SchemaX1.PubParentMenuNCols;
+        int r = _pubParentMenuRows;
+        if ((r + 1) * cols > _pubParentMenu.Length)
+        {
+            Array.Resize(ref _pubParentMenu, _pubParentMenu.Length * 2);
+            Array.Resize(ref _pubParentMenuOrder, _pubParentMenuOrder.Length * 2);
+        }
+        int o = r * cols;
+        _pubParentMenu[o + PubParentMenuC.ParentKind] = parentKind;
+        _pubParentMenu[o + PubParentMenuC.ItemKind] = itemKind;
+        _pubParentMenu[o + PubParentMenuC.VocabCat] = vocabCat;
+        _pubParentMenu[o + PubParentMenuC.VocabId] = vocabId;
+        _pubParentMenu[o + PubParentMenuC.Price] = price;
+        _pubParentMenu[o + PubParentMenuC.Amount] = amount;
+        _pubParentMenu[o + PubParentMenuC.Flags] = flags;
+        _pubParentMenu[o + PubParentMenuC.SlotPos] = slotPos;
+        _pubParentMenuRows = r + 1;
+    }
+
+    private int ComparePubParentMenu(int a, int b)
+    {
+        int oa = a * SchemaX1.PubParentMenuNCols;
+        int ob = b * SchemaX1.PubParentMenuNCols;
+        // Strictly ascending by (ParentKind, ItemKind, SlotPos, VocabCat, VocabId, Price, Amount)
+        int cmp = _pubParentMenu[oa + PubParentMenuC.ParentKind].CompareTo(_pubParentMenu[ob + PubParentMenuC.ParentKind]);
+        if (cmp != 0) return cmp;
+        cmp = _pubParentMenu[oa + PubParentMenuC.ItemKind].CompareTo(_pubParentMenu[ob + PubParentMenuC.ItemKind]);
+        if (cmp != 0) return cmp;
+        cmp = _pubParentMenu[oa + PubParentMenuC.SlotPos].CompareTo(_pubParentMenu[ob + PubParentMenuC.SlotPos]);
+        if (cmp != 0) return cmp;
+        cmp = _pubParentMenu[oa + PubParentMenuC.VocabCat].CompareTo(_pubParentMenu[ob + PubParentMenuC.VocabCat]);
+        if (cmp != 0) return cmp;
+        cmp = _pubParentMenu[oa + PubParentMenuC.VocabId].CompareTo(_pubParentMenu[ob + PubParentMenuC.VocabId]);
+        if (cmp != 0) return cmp;
+        cmp = _pubParentMenu[oa + PubParentMenuC.Price].CompareTo(_pubParentMenu[ob + PubParentMenuC.Price]);
+        if (cmp != 0) return cmp;
+        return _pubParentMenu[oa + PubParentMenuC.Amount].CompareTo(_pubParentMenu[ob + PubParentMenuC.Amount]);
     }
 
     public Span<int> Row(int table, int row)
@@ -331,7 +559,7 @@ public sealed class FrameWriter
     /// <paramref name="forecast"/> the FORECAST trailer follows the v1 data (SchemaX1): bytes [0, X0) are those of the same
     /// frame without it except header words FRAME_BYTES and N_TABLES.
     /// </summary>
-    public void Build(bool forecast, bool calc, bool structuredRefs = false)
+    public void Build(bool forecast, bool calc, bool structuredRefs = false, bool publicInputsV2 = false)
     {
         if (!forecast && _forecastRows != 0)
         {
@@ -344,6 +572,10 @@ public sealed class FrameWriter
         if (!structuredRefs && _structRefRows != 0)
         {
             throw new InvalidOperationException("STRUCT_REF rows in a frame without the structuredRefs trailer");
+        }
+        if (!publicInputsV2 && (_pubRunRows | _pubCardMetaRows | _pubFoePassiveRows | _pubCardRowExtraRows) != 0)
+        {
+            throw new InvalidOperationException("PUB_* rows in a frame without the publicInputsV2 trailer");
         }
         // ---- VARS: sort staged rows, write the table, fill owner slices ----
         int nv = _varCount;
@@ -383,7 +615,7 @@ public sealed class FrameWriter
         }
         CloseSlice(lastOwnerTable, lastOwnerRow, sliceStart, _rows[T.Vars]);
 
-        // ---- STRUCT_REF owner validation before v1 caps ----
+        // ---- STRUCT_REF / PUB_CARD_META owner validation before v1 caps ----
         if (structuredRefs)
         {
             for (int i = 0; i < _structRefRows; i++)
@@ -394,6 +626,35 @@ public sealed class FrameWriter
                 if ((uint)ot >= (uint)SchemaV1.NTables || (uint)or >= (uint)_rows[ot])
                 {
                     throw new InvalidOperationException($"STRUCT_REF owner table={ot} row={or} does not exist");
+                }
+            }
+        }
+        if (publicInputsV2)
+        {
+            for (int i = 0; i < _pubCardMetaRows; i++)
+            {
+                int o0 = i * SchemaX1.PubCardMetaNCols;
+                int ot = _pubCardMeta[o0 + PubCardMetaC.OwnerTable];
+                int or = _pubCardMeta[o0 + PubCardMetaC.OwnerRow];
+                if ((uint)ot >= (uint)SchemaV1.NTables || (uint)or >= (uint)_rows[ot])
+                {
+                    throw new InvalidOperationException($"PUB_CARD_META owner table={ot} row={or} does not exist");
+                }
+            }
+            for (int i = 0; i < _pubFoePassiveRows; i++)
+            {
+                int or = _pubFoePassive[i * SchemaX1.PubFoePassiveNCols + PubFoePassiveC.OwnerRow];
+                if ((uint)or >= (uint)_rows[T.Creatures])
+                {
+                    throw new InvalidOperationException($"PUB_FOE_PASSIVE owner creature row={or} does not exist");
+                }
+            }
+            for (int i = 0; i < _pubCardRowExtraRows; i++)
+            {
+                int or = _pubCardRowExtra[i * SchemaX1.PubCardRowExtraNCols + PubCardRowExtraC.OwnerCardRow];
+                if ((uint)or >= (uint)_rows[T.Cards])
+                {
+                    throw new InvalidOperationException($"PUB_CARD_ROW_EXTRA owner card row={or} does not exist");
                 }
             }
         }
@@ -451,6 +712,149 @@ public sealed class FrameWriter
                 Overflowed = true;
             }
         }
+        int cmCount = 0;
+        int fpCount = 0;
+        int creCount = 0;
+        int mnoCount = 0;
+        int pmCount = 0;
+        if (publicInputsV2)
+        {
+            for (int i = 0; i < _pubCardMetaRows; i++)
+            {
+                int o0 = i * SchemaX1.PubCardMetaNCols;
+                int ot = _pubCardMeta[o0 + PubCardMetaC.OwnerTable];
+                int or = _pubCardMeta[o0 + PubCardMetaC.OwnerRow];
+                if (or < _rows[ot])
+                {
+                    _pubCardMetaOrder[cmCount++] = i;
+                }
+            }
+            for (int i = 1; i < cmCount; i++)
+            {
+                int x = _pubCardMetaOrder[i];
+                int j = i - 1;
+                while (j >= 0 && ComparePubCardMeta(_pubCardMetaOrder[j], x) > 0)
+                {
+                    _pubCardMetaOrder[j + 1] = _pubCardMetaOrder[j];
+                    j--;
+                }
+                _pubCardMetaOrder[j + 1] = x;
+            }
+            for (int i = 1; i < cmCount; i++)
+            {
+                if (ComparePubCardMeta(_pubCardMetaOrder[i - 1], _pubCardMetaOrder[i]) == 0)
+                {
+                    int s = _pubCardMetaOrder[i] * SchemaX1.PubCardMetaNCols;
+                    throw new InvalidOperationException(
+                        $"duplicate PUB_CARD_META row: owner {SchemaV1.TableNames[_pubCardMeta[s]]}[{_pubCardMeta[s + 1]}] role {_pubCardMeta[s + 2]} card {_pubCardMeta[s + 3]}");
+                }
+            }
+            if (cmCount > SchemaX1.PubCardMetaMaxRows)
+            {
+                cmCount = SchemaX1.PubCardMetaMaxRows;
+                Overflowed = true;
+            }
+            for (int i = 0; i < _pubFoePassiveRows; i++)
+            {
+                int or = _pubFoePassive[i * SchemaX1.PubFoePassiveNCols + PubFoePassiveC.OwnerRow];
+                if (or < _rows[T.Creatures])
+                {
+                    if (fpCount != i)
+                    {
+                        Array.Copy(_pubFoePassive, i * SchemaX1.PubFoePassiveNCols, _pubFoePassive, fpCount * SchemaX1.PubFoePassiveNCols, SchemaX1.PubFoePassiveNCols);
+                    }
+                    fpCount++;
+                }
+            }
+            if (fpCount > SchemaX1.PubFoePassiveMaxRows)
+            {
+                fpCount = SchemaX1.PubFoePassiveMaxRows;
+                Overflowed = true;
+            }
+            for (int i = 0; i < _pubCardRowExtraRows; i++)
+            {
+                int or = _pubCardRowExtra[i * SchemaX1.PubCardRowExtraNCols + PubCardRowExtraC.OwnerCardRow];
+                if (or < _rows[T.Cards])
+                {
+                    _pubCardRowExtraOrder[creCount++] = i;
+                }
+            }
+            for (int i = 1; i < creCount; i++)
+            {
+                int x = _pubCardRowExtraOrder[i];
+                int j = i - 1;
+                while (j >= 0 && ComparePubCardRowExtra(_pubCardRowExtraOrder[j], x) > 0)
+                {
+                    _pubCardRowExtraOrder[j + 1] = _pubCardRowExtraOrder[j];
+                    j--;
+                }
+                _pubCardRowExtraOrder[j + 1] = x;
+            }
+            for (int i = 1; i < creCount; i++)
+            {
+                if (ComparePubCardRowExtra(_pubCardRowExtraOrder[i - 1], _pubCardRowExtraOrder[i]) == 0)
+                {
+                    int s = _pubCardRowExtraOrder[i] * SchemaX1.PubCardRowExtraNCols;
+                    throw new InvalidOperationException(
+                        $"duplicate PUB_CARD_ROW_EXTRA row: card[{_pubCardRowExtra[s]}] type={_pubCardRowExtra[s + 2]} rider={_pubCardRowExtra[s + 3]}");
+                }
+            }
+            if (creCount > SchemaX1.PubCardRowExtraMaxRows)
+            {
+                creCount = SchemaX1.PubCardRowExtraMaxRows;
+                Overflowed = true;
+            }
+            for (int i = 0; i < _pubMapNodeOddsRows; i++)
+            {
+                int or = _pubMapNodeOdds[i * SchemaX1.PubMapNodeOddsNCols + PubMapNodeOddsC.OwnerMapNodeRow];
+                if (or >= 0 && or < _rows[T.MapNodes])
+                {
+                    if (mnoCount != i)
+                    {
+                        Array.Copy(_pubMapNodeOdds, i * SchemaX1.PubMapNodeOddsNCols, _pubMapNodeOdds, mnoCount * SchemaX1.PubMapNodeOddsNCols, SchemaX1.PubMapNodeOddsNCols);
+                    }
+                    mnoCount++;
+                }
+            }
+            if (mnoCount > SchemaX1.PubMapNodeOddsMaxRows)
+            {
+                mnoCount = SchemaX1.PubMapNodeOddsMaxRows;
+                Overflowed = true;
+            }
+            for (int i = 0; i < _pubParentMenuRows; i++)
+            {
+                _pubParentMenuOrder[pmCount++] = i;
+            }
+            for (int i = 1; i < pmCount; i++)
+            {
+                int x = _pubParentMenuOrder[i];
+                int j = i - 1;
+                while (j >= 0 && ComparePubParentMenu(_pubParentMenuOrder[j], x) > 0)
+                {
+                    _pubParentMenuOrder[j + 1] = _pubParentMenuOrder[j];
+                    j--;
+                }
+                _pubParentMenuOrder[j + 1] = x;
+            }
+            // Deduplicate identical keys defensively if any
+            if (pmCount > 1)
+            {
+                int w = 1;
+                for (int i = 1; i < pmCount; i++)
+                {
+                    if (ComparePubParentMenu(_pubParentMenuOrder[w - 1], _pubParentMenuOrder[i]) != 0)
+                    {
+                        _pubParentMenuOrder[w++] = _pubParentMenuOrder[i];
+                    }
+                }
+                pmCount = w;
+            }
+            if (pmCount > SchemaX1.PubParentMenuMaxRows)
+            {
+                pmCount = SchemaX1.PubParentMenuMaxRows;
+                Overflowed = true;
+            }
+        }
         if (Overflowed)
         {
             Header[Hd.Flags] |= FrameFlag.Overflow;
@@ -480,6 +884,16 @@ public sealed class FrameWriter
         {
             words += SchemaV1.DirStride + srCount * SchemaX1.StructRefNCols;
         }
+        int x3 = words;
+        if (publicInputsV2)
+        {
+            words += SchemaV1.DirStride + _pubRunRows * SchemaX1.PubRunNCols;
+            words += SchemaV1.DirStride + cmCount * SchemaX1.PubCardMetaNCols;
+            words += SchemaV1.DirStride + fpCount * SchemaX1.PubFoePassiveNCols;
+            words += SchemaV1.DirStride + creCount * SchemaX1.PubCardRowExtraNCols;
+            words += SchemaV1.DirStride + mnoCount * SchemaX1.PubMapNodeOddsNCols;
+            words += SchemaV1.DirStride + pmCount * SchemaX1.PubParentMenuNCols;
+        }
         int bytes = words * 4;
         if (_out.Length < bytes)
         {
@@ -489,7 +903,7 @@ public sealed class FrameWriter
         Header[Hd.Magic] = SchemaV1.FrameMagic;
         Header[Hd.SchemaVersion] = SchemaV1.Version;
         Header[Hd.FrameBytes] = bytes;
-        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0);
+        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0) + (publicInputsV2 ? 6 : 0);
         Header[Hd.GlobalLen] = SchemaV1.GlobalLen;
         Header[Hd.NActions] = _rows[T.Actions];
         int pos = SchemaV1.DataOffsetWords;
@@ -548,6 +962,96 @@ public sealed class FrameWriter
             o[x2 + 2] = cols;
             o[x2 + 3] = (x2 + SchemaV1.DirStride) * 4;
             o[x2 + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+        }
+        if (publicInputsV2)
+        {
+            int e = x3;
+            // Table 21: PUB_RUN
+            {
+                int cols = SchemaX1.PubRunNCols;
+                int n = _pubRunRows * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_pubRun, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.PubRunTable;
+                o[e + 1] = _pubRunRows;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 22: PUB_CARD_META
+            {
+                int cols = SchemaX1.PubCardMetaNCols;
+                int n = cmCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                for (int i = 0; i < cmCount; i++)
+                {
+                    new ReadOnlySpan<int>(_pubCardMeta, _pubCardMetaOrder[i] * cols, cols).CopyTo(dst.Slice(i * cols, cols));
+                }
+                o[e] = SchemaX1.PubCardMetaTable;
+                o[e + 1] = cmCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 23: PUB_FOE_PASSIVE
+            {
+                int cols = SchemaX1.PubFoePassiveNCols;
+                int n = fpCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_pubFoePassive, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.PubFoePassiveTable;
+                o[e + 1] = fpCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 24: PUB_CARD_ROW_EXTRA
+            {
+                int cols = SchemaX1.PubCardRowExtraNCols;
+                int n = creCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                for (int i = 0; i < creCount; i++)
+                {
+                    new ReadOnlySpan<int>(_pubCardRowExtra, _pubCardRowExtraOrder[i] * cols, cols).CopyTo(dst.Slice(i * cols, cols));
+                }
+                o[e] = SchemaX1.PubCardRowExtraTable;
+                o[e + 1] = creCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 25: PUB_MAP_NODE_ODDS
+            {
+                int cols = SchemaX1.PubMapNodeOddsNCols;
+                int n = mnoCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_pubMapNodeOdds, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.PubMapNodeOddsTable;
+                o[e + 1] = mnoCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 26: PUB_PARENT_MENU
+            {
+                int cols = SchemaX1.PubParentMenuNCols;
+                int n = pmCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                for (int i = 0; i < pmCount; i++)
+                {
+                    new ReadOnlySpan<int>(_pubParentMenu, _pubParentMenuOrder[i] * cols, cols).CopyTo(dst.Slice(i * cols, cols));
+                }
+                o[e] = SchemaX1.PubParentMenuTable;
+                o[e + 1] = pmCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+            }
         }
         Global.AsSpan().CopyTo(o.Slice(SchemaV1.GlobalOffsetWords, SchemaV1.GlobalLen));
         Header.AsSpan().CopyTo(o.Slice(0, SchemaV1.HeaderLen));

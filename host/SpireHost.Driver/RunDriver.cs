@@ -1352,11 +1352,46 @@ internal sealed class RunDriver
         return index;
     }
 
+    private static readonly Dictionary<Type, bool> s_modifiesGoldCache = new Dictionary<Type, bool>();
+
+    private static bool RelicModifiesGoldGained(RelicModel relic)
+    {
+        Type t = relic.GetType();
+        if (s_modifiesGoldCache.TryGetValue(t, out bool cached))
+        {
+            return cached;
+        }
+        System.Reflection.MethodInfo? m1 = t.GetMethod(nameof(AbstractModel.ModifyGoldGained));
+        System.Reflection.MethodInfo? m2 = t.GetMethod(nameof(AbstractModel.AfterGoldGained));
+        bool modifies = (m1 != null && m1.DeclaringType != typeof(AbstractModel) && m1.DeclaringType != typeof(RelicModel))
+            || (m2 != null && m2.DeclaringType != typeof(AbstractModel) && m2.DeclaringType != typeof(RelicModel));
+        s_modifiesGoldCache[t] = modifies;
+        return modifies;
+    }
+
+    private bool DeferAutoGoldFor(Decision d)
+    {
+        if (!_opt.DeferAutoGoldOnGoldRelic || d.Kind != DecisionKind.Reward)
+        {
+            return false;
+        }
+        List<LegalAction> actions = d.Actions;
+        for (int i = 0; i < actions.Count; i++)
+        {
+            GameRef src = actions[i].Source;
+            if (src.Kind == RefKind.Reward && src.Reward is MegaCrit.Sts2.Core.Rewards.RelicReward rr && rr.Relic != null && RelicModifiesGoldGained(rr.Relic))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>True when Ask will answer the (sealed) decision itself, without the policy: the AutoGold / AutoSingle rules below.</summary>
     private bool IsAutoAdvanced(Decision d)
     {
         List<LegalAction> actions = d.Actions;
-        if (_opt.AutoGold)
+        if (_opt.AutoGold && !DeferAutoGoldFor(d))
         {
             for (int i = 0; i < actions.Count; i++)
             {
@@ -1431,7 +1466,7 @@ internal sealed class RunDriver
         int index = -1;
         bool auto = false;
         List<LegalAction> actions = d.Actions;
-        if (_opt.AutoGold)
+        if (_opt.AutoGold && !DeferAutoGoldFor(d))
         {
             for (int i = 0; i < actions.Count; i++)
             {

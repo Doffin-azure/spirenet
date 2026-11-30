@@ -13,6 +13,34 @@ using SpireHost.Obs.Schema;
 
 namespace SpireHost.Search;
 
+/// <summary>Structured JSONL record emitted by fork children when SPIREHOST_FORK_PROVENANCE_LOG is set.</summary>
+public sealed class ForkProvenanceRecord
+{
+    public int resampler_version { get; set; }
+    public int fork_protocol_version { get; set; }
+    public int parent_pid { get; set; }
+    public int root_pid { get; set; }
+    public int child_pid { get; set; }
+    public int episode_id { get; set; }
+    public int parent_snapshot_tag { get; set; }
+    public int fork_index { get; set; }
+    public int fork_depth { get; set; }
+    public int fork_step { get; set; }
+    public int fork_floor { get; set; }
+    public int fork_act { get; set; }
+    public string act_id { get; set; } = "";
+    public string decision_kind { get; set; } = "";
+    public int mode { get; set; }
+    public int flags { get; set; }
+    public bool game_fork { get; set; }
+    public string seed { get; set; } = "0";
+    public string macro_seed { get; set; } = "0";
+    public int normal_visited { get; set; }
+    public int elite_visited { get; set; }
+    public string first_new_normal_encounter { get; set; } = "";
+    public string first_new_elite_encounter { get; set; } = "";
+}
+
 /// <summary>Message constants of the search protocol (notes/search/protocol.md).</summary>
 public static class SearchWire
 {
@@ -346,9 +374,40 @@ public sealed class SearchExtension : IServeExtension
             _goldFork[s] = p.Gold;
         }
         ulong seed = c.Seeds[index];
+        Resampler.Info? rInfo = null;
         if (c.Mode == SearchWire.ModeResample)
         {
-            Resampler.Rerandomise(ctx, server.Encoder, seed, PileOrder.Canonical, resampleMacroState: _game);
+            rInfo = Resampler.Rerandomise(ctx, server.Encoder, seed, PileOrder.Canonical, resampleMacroState: _game);
+        }
+        string? provLog = Environment.GetEnvironmentVariable("SPIREHOST_FORK_PROVENANCE_LOG");
+        if (!string.IsNullOrEmpty(provLog))
+        {
+            DreadTelemetry.AppendJsonLineAtomic(provLog, new ForkProvenanceRecord
+            {
+                resampler_version = Resampler.Version,
+                fork_protocol_version = SearchWire.Version,
+                parent_pid = forkerPid,
+                root_pid = ForkPrimitive.RootPid,
+                child_pid = Libc.getpid(),
+                episode_id = server.EpisodeId,
+                parent_snapshot_tag = c.Tag,
+                fork_index = index,
+                fork_depth = ForkPrimitive.Depth,
+                fork_step = server.StepId,
+                fork_floor = ctx.Run.TotalFloor,
+                fork_act = ctx.Run.CurrentActIndex,
+                act_id = ctx.Run.CurrentActIndex >= 0 && ctx.Run.CurrentActIndex < ctx.Run.Acts.Count ? ctx.Run.Acts[ctx.Run.CurrentActIndex].Id.Entry : "",
+                decision_kind = decision.Kind.ToString(),
+                mode = c.Mode,
+                flags = c.Flags,
+                game_fork = _game,
+                seed = seed.ToString(),
+                macro_seed = rInfo != null ? rInfo.MacroSeed.ToString() : "0",
+                normal_visited = rInfo?.NormalVisited ?? 0,
+                elite_visited = rInfo?.EliteVisited ?? 0,
+                first_new_normal_encounter = rInfo?.FirstNewNormalEncounter ?? "",
+                first_new_elite_encounter = rInfo?.FirstNewEliteEncounter ?? "",
+            }, "fork-provenance");
         }
         server.EncodePendingAgain(decision);
         if (!SameFrame(server.PendingObs, parentObs))

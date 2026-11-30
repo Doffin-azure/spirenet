@@ -61,7 +61,7 @@ public static class SearchCommands
         ForkPrimitive.InitRoot();
         bool allowDebug = a.Has("allow-debug-options");
         SearchExtension ext = new SearchExtension(allowDebug, a.Has("verbose"));
-        Console.Error.WriteLine("[search] --search: FORK enabled (protocol v" + SearchWire.Version + ", root pid " + ForkPrimitive.RootPid + ", mode EXACT " + (allowDebug ? "allowed (debug)" : "refused") + ")");
+        Console.Error.WriteLine("[search] --search: FORK enabled (protocol v" + SearchWire.Version + ", resampler v" + Resampler.Version + ", root pid " + ForkPrimitive.RootPid + ", mode EXACT " + (allowDebug ? "allowed (debug)" : "refused") + ")");
         int code = ObsCommands.Serve(session, a, _ => ext, ExtraServeOptions);
         ForkPrimitive.ReapNonBlocking();
         Console.Error.WriteLine("[search] serve done: " + ext.ForkCommands + " FORK commands, " + ext.Forks + " children forked, " + ForkPrimitive.Reaped + " reaped, " + ForkPrimitive.AbnormalExits + " abnormal exits, " + ForkPrimitive.SleepWaits + " pre-fork yields");
@@ -123,6 +123,11 @@ public static class SearchCommands
             new List<EventModel>().UnstableShuffle(r);
             new List<EncounterModel>().UnstableShuffle(r);
             new List<AncientEventModel>().UnstableShuffle(r);
+            var warmBag = new MegaCrit.Sts2.Core.Helpers.GrabBag<EncounterModel>();
+            _ = warmBag.Any();
+            _ = warmBag.GrabAndRemove(r);
+            _ = warmBag.GrabAndRemove(r, _ => true);
+            _ = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new ForkProvenanceRecord());
         });
     }
 

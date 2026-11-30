@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
@@ -129,7 +130,7 @@ public sealed partial class ObsEncoder
         _w.Global[Gl.LastWonTotalFloor] = -1;
         SetHeader(MsgType.Terminal, episodeId, stepId, autoSteps, Result.Aborted);
         _w.Header[Hd.Flags] = FrameFlag.Terminal | (Options.ViewMode == 0 ? FrameFlag.TeamView : 0);
-        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs);
+        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs, Options.PublicInputsV2);
     }
 
     /// <summary>ERROR frame (schema 7.3, errata-v1 E-3): empty tables, global[0] = code.</summary>
@@ -138,7 +139,7 @@ public sealed partial class ObsEncoder
         _w.Clear();
         _w.Global[Gl.ErrorCode] = code;
         SetHeader(MsgType.Error, episodeId, stepId, 0, Result.InProgress);
-        _w.Build(forecast: false, calc: false, structuredRefs: false);
+        _w.Build(forecast: false, calc: false, structuredRefs: false, publicInputsV2: false);
     }
 
     private void SetHeader(int msg, int episodeId, int stepId, int autoSteps, int result)
@@ -174,7 +175,24 @@ public sealed partial class ObsEncoder
         Array.Fill(_drawRangeStart, 0);
         Array.Fill(_drawRangeEnd, 0);
         _optRefKind = -1;
+        _lastTurnEndBlock = 0;
+        _calcFoePhaseFlagsValid = false;
+        Array.Clear(_calcFoePhaseFlags);
+        Array.Clear(_intentAttacks);
+        Array.Clear(_drawAllSkill);
+        Array.Clear(_discardAllSkill);
+        Array.Clear(_drawTopGuaranteedSkill);
+        Array.Clear(_drawTop2GuaranteedSkill);
     }
+
+    private int _lastTurnEndBlock;
+    private readonly int[] _calcFoePhaseFlags = new int[SchemaV1.MaxRows[T.Creatures]];
+    private bool _calcFoePhaseFlagsValid;
+    private readonly AttackIntent?[] _intentAttacks = new AttackIntent?[SchemaV1.MaxRows[T.Intents]];
+    private readonly bool[] _drawAllSkill = new bool[4];
+    private readonly bool[] _discardAllSkill = new bool[4];
+    private readonly bool[] _drawTopGuaranteedSkill = new bool[4];
+    private readonly bool[] _drawTop2GuaranteedSkill = new bool[4];
 
     private void Finish(int msg, int episodeId, int stepId, int autoSteps, int result, long t0)
     {
@@ -186,6 +204,10 @@ public sealed partial class ObsEncoder
                 HostProfile.EncLap(msg == MsgType.Obs ? 7 : 6);
             }
             EncodeCalc();
+        }
+        if (Options.PublicInputsV2)
+        {
+            EncodePublicInputsV2();
         }
         SetHeader(msg, episodeId, stepId, autoSteps, result);
         int flags = 0;
@@ -220,7 +242,7 @@ public sealed partial class ObsEncoder
         {
             _tick = Stopwatch.GetTimestamp();
         }
-        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs);
+        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs, Options.PublicInputsV2);
         Lap(8);
         if (Options.StructuredRefs)
         {
@@ -239,6 +261,7 @@ public sealed partial class ObsEncoder
             Stats.MaxUs = total;
         }
         _hooks.End();
+        Array.Clear(_intentAttacks);
         _ctx = null!;
         _run = null!;
         _d = null;

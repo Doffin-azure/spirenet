@@ -28,10 +28,40 @@ public static class FrameCheck
         public bool HasStructRef;
         public int StructRefRows;
         public int StructRefOff;
+        public bool HasPubRun;
+        public int PubRunRows;
+        public int PubRunOff;
+        public bool HasPubCardMeta;
+        public int PubCardMetaRows;
+        public int PubCardMetaOff;
+        public bool HasPubFoePassive;
+        public int PubFoePassiveRows;
+        public int PubFoePassiveOff;
+        public bool HasPubCardRowExtra;
+        public int PubCardRowExtraRows;
+        public int PubCardRowExtraOff;
+        public bool HasPubMapNodeOdds;
+        public int PubMapNodeOddsRows;
+        public int PubMapNodeOddsOff;
+        public bool HasPubParentMenu;
+        public int PubParentMenuRows;
+        public int PubParentMenuOff;
 
         public int Get(int t, int r, int c) => W[Off[t] + r * SchemaV1.NCols[t] + c];
 
         public int GetStructRef(int r, int c) => W[StructRefOff + r * SchemaX1.StructRefNCols + c];
+
+        public int GetPubRun(int r, int c) => W[PubRunOff + r * SchemaX1.PubRunNCols + c];
+
+        public int GetPubCardMeta(int r, int c) => W[PubCardMetaOff + r * SchemaX1.PubCardMetaNCols + c];
+
+        public int GetPubFoePassive(int r, int c) => W[PubFoePassiveOff + r * SchemaX1.PubFoePassiveNCols + c];
+
+        public int GetPubCardRowExtra(int r, int c) => W[PubCardRowExtraOff + r * SchemaX1.PubCardRowExtraNCols + c];
+
+        public int GetPubMapNodeOdds(int r, int c) => W[PubMapNodeOddsOff + r * SchemaX1.PubMapNodeOddsNCols + c];
+
+        public int GetPubParentMenu(int r, int c) => W[PubParentMenuOff + r * SchemaX1.PubParentMenuNCols + c];
 
         public int H(int i) => W[i];
 
@@ -50,7 +80,7 @@ public static class FrameCheck
         v.W = MemoryMarshal.Cast<byte, int>(payload).ToArray();
         int[] w = v.W;
         int nTables = w[Hd.NTables];
-        if (w[Hd.Magic] != SchemaV1.FrameMagic || w[Hd.SchemaVersion] != 1 || nTables < SchemaV1.NTables || nTables > SchemaV1.NTables + 5 || w[Hd.GlobalLen] != 64)
+        if (w[Hd.Magic] != SchemaV1.FrameMagic || w[Hd.SchemaVersion] != 1 || nTables < SchemaV1.NTables || nTables > SchemaV1.NTables + 11 || w[Hd.GlobalLen] != 64)
         {
             p.Add("bad header");
         }
@@ -116,6 +146,12 @@ public static class FrameCheck
                 SchemaX1.FoeTable => (SchemaX1.FoeNCols, SchemaX1.FoeMaxRows, "FOE"),
                 SchemaX1.RouteTable => (SchemaX1.RouteNCols, SchemaX1.RouteMaxRows, "ROUTE"),
                 SchemaX1.StructRefTable => (SchemaX1.StructRefNCols, SchemaX1.StructRefMaxRows, "STRUCT_REF"),
+                SchemaX1.PubRunTable => (SchemaX1.PubRunNCols, SchemaX1.PubRunMaxRows, "PUB_RUN"),
+                SchemaX1.PubCardMetaTable => (SchemaX1.PubCardMetaNCols, SchemaX1.PubCardMetaMaxRows, "PUB_CARD_META"),
+                SchemaX1.PubFoePassiveTable => (SchemaX1.PubFoePassiveNCols, SchemaX1.PubFoePassiveMaxRows, "PUB_FOE_PASSIVE"),
+                SchemaX1.PubCardRowExtraTable => (SchemaX1.PubCardRowExtraNCols, SchemaX1.PubCardRowExtraMaxRows, "PUB_CARD_ROW_EXTRA"),
+                SchemaX1.PubMapNodeOddsTable => (SchemaX1.PubMapNodeOddsNCols, SchemaX1.PubMapNodeOddsMaxRows, "PUB_MAP_NODE_ODDS"),
+                SchemaX1.PubParentMenuTable => (SchemaX1.PubParentMenuNCols, SchemaX1.PubParentMenuMaxRows, "PUB_PARENT_MENU"),
                 _ => (-1, -1, $"TRAILER_{tid}"),
             };
             if (wantCols < 0 || nc != wantCols)
@@ -150,6 +186,42 @@ public static class FrameCheck
                 v.StructRefRows = n;
                 v.StructRefOff = offBytes / 4;
             }
+            else if (tid == SchemaX1.PubRunTable)
+            {
+                v.HasPubRun = true;
+                v.PubRunRows = n;
+                v.PubRunOff = offBytes / 4;
+            }
+            else if (tid == SchemaX1.PubCardMetaTable)
+            {
+                v.HasPubCardMeta = true;
+                v.PubCardMetaRows = n;
+                v.PubCardMetaOff = offBytes / 4;
+            }
+            else if (tid == SchemaX1.PubFoePassiveTable)
+            {
+                v.HasPubFoePassive = true;
+                v.PubFoePassiveRows = n;
+                v.PubFoePassiveOff = offBytes / 4;
+            }
+            else if (tid == SchemaX1.PubCardRowExtraTable)
+            {
+                v.HasPubCardRowExtra = true;
+                v.PubCardRowExtraRows = n;
+                v.PubCardRowExtraOff = offBytes / 4;
+            }
+            else if (tid == SchemaX1.PubMapNodeOddsTable)
+            {
+                v.HasPubMapNodeOdds = true;
+                v.PubMapNodeOddsRows = n;
+                v.PubMapNodeOddsOff = offBytes / 4;
+            }
+            else if (tid == SchemaX1.PubParentMenuTable)
+            {
+                v.HasPubParentMenu = true;
+                v.PubParentMenuRows = n;
+                v.PubParentMenuOff = offBytes / 4;
+            }
             expect = offBytes + bytes;
         }
         if (expect != payload.Length)
@@ -177,7 +249,200 @@ public static class FrameCheck
         {
             CheckStructRefs(v, p);
         }
+        if (v.HasPubRun || v.HasPubCardMeta || v.HasPubFoePassive || v.HasPubCardRowExtra || v.HasPubMapNodeOdds || v.HasPubParentMenu)
+        {
+            CheckPubInputsV2(v, p);
+        }
         return p;
+    }
+
+    private static void CheckPubInputsV2(View v, List<string> p)
+    {
+        if (v.HasPubRun != v.HasPubCardMeta || v.HasPubRun != v.HasPubFoePassive || v.HasPubRun != v.HasPubCardRowExtra
+            || v.HasPubRun != v.HasPubMapNodeOdds || v.HasPubRun != v.HasPubParentMenu)
+        {
+            p.Add("PUB_RUN / PUB_CARD_META / PUB_FOE_PASSIVE / PUB_CARD_ROW_EXTRA / PUB_MAP_NODE_ODDS / PUB_PARENT_MENU must appear together");
+            return;
+        }
+        if (v.PubRunRows == 1)
+        {
+            int probSum = v.GetPubRun(0, PubRunC.UnkProbMonster)
+                + v.GetPubRun(0, PubRunC.UnkProbElite)
+                + v.GetPubRun(0, PubRunC.UnkProbTreasure)
+                + v.GetPubRun(0, PubRunC.UnkProbShop)
+                + v.GetPubRun(0, PubRunC.UnkProbEvent);
+            if (probSum != 10000)
+            {
+                p.Add($"PUB_RUN unknown probs sum to {probSum} != 10000");
+            }
+            if (v.GetPubRun(0, PubRunC.RemovalsUsed) < 0 || v.GetPubRun(0, PubRunC.NextRemovalPrice) < 0)
+            {
+                p.Add("PUB_RUN negative removal count or price");
+            }
+        }
+        for (int r = 0; r < v.PubCardMetaRows; r++)
+        {
+            int ot = v.GetPubCardMeta(r, PubCardMetaC.OwnerTable);
+            int or = v.GetPubCardMeta(r, PubCardMetaC.OwnerRow);
+            int role = v.GetPubCardMeta(r, PubCardMetaC.Role);
+            int cid = v.GetPubCardMeta(r, PubCardMetaC.CardId);
+            int cnt = v.GetPubCardMeta(r, PubCardMetaC.Count);
+            if (ot < 0 || ot >= SchemaV1.NTables || or < 0 || or >= v.Rows[ot])
+            {
+                p.Add($"PUB_CARD_META[{r}] owner ({ot},{or}) out of range");
+                return;
+            }
+            int expectedTable = role switch
+            {
+                PubCardMetaRole.HistoryCourseAttack or PubCardMetaRole.RelicStoredCard => T.Relics,
+                PubCardMetaRole.PowerStolenCard or PubCardMetaRole.PowerNightmareCard => T.Powers,
+                _ => -1,
+            };
+            if (expectedTable < 0 || ot != expectedTable)
+            {
+                p.Add($"PUB_CARD_META[{r}] invalid role {role} for owner table {ot}");
+                return;
+            }
+            if (cid <= 0 || cnt < 1 || (role != PubCardMetaRole.RelicStoredCard && cnt != 1))
+            {
+                p.Add($"PUB_CARD_META[{r}] invalid card_id={cid} or count={cnt}");
+                return;
+            }
+            if (r > 0)
+            {
+                int cmp = 0;
+                for (int c = 0; c < PubCardMetaC.Count; c++)
+                {
+                    cmp = v.GetPubCardMeta(r - 1, c).CompareTo(v.GetPubCardMeta(r, c));
+                    if (cmp != 0)
+                    {
+                        break;
+                    }
+                }
+                if (cmp >= 0)
+                {
+                    p.Add("PUB_CARD_META not strictly ascending");
+                    return;
+                }
+            }
+        }
+        for (int r = 0; r < v.PubFoePassiveRows; r++)
+        {
+            int or = v.GetPubFoePassive(r, PubFoePassiveC.OwnerRow);
+            if (or < 0 || or >= v.Rows[T.Creatures])
+            {
+                p.Add($"PUB_FOE_PASSIVE[{r}] owner creature {or} out of range");
+                return;
+            }
+            if (v.GetPubFoePassive(r, PubFoePassiveC.EndTurnPassiveDmg) < 0
+                || v.GetPubFoePassive(r, PubFoePassiveC.NextTurnStartDmg) < 0
+                || v.GetPubFoePassive(r, PubFoePassiveC.StuckArrows) < 0)
+            {
+                p.Add($"PUB_FOE_PASSIVE[{r}] negative passive damage or stuck arrows");
+                return;
+            }
+        }
+        for (int r = 0; r < v.PubCardRowExtraRows; r++)
+        {
+            int or = v.GetPubCardRowExtra(r, PubCardRowExtraC.OwnerCardRow);
+            int retCnt = v.GetPubCardRowExtra(r, PubCardRowExtraC.ReturnsNextTurnCount);
+            int msType = v.GetPubCardRowExtra(r, PubCardRowExtraC.MadScienceCardType);
+            int msRider = v.GetPubCardRowExtra(r, PubCardRowExtraC.MadScienceRider);
+            int varCnt = v.GetPubCardRowExtra(r, PubCardRowExtraC.VariantCount);
+            int flg = v.GetPubCardRowExtra(r, PubCardRowExtraC.Flags);
+            if (or < 0 || or >= v.Rows[T.Cards])
+            {
+                p.Add($"PUB_CARD_ROW_EXTRA[{r}] owner card {or} out of range");
+                return;
+            }
+            if (retCnt < 0 || msType < 0 || msType > 6 || msRider < 0 || msRider > 9 || varCnt < 0)
+            {
+                p.Add($"PUB_CARD_ROW_EXTRA[{r}] invalid field values ({retCnt},{msType},{msRider},{varCnt})");
+                return;
+            }
+            if ((flg & PubCardRowExtraFlag.IsMadScience) != 0 && varCnt < 1)
+            {
+                p.Add($"PUB_CARD_ROW_EXTRA[{r}] IsMadScience row must have VariantCount >= 1");
+                return;
+            }
+            if ((flg & PubCardRowExtraFlag.HasReturnsNextTurn) != 0 && retCnt < 1)
+            {
+                p.Add($"PUB_CARD_ROW_EXTRA[{r}] HasReturnsNextTurn row must have ReturnsNextTurnCount >= 1");
+                return;
+            }
+            if (r > 0)
+            {
+                int cmp = v.GetPubCardRowExtra(r - 1, PubCardRowExtraC.OwnerCardRow).CompareTo(or);
+                if (cmp == 0) cmp = v.GetPubCardRowExtra(r - 1, PubCardRowExtraC.MadScienceCardType).CompareTo(msType);
+                if (cmp == 0) cmp = v.GetPubCardRowExtra(r - 1, PubCardRowExtraC.MadScienceRider).CompareTo(msRider);
+                if (cmp >= 0)
+                {
+                    p.Add("PUB_CARD_ROW_EXTRA not strictly ascending");
+                    return;
+                }
+            }
+        }
+        for (int r = 0; r < v.PubMapNodeOddsRows; r++)
+        {
+            int or = v.GetPubMapNodeOdds(r, PubMapNodeOddsC.OwnerMapNodeRow);
+            if (or < 0 || or >= v.Rows[T.MapNodes])
+            {
+                p.Add($"PUB_MAP_NODE_ODDS[{r}] owner map node {or} out of range");
+                return;
+            }
+            int pSum = v.GetPubMapNodeOdds(r, PubMapNodeOddsC.ProbMonster)
+                + v.GetPubMapNodeOdds(r, PubMapNodeOddsC.ProbElite)
+                + v.GetPubMapNodeOdds(r, PubMapNodeOddsC.ProbTreasure)
+                + v.GetPubMapNodeOdds(r, PubMapNodeOddsC.ProbShop)
+                + v.GetPubMapNodeOdds(r, PubMapNodeOddsC.ProbEvent);
+            if (pSum != 10000)
+            {
+                p.Add($"PUB_MAP_NODE_ODDS[{r}] probs sum {pSum} != 10000");
+                return;
+            }
+            int fl = v.GetPubMapNodeOdds(r, PubMapNodeOddsC.Flags);
+            if ((fl & ~0x1F) != 0)
+            {
+                p.Add($"PUB_MAP_NODE_ODDS[{r}] invalid flags {fl}");
+                return;
+            }
+            if (r > 0 && v.GetPubMapNodeOdds(r - 1, PubMapNodeOddsC.OwnerMapNodeRow) >= or)
+            {
+                p.Add("PUB_MAP_NODE_ODDS not strictly ascending");
+                return;
+            }
+        }
+        for (int r = 0; r < v.PubParentMenuRows; r++)
+        {
+            int pk = v.GetPubParentMenu(r, PubParentMenuC.ParentKind);
+            int ik = v.GetPubParentMenu(r, PubParentMenuC.ItemKind);
+            int vc = v.GetPubParentMenu(r, PubParentMenuC.VocabCat);
+            int vid = v.GetPubParentMenu(r, PubParentMenuC.VocabId);
+            int pr = v.GetPubParentMenu(r, PubParentMenuC.Price);
+            int am = v.GetPubParentMenu(r, PubParentMenuC.Amount);
+            int fl = v.GetPubParentMenu(r, PubParentMenuC.Flags);
+            int sp = v.GetPubParentMenu(r, PubParentMenuC.SlotPos);
+            if (ik < 1 || ik > 9 || vc < 0 || vc > 4 || (vc == 0 ? vid != 0 : vid <= 0) || pr < -1 || am < -1 || (fl & ~0xF) != 0 || sp < 0 || sp > 63)
+            {
+                p.Add($"PUB_PARENT_MENU[{r}] invalid values pk={pk} ik={ik} vc={vc} vid={vid} pr={pr} am={am} fl={fl} sp={sp}");
+                return;
+            }
+            if (r > 0)
+            {
+                int cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.ParentKind).CompareTo(pk);
+                if (cmp == 0) cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.ItemKind).CompareTo(ik);
+                if (cmp == 0) cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.SlotPos).CompareTo(sp);
+                if (cmp == 0) cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.VocabCat).CompareTo(vc);
+                if (cmp == 0) cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.VocabId).CompareTo(vid);
+                if (cmp == 0) cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.Price).CompareTo(pr);
+                if (cmp == 0) cmp = v.GetPubParentMenu(r - 1, PubParentMenuC.Amount).CompareTo(am);
+                if (cmp >= 0)
+                {
+                    p.Add("PUB_PARENT_MENU not strictly ascending");
+                    return;
+                }
+            }
+        }
     }
 
     private static void CheckStructRefs(View v, List<string> p)

@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
@@ -319,6 +320,196 @@ internal sealed partial class HookCache
             }
         }
         return num;
+    }
+
+    public const int OnceDmgSkipPhantomBlades = 1 << 0;
+    public const int OnceDmgSkipVigor = 1 << 1;
+    public const int OnceDmgSkipAim = 1 << 2;
+    public const int OnceDmgSkipLethality = 1 << 3;
+    public const int OnceDmgSkipPenNib = 1 << 4;
+    public const int OnceDmgSkipGigantification = 1 << 5;
+    public const int OnceDmgSkipQuietus = 1 << 6;
+
+    public const int OnceBlkSkipStretch = 1 << 0;
+    public const int OnceBlkSkipUnmovable = 1 << 1;
+    public const int OnceBlkSkipVambrace = 1 << 2;
+    public const int OnceBlkSkipPaelsLegion = 1 << 3;
+
+    private static bool ShouldSkipDamageOnce(AbstractModel m, int skipMask)
+    {
+        return m switch
+        {
+            PhantomBladesPower => (skipMask & OnceDmgSkipPhantomBlades) != 0,
+            VigorPower => (skipMask & OnceDmgSkipVigor) != 0,
+            AimPower => (skipMask & OnceDmgSkipAim) != 0,
+            LethalityPower => (skipMask & OnceDmgSkipLethality) != 0,
+            PenNib => (skipMask & OnceDmgSkipPenNib) != 0,
+            GigantificationPower => (skipMask & OnceDmgSkipGigantification) != 0,
+            QuietusPower => (skipMask & OnceDmgSkipQuietus) != 0,
+            _ => false,
+        };
+    }
+
+    private static bool ShouldSkipBlockOnce(AbstractModel m, int skipMask)
+    {
+        return m switch
+        {
+            StretchPower => (skipMask & OnceBlkSkipStretch) != 0,
+            UnmovablePower => (skipMask & OnceBlkSkipUnmovable) != 0,
+            Vambrace => (skipMask & OnceBlkSkipVambrace) != 0,
+            PaelsLegion => (skipMask & OnceBlkSkipPaelsLegion) != 0,
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// Exact single-target ModifyDamage skipping the one-shot damage modifiers specified in <paramref name="skipMask"/>.
+    /// Produces identical decimals in both cached and ExactGameCalls modes; pure read with zero side effects.
+    /// </summary>
+    public decimal ModifyDamageSkipping(IRunState runState, ICombatState? combatState, Creature? target, Creature? dealer, decimal damage, ValueProp props, CardModel? cardSource, int skipMask)
+    {
+        if (skipMask == 0)
+        {
+            return ModifyDamage(runState, combatState, target, dealer, damage, props, cardSource, null, ModifyDamageHookType.All, CardPreviewMode.Normal);
+        }
+        decimal num = damage;
+        if (cardSource != null && cardSource.Enchantment != null)
+        {
+            num += cardSource.Enchantment.EnchantDamageAdditive(num, props);
+            num *= cardSource.Enchantment.EnchantDamageMultiplicative(num, props);
+        }
+        if (!Exact && RunCached(runState, combatState))
+        {
+            for (int i = 0; i < _dmgAdd.Count; i++)
+            {
+                if (!ShouldSkipDamageOnce(_dmgAdd[i], skipMask))
+                {
+                    num += _dmgAdd[i].ModifyDamageAdditive(target, num, props, dealer, cardSource, null);
+                }
+            }
+            for (int i = 0; i < _dmgMul.Count; i++)
+            {
+                if (!ShouldSkipDamageOnce(_dmgMul[i], skipMask))
+                {
+                    num *= _dmgMul[i].ModifyDamageMultiplicative(target, num, props, dealer, cardSource, null);
+                }
+            }
+            for (int i = 0; i < _dmgMulLate.Count; i++)
+            {
+                if (!ShouldSkipDamageOnce(_dmgMulLate[i], skipMask))
+                {
+                    num *= _dmgMulLate[i].ModifyDamageMultiplicativeLate(target, num, props, dealer, cardSource, null);
+                }
+            }
+            decimal cap = decimal.MaxValue;
+            for (int i = 0; i < _dmgCap.Count; i++)
+            {
+                decimal c = _dmgCap[i].ModifyDamageCap(target, props, dealer, cardSource, null);
+                if (c < cap)
+                {
+                    cap = c;
+                    if (num > c)
+                    {
+                        num = c;
+                    }
+                }
+            }
+        }
+        else
+        {
+            foreach (AbstractModel m in runState.IterateHookListeners(combatState))
+            {
+                if (!ShouldSkipDamageOnce(m, skipMask))
+                {
+                    num += m.ModifyDamageAdditive(target, num, props, dealer, cardSource, null);
+                }
+            }
+            foreach (AbstractModel m in runState.IterateHookListeners(combatState))
+            {
+                if (!ShouldSkipDamageOnce(m, skipMask))
+                {
+                    num *= m.ModifyDamageMultiplicative(target, num, props, dealer, cardSource, null);
+                }
+            }
+            foreach (AbstractModel m in runState.IterateHookListeners(combatState))
+            {
+                if (!ShouldSkipDamageOnce(m, skipMask))
+                {
+                    num *= m.ModifyDamageMultiplicativeLate(target, num, props, dealer, cardSource, null);
+                }
+            }
+            decimal cap = decimal.MaxValue;
+            foreach (AbstractModel m in runState.IterateHookListeners(combatState))
+            {
+                decimal c = m.ModifyDamageCap(target, props, dealer, cardSource, null);
+                if (c < cap)
+                {
+                    cap = c;
+                    if (num > c)
+                    {
+                        num = c;
+                    }
+                }
+            }
+        }
+        return Math.Max(0m, num);
+    }
+
+    /// <summary>
+    /// Exact ModifyBlock skipping the one-shot block modifiers specified in <paramref name="skipMask"/>.
+    /// Produces identical decimals in both cached and ExactGameCalls modes; pure read with zero side effects.
+    /// </summary>
+    public decimal ModifyBlockSkipping(ICombatState combatState, Creature target, decimal block, ValueProp props, CardModel? cardSource, int skipMask)
+    {
+        if (skipMask == 0)
+        {
+            return ModifyBlock(combatState, target, block, props, cardSource, null);
+        }
+        decimal num = block;
+        if (cardSource != null && cardSource.Enchantment != null)
+        {
+            EnchantmentModel enchantment = cardSource.Enchantment;
+            num += enchantment.EnchantBlockAdditive(num);
+            num *= enchantment.EnchantBlockMultiplicative(num);
+        }
+        if (!Exact && Cached(combatState))
+        {
+            if (!_skipCombatEffects)
+            {
+                for (int i = 0; i < _blockAdd.Count; i++)
+                {
+                    if (!ShouldSkipBlockOnce(_blockAdd[i], skipMask))
+                    {
+                        num += _blockAdd[i].ModifyBlockAdditive(target, num, props, cardSource, null);
+                    }
+                }
+                for (int i = 0; i < _blockMul.Count; i++)
+                {
+                    if (!ShouldSkipBlockOnce(_blockMul[i], skipMask))
+                    {
+                        num *= _blockMul[i].ModifyBlockMultiplicative(target, num, props, cardSource, null);
+                    }
+                }
+            }
+        }
+        else if (!CombatManager.Instance.ShouldSkipCombatEffect)
+        {
+            foreach (AbstractModel m in combatState.IterateHookListeners())
+            {
+                if (!ShouldSkipBlockOnce(m, skipMask))
+                {
+                    num += m.ModifyBlockAdditive(target, num, props, cardSource, null);
+                }
+            }
+            foreach (AbstractModel m in combatState.IterateHookListeners())
+            {
+                if (!ShouldSkipBlockOnce(m, skipMask))
+                {
+                    num *= m.ModifyBlockMultiplicative(target, num, props, cardSource, null);
+                }
+            }
+        }
+        return Math.Max(0m, num);
     }
 
     // ---------------------------------------------------------------------------------------------- combat-level hooks

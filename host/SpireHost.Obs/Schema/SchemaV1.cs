@@ -210,6 +210,66 @@ public static class ResetFlag
     /// <summary>Structured public entity references (host/README.md, "Observation options"; 1 to 4 seats): trailer table 20 (STRUCT_REF).</summary>
     public const int StructuredRefs = 1 << 12;
 
+    /// <summary>
+    /// Public Inputs v2 (CONTRACT_INPUT_1129.md; 1 to 4 seats; default OFF):
+    /// Calc truth fixes (Disintegration, Poison-vs-Doom phase, Adroit ModifyBlock), TriggerArmed relic bit, and
+    /// trailer tables 21 (PUB_RUN), 22 (PUB_CARD_META), 23 (PUB_FOE_PASSIVE), 24 (PUB_CARD_ROW_EXTRA).
+    /// </summary>
+    public const int PublicInputsV2 = 1 << 13;
+
+    /// <summary>
+    /// Bit 14 (16384; default OFF): TAINTED (VitalSparkPower) skill card extra enemy attack damage in Calc
+    /// (block knapsack, TURN.BLOCK_REACHABLE, TURN.HP_LOSS_MIN, TurnFlag.LethalUnavoidable).
+    /// </summary>
+    public const int CalcTainted = 1 << 14;
+
+    /// <summary>
+    /// Bit 15 (32768; default OFF): Withering Presence (Aeonglass) multi-card Wither pre-trigger in Calc
+    /// (block knapsack, TURN.BLOCK_REACHABLE, TURN.HP_LOSS_MIN, TurnFlag.LethalUnavoidable).
+    /// </summary>
+    public const int CalcWitheringPresence = 1 << 15;
+
+    /// <summary>
+    /// Bit 16 (65536; default OFF): Waterfall Giant SteamEruptionPower (FORECAST on ABOUT_TO_BLOW + FOE guarded)
+    /// and ExplosivePower (EOT / Poison / Doom / Intangible death burst) in Calc.
+    /// </summary>
+    public const int CalcSteamEruption = 1 << 16;
+
+    /// <summary>
+    /// Bit 17 (131072; default OFF): Fool CHO_LIMBS (always 2x GainBlock) and CHO_FIRM (2x GainBlock when arrows available) in Calc.
+    /// </summary>
+    public const int CalcFoolDoubleBlock = 1 << 17;
+
+    /// <summary>
+    /// Bit 18 (262144; default OFF): Fool STRETCH_POWER one-shot block bonus in Calc (at most one block card play; never summed across multiple block cards or replays).
+    /// </summary>
+    public const int CalcFoolStretchOnce = 1 << 18;
+
+    /// <summary>
+    /// Bit 19 (524288; default OFF): Replay powers/relics in Calc (EchoForm, Burst, OneTwoPunch, KiVerse, ThrowingAxe stacking with Duplication; FlakCannon &amp; FiendFire replay/hand-consumed fixes).
+    /// </summary>
+    public const int CalcReplayPowers = 1 << 19;
+
+    /// <summary>
+    /// Bit 20 (1048576; default OFF): One-shot block &amp; damage modifier dedup across hand &amp; replays in Calc (Unmovable, Vambrace, PaelsLegion; Lethality, Vigor, Gigantification, PenNib, Aim, Quietus).
+    /// </summary>
+    public const int CalcOnceModifiers = 1 << 20;
+
+    /// <summary>
+    /// Bit 21 (2097152; default OFF): Block &amp; lethal guards in Calc (Intangible pre-block cap in CalcSimLoss, card.GainsBlock guard preserving Adroit, EscapePlan guaranteed-Skill guard, Shadowmeld EOT block 2^amt, UsePoisonDoomPhaseFix decoupling).
+    /// </summary>
+    public const int CalcBlockAndLethalGuards = 1 << 21;
+
+    /// <summary>
+    /// Bit 22 (4194304; default OFF): Necrobinder &amp; Regent Calc truth fixes (player self-Doom lethal, Osty dead zeroing, BoneShards/Sacrifice vs ostyHp dedup, enemy pure Doom outside dmg-guarded, DeathsDoor 3x, VoidForm non-auto count, ParticleWall repeatable, HeavenlyDrill + ChemicalX).
+    /// </summary>
+    public const int CalcNecroRegentTruth = 1 << 22;
+
+    /// <summary>
+    /// Bit 23 (8388608; default OFF): Class-specific Calc truth fixes (Ironclad EvilEye/SecondWind/Dismantle/Spite/PactsEnd/FlameBarrier/BloodWall+Hemokinesis+Breakthrough; Defect ConsumingShadow/Orb+Poison/PubFoePassive; Fool Nail/ExtraTurn/TheMoon/Judgement; Silent KnifeTrap+ExtraDupShivs MaxCards/Normality CalculatedCards/MementoMori MinBy).
+    /// </summary>
+    public const int CalcClassTruthMisc = 1 << 23;
+
     /// <summary>Errata-v1: the default Python sends (DECISIONS-H1 F.2: combat frames carry neither map nor deck).</summary>
     public const int Default = AutoSingle | UpgradePreviews | TargetPreviews;
 }
@@ -237,6 +297,9 @@ public static class VarFlag
 public static class RelicFlag
 {
     public const int UsedUp = 1 << 0, Wax = 1 << 1, Melted = 1 << 2;
+
+    /// <summary>PublicInputsV2 (bit 13) only: derived public trigger-armed flag for the 7 (+ Fake) untracked relics (does not alter Status).</summary>
+    public const int TriggerArmed = 1 << 3;
 }
 
 public static class PotionFlag
@@ -339,6 +402,31 @@ public static class SchemaX1
     public const int StructRefTable = 20;
     public const int StructRefNCols = 7;
     public const int StructRefMaxRows = 128;
+
+    // public inputs v2 trailer tables (CONTRACT_INPUT_1129.md): after STRUCT_REF, in table-id order 21, 22, 23, 24, iff ResetFlag.PublicInputsV2
+    public const int PubRunTable = 21;
+    public const int PubRunNCols = 12;
+    public const int PubRunMaxRows = 1;
+
+    public const int PubCardMetaTable = 22;
+    public const int PubCardMetaNCols = 13;
+    public const int PubCardMetaMaxRows = 128;
+
+    public const int PubFoePassiveTable = 23;
+    public const int PubFoePassiveNCols = 5;
+    public const int PubFoePassiveMaxRows = 32;
+
+    public const int PubCardRowExtraTable = 24;
+    public const int PubCardRowExtraNCols = 6;
+    public const int PubCardRowExtraMaxRows = 128;
+
+    public const int PubMapNodeOddsTable = 25;
+    public const int PubMapNodeOddsNCols = 7;
+    public const int PubMapNodeOddsMaxRows = 96;
+
+    public const int PubParentMenuTable = 26;
+    public const int PubParentMenuNCols = 8;
+    public const int PubParentMenuMaxRows = 64;
 }
 
 /// <summary>STRUCT_REF (trailer table 20, host/README.md, "Observation options"): structured public entity references.</summary>
@@ -351,6 +439,96 @@ public static class StructRefC
 public static class StructRefRole
 {
     public const int OptionRewardCardType = 1, OptionCharacter = 2, RelicCharacter = 3, PowerCard = 4, RelicStoredCard = 5;
+}
+
+/// <summary>PUB_RUN (trailer table 21, CONTRACT_INPUT_1129.md): 1 row per OBS/TERMINAL frame (owned by GLOBAL).</summary>
+public static class PubRunC
+{
+    public const int RemovalsUsed = 0, NextRemovalPrice = 1, ActNormalVisited = 2, ActEliteVisited = 3, ActWeakPoolLen = 4,
+        LastNormalEncounter = 5, LastEliteEncounter = 6, UnkProbMonster = 7, UnkProbElite = 8, UnkProbTreasure = 9,
+        UnkProbShop = 10, UnkProbEvent = 11;
+}
+
+/// <summary>PUB_CARD_META (trailer table 22, CONTRACT_INPUT_1129.md): card instance metadata owned by RELICS or POWERS.</summary>
+public static class PubCardMetaC
+{
+    public const int OwnerTable = 0, OwnerRow = 1, Role = 2, CardId = 3, UpgradeLevel = 4, EnchantId = 5,
+        EnchantAmount = 6, EnergyCost = 7, BaseDamage = 8, BaseBlock = 9, ReplayCount = 10, Flags = 11, Count = 12;
+}
+
+/// <summary>PUB_CARD_META.Role values (CONTRACT_INPUT_1129.md).</summary>
+public static class PubCardMetaRole
+{
+    public const int HistoryCourseAttack = 1, PowerStolenCard = 2, PowerNightmareCard = 3, RelicStoredCard = 4;
+}
+
+/// <summary>PUB_CARD_META.Flags bitmask (CONTRACT_INPUT_1129.md).</summary>
+public static class PubCardMetaFlag
+{
+    public const int CostsX = 1 << 0, StarX = 1 << 1, EnchantShowAmount = 1 << 2, IsAutoPlay = 1 << 3, HasExhaust = 1 << 4;
+}
+
+/// <summary>PUB_FOE_PASSIVE (trailer table 23, CONTRACT_INPUT_1129.md): per-enemy passive damage, Fool stuck arrows, and death-phase bits.</summary>
+public static class PubFoePassiveC
+{
+    public const int OwnerRow = 0, EndTurnPassiveDmg = 1, NextTurnStartDmg = 2, StuckArrows = 3, Flags = 4;
+}
+
+/// <summary>PUB_FOE_PASSIVE.Flags bitmask (CONTRACT_INPUT_1129.md).</summary>
+public static class PubFoePassiveFlag
+{
+    public const int EndTurnCanKill = 1 << 0, NextTurnCanKill = 1 << 1, HasRandomEndTurnPassive = 1 << 2,
+        DiesBeforeEnemyActsNow = 1 << 3, DiesAfterEnemyActsNow = 1 << 4,
+        KillBeforeEnemyActsReachable = 1 << 5, KillAfterEnemyActsOnlyReachable = 1 << 6;
+}
+
+/// <summary>PUB_CARD_ROW_EXTRA (trailer table 24, CONTRACT_INPUT_1129.md): per-CARDS-row zero-split metadata (ReturnsNextTurnCount + MAD_SCIENCE variants).</summary>
+public static class PubCardRowExtraC
+{
+    public const int OwnerCardRow = 0, ReturnsNextTurnCount = 1, MadScienceCardType = 2, MadScienceRider = 3, VariantCount = 4, Flags = 5;
+}
+
+/// <summary>PUB_CARD_ROW_EXTRA.Flags bitmask (CONTRACT_INPUT_1129.md).</summary>
+public static class PubCardRowExtraFlag
+{
+    public const int IsMadScience = 1 << 0, HasReturnsNextTurn = 1 << 1;
+}
+
+/// <summary>PUB_MAP_NODE_ODDS (trailer table 25): per-reachable-node '?' effective odds (0..10000) &amp; blacklist flags.</summary>
+public static class PubMapNodeOddsC
+{
+    public const int OwnerMapNodeRow = 0, ProbMonster = 1, ProbElite = 2, ProbTreasure = 3, ProbShop = 4, ProbEvent = 5, Flags = 6;
+}
+
+/// <summary>PUB_MAP_NODE_ODDS.Flags bitmask.</summary>
+public static class PubMapNodeOddsFlag
+{
+    public const int BlacklistShop = 1 << 0, BlacklistMonster = 1 << 1, BlacklistElite = 1 << 2, BlacklistTreasure = 1 << 3, WingedReachable = 1 << 4;
+}
+
+/// <summary>PUB_PARENT_MENU (trailer table 26): visible parent menu items while inside a submenu (CardReward/CardSelect/Confirm/Bundle).</summary>
+public static class PubParentMenuC
+{
+    public const int ParentKind = 0, ItemKind = 1, VocabCat = 2, VocabId = 3, Price = 4, Amount = 5, Flags = 6, SlotPos = 7;
+}
+
+/// <summary>PUB_PARENT_MENU.ItemKind values.</summary>
+public static class PubParentItemKind
+{
+    public const int RewardRelic = 1, RewardCardPack = 2, RewardPotion = 3, RewardGold = 4,
+        ShopCard = 5, ShopRelic = 6, ShopPotion = 7, ShopRemoval = 8, RestOption = 9;
+}
+
+/// <summary>PUB_PARENT_MENU.VocabCat values.</summary>
+public static class PubParentVocabCat
+{
+    public const int None = 0, Card = 1, Relic = 2, Potion = 3, RestOption = 4;
+}
+
+/// <summary>PUB_PARENT_MENU.Flags bitmask.</summary>
+public static class PubParentMenuFlag
+{
+    public const int Affordable = 1 << 0, OnSale = 1 << 1, Enabled = 1 << 2, Pending = 1 << 3;
 }
 
 /// <summary>TURN (trailer table 17, notes/calc/contract.md 2.3): one row for the acting seat's player.</summary>

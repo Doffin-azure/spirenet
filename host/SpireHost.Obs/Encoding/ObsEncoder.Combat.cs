@@ -333,6 +333,10 @@ public sealed partial class ObsEncoder
                 {
                     EncodePowerStructRefs(pw, r);
                 }
+                if (Options.PublicInputsV2)
+                {
+                    EncodePowerPubCardMeta(pw, r);
+                }
             }
         }
         finally
@@ -419,6 +423,10 @@ public sealed partial class ObsEncoder
             for (int i = 0; i < intents.Count; i++)
             {
                 int r = _w.AddRow(T.Intents);
+                if (r < _intentAttacks.Length)
+                {
+                    _intentAttacks[r] = intents[i] as AttackIntent;
+                }
                 IntentColumns(_w.Row(T.Intents, r), ownerRow, i, intents[i], enemy);
             }
         }

@@ -55,7 +55,7 @@ public static class SelfTest
         l.Vocab.UnknownLog.Clear();
         List<Case> cases = new List<Case>();
         bool quick = a.Has("quick");
-        string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "leak" };
+        string[] all = { "vocab", "keys", "audit", "serve_args", "fuzz", "scenarios", "protocol", "special", "real_special", "enemy_turn", "sel_count", "calc_fool", "structured_obs", "calc_shiv", "calc_insatiable", "public_inputs_v2", "calc_truth2", "calc_truth3", "leak" };
         // Phase H5: the multi-seat cases are opt-in (--cases frames_mp,protocol_mp,leak_team); the default list is the H1 list.
         string[] multiSeat = { "frames_mp", "protocol_mp", "leak_team" };
         string[] only = (a.Get("cases") ?? string.Join(",", all)).Split(',', StringSplitOptions.RemoveEmptyEntries);
@@ -136,6 +136,21 @@ public static class SelfTest
         {
             object ci = InsatiableCalcTests.Run(session, l, out bool ciOk);
             cases.Add(new Case { Name = "calc_insatiable", Ok = ciOk, Detail = ci });
+        }
+        if (Want("public_inputs_v2"))
+        {
+            object pv2 = PublicInputsV2Tests.Run(session, l, out bool pv2Ok);
+            cases.Add(new Case { Name = "public_inputs_v2", Ok = pv2Ok, Detail = pv2 });
+        }
+        if (Want("calc_truth2"))
+        {
+            object ct2 = CalcTruth2Tests.Run(session, l, out bool ct2Ok);
+            cases.Add(new Case { Name = "calc_truth2", Ok = ct2Ok, Detail = ct2 });
+        }
+        if (Want("calc_truth3"))
+        {
+            object ct3 = CalcTruth3Tests.Run(session, l, out bool ct3Ok);
+            cases.Add(new Case { Name = "calc_truth3", Ok = ct3Ok, Detail = ct3 });
         }
         if (Want("leak"))
         {

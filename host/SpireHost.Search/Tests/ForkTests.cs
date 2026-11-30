@@ -131,6 +131,10 @@ public static class ForkTests
         {
             return DeckForkTests.Run(session, a);
         }
+        if (mode == "resampler-cond")
+        {
+            return ResamplerCondTests.Run(session, a);
+        }
         string? err = ForkPrimitive.RuntimeError();
         if (err != null)
         {
@@ -139,7 +143,7 @@ public static class ForkTests
         }
         if (mode != "fidelity")
         {
-            Console.Error.WriteLine("search-fork-test: --mode fidelity|macro-leak|macro-fork-leak|deck-fork");
+            Console.Error.WriteLine("search-fork-test: --mode fidelity|macro-leak|macro-fork-leak|deck-fork|resampler-cond");
             return 1;
         }
         S = new State

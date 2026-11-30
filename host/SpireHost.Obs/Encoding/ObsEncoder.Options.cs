@@ -185,7 +185,12 @@ public sealed partial class ObsEncoder
 
     private int OfferCard(CardModel card, int seat, int pos, int group)
     {
-        return EncodeCardRow(card, Zone.Offer, seat, pos, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: group, selCount: 0);
+        int r = EncodeCardRow(card, Zone.Offer, seat, pos, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: group, selCount: 0);
+        if (Options.PublicInputsV2)
+        {
+            RecordSingleCardRowExtra(card, Zone.Offer, r);
+        }
+        return r;
     }
 
     private void SetRef(int optRow, int table, int row)

@@ -57,7 +57,12 @@ public sealed partial class ObsEncoder
                 for (int i = 0; i < hand.Count; i++)
                 {
                     _handIndex = i;
-                    _cardRow[hand[i]] = EncodeCardRow(hand[i], Zone.Hand, s, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+                    int r = EncodeCardRow(hand[i], Zone.Hand, s, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+                    _cardRow[hand[i]] = r;
+                    if (Options.PublicInputsV2)
+                    {
+                        RecordSingleCardRowExtra(hand[i], Zone.Hand, r);
+                    }
                 }
                 _handKnown = null;
             }
@@ -90,7 +95,12 @@ public sealed partial class ObsEncoder
                 IReadOnlyList<CardModel> play = pcs.PlayPile.Cards;
                 for (int i = 0; i < play.Count; i++)
                 {
-                    _cardRow[play[i]] = EncodeCardRow(play[i], Zone.Play, s, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+                    int r = EncodeCardRow(play[i], Zone.Play, s, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+                    _cardRow[play[i]] = r;
+                    if (Options.PublicInputsV2)
+                    {
+                        RecordSingleCardRowExtra(play[i], Zone.Play, r);
+                    }
                 }
             }
             if (HostProfile.On)
@@ -154,6 +164,85 @@ public sealed partial class ObsEncoder
                 PileType.Discard => pcs.DiscardPile,
                 _ => pcs.ExhaustPile,
             };
+            if (Options.CalcBlockAndLethalGuards && s < _drawAllSkill.Length)
+            {
+                if (pile == PileType.Draw)
+                {
+                    IReadOnlyList<CardModel> dc = p.Cards;
+                    if (dc.Count > 0)
+                    {
+                        bool allSk = true;
+                        for (int i = 0; i < dc.Count; i++)
+                        {
+                            if (dc[i].Type != CardType.Skill)
+                            {
+                                allSk = false;
+                                break;
+                            }
+                        }
+                        _drawAllSkill[s] = allSk;
+                        if (Options.KnownDrawPositions)
+                        {
+                            PlayerDrawKnowledge? dk = _ctx.DrawKnowledge.TryGet(_run.Players[s]);
+                            if (dk != null)
+                            {
+                                if (dk.Top.Count > 0)
+                                {
+                                    _drawTopGuaranteedSkill[s] = dk.Top[0].Card.Type == CardType.Skill;
+                                    if (dk.Top.Count >= 2)
+                                    {
+                                        _drawTop2GuaranteedSkill[s] = _drawTopGuaranteedSkill[s] && dk.Top[1].Card.Type == CardType.Skill;
+                                    }
+                                    else if (_drawTopGuaranteedSkill[s] && dk.TopUnordered.Count > 0)
+                                    {
+                                        bool tuAll = true;
+                                        for (int ti = 0; ti < dk.TopUnordered.Count; ti++)
+                                        {
+                                            if (dk.TopUnordered[ti].Card.Type != CardType.Skill)
+                                            {
+                                                tuAll = false;
+                                                break;
+                                            }
+                                        }
+                                        _drawTop2GuaranteedSkill[s] = tuAll;
+                                    }
+                                }
+                                else if (dk.TopUnordered.Count > 0)
+                                {
+                                    bool tuAll = true;
+                                    for (int ti = 0; ti < dk.TopUnordered.Count; ti++)
+                                    {
+                                        if (dk.TopUnordered[ti].Card.Type != CardType.Skill)
+                                        {
+                                            tuAll = false;
+                                            break;
+                                        }
+                                    }
+                                    _drawTopGuaranteedSkill[s] = tuAll;
+                                    _drawTop2GuaranteedSkill[s] = tuAll && dk.TopUnordered.Count >= 2;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (pile == PileType.Discard)
+                {
+                    IReadOnlyList<CardModel> dc = p.Cards;
+                    if (dc.Count > 0)
+                    {
+                        bool allSk = true;
+                        for (int i = 0; i < dc.Count; i++)
+                        {
+                            if (dc[i].Type != CardType.Skill)
+                            {
+                                allSk = false;
+                                break;
+                            }
+                        }
+                        _discardAllSkill[s] = allSk;
+                    }
+                }
+            }
             if (pile == PileType.Draw && Options.KnownDrawPositions)
             {
                 int startRow = _w.Count(T.Cards);
@@ -200,13 +289,23 @@ public sealed partial class ObsEncoder
         // 1. Exact known top prefix [0 .. t-1]
         for (int i = 0; i < t; i++)
         {
-            _cardRow[cards[i]] = EncodeCardRow(cards[i], Zone.Draw, seat, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+            int r = EncodeCardRow(cards[i], Zone.Draw, seat, i, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+            _cardRow[cards[i]] = r;
+            if (Options.PublicInputsV2)
+            {
+                RecordSingleCardRowExtra(cards[i], Zone.Draw, r);
+            }
         }
         // 2. Exact known bottom suffix [n-b .. n-1] in strictly ascending 0-based pos order
         for (int j = 0; j < b; j++)
         {
             int idx = n - b + j;
-            _cardRow[cards[idx]] = EncodeCardRow(cards[idx], Zone.Draw, seat, idx, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+            int r = EncodeCardRow(cards[idx], Zone.Draw, seat, idx, 1, CardPreviewMode.Normal, unpowered: false, linkRow: -1, aux: -1, selCount: 0);
+            _cardRow[cards[idx]] = r;
+            if (Options.PublicInputsV2)
+            {
+                RecordSingleCardRowExtra(cards[idx], Zone.Draw, r);
+            }
         }
         // 3. Unknown middle + TopUnordered + BottomUnordered as canonical pos=-1 multiset
         int rem = n - t - b;
@@ -276,6 +375,10 @@ public sealed partial class ObsEncoder
         for (int i = 0; i < n; i++)
         {
             _cardRow[cards[i]] = first + _newRelOfInstance[i];
+        }
+        if (Options.PublicInputsV2)
+        {
+            RecordMultisetCardRowExtra(cards, first, zone);
         }
     }
 
@@ -473,6 +576,17 @@ public sealed partial class ObsEncoder
             int picked = i < sel.OptionPicked.Length ? sel.OptionPicked[i] : CountPickedByIdentity(sel, c);
             int r = EncodeCardRow(c, Zone.Choice, seat, pos, count, CardPreviewMode.Normal, unpowered, link, aux, picked);
             _choiceRow[i] = r;
+            if (Options.PublicInputsV2)
+            {
+                if (count <= 1)
+                {
+                    RecordSingleCardRowExtra(c, Zone.Choice, r);
+                }
+                else
+                {
+                    RecordMergedChoiceCardRowExtra(c, link, linkZone, count, r);
+                }
+            }
             if (pos == -1)
             {
                 if (firstDedup < 0)
@@ -584,7 +698,11 @@ public sealed partial class ObsEncoder
         {
             clone.UpgradeInternal();
             clone.UpgradePreviewType = combat ? CardUpgradePreviewType.Combat : CardUpgradePreviewType.Deck;
-            EncodeCardRow(clone, Zone.Preview, seat, -1, 1, CardPreviewMode.Upgrade, unpowered: false, linkRow, aux: -1, selCount: 0);
+            int pr = EncodeCardRow(clone, Zone.Preview, seat, -1, 1, CardPreviewMode.Upgrade, unpowered: false, linkRow, aux: -1, selCount: 0);
+            if (Options.PublicInputsV2)
+            {
+                RecordSingleCardRowExtra(clone, Zone.Preview, pr);
+            }
             _hasUpgradePreview = true;
             Stats.UpgradePreviews++;
         }
@@ -627,7 +745,11 @@ public sealed partial class ObsEncoder
             {
                 return;
             }
-            EncodeCardRow(clone, Zone.Preview, seat, -1, 1, CardPreviewMode.Normal, unpowered: false, linkRow, aux: -1, selCount: 0);
+            int pr = EncodeCardRow(clone, Zone.Preview, seat, -1, 1, CardPreviewMode.Normal, unpowered: false, linkRow, aux: -1, selCount: 0);
+            if (Options.PublicInputsV2)
+            {
+                RecordSingleCardRowExtra(clone, Zone.Preview, pr);
+            }
             _hasUpgradePreview = true;
             Stats.UpgradePreviews++;
         }
@@ -655,7 +777,11 @@ public sealed partial class ObsEncoder
         }
         try
         {
-            EncodeCardRow(rep, Zone.Preview, seat, -1, 1, CardPreviewMode.Normal, unpowered: false, linkRow, aux: -1, selCount: 0);
+            int pr = EncodeCardRow(rep, Zone.Preview, seat, -1, 1, CardPreviewMode.Normal, unpowered: false, linkRow, aux: -1, selCount: 0);
+            if (Options.PublicInputsV2)
+            {
+                RecordSingleCardRowExtra(rep, Zone.Preview, pr);
+            }
             _hasUpgradePreview = true;
             Stats.UpgradePreviews++;
         }

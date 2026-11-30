@@ -321,6 +321,7 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         {
             AutoSingle = (reset.Flags & ResetFlag.AutoSingle) != 0,
             AutoGold = true,
+            DeferAutoGoldOnGoldRelic = _enc.Options.UseBowlerHatOrderFix,
             AllowAbandon = false,
             MaxPolicyDecisions = reset.MaxDecisions > 0 ? reset.MaxDecisions : _opt.MaxPolicyDecisions,
             MaxCombatTurns = _opt.MaxCombatTurns,
@@ -357,7 +358,12 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         // option this host does not have must hear about it.
         // Bit 9 CALC (notes/calc/contract.md 2.1) for 1-4 seats, only together with bit 4 TARGET_PREVIEWS.
         // Bit 11 KNOWN_DRAW_POSITIONS (GitHub Issue #2) for 1-4 seats.
-        int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions | ResetFlag.StructuredRefs;
+        // Bit 12 STRUCTURED_REFS (table 20) and Bit 13 PUBLIC_INPUTS_V2 (tables 21-26, CONTRACT_INPUT_1129.md) for 1-4 seats.
+        // Bits 14-18: independent Calc truth-fix flags (CalcTainted, CalcWitheringPresence, CalcSteamEruption, CalcFoolDoubleBlock, CalcFoolStretchOnce).
+        // Bits 19-23: independent calc3 truth-fix flags (CalcReplayPowers, CalcOnceModifiers, CalcBlockAndLethalGuards, CalcNecroRegentTruth, CalcClassTruthMisc).
+        int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions | ResetFlag.StructuredRefs | ResetFlag.PublicInputsV2
+            | ResetFlag.CalcTainted | ResetFlag.CalcWitheringPresence | ResetFlag.CalcSteamEruption | ResetFlag.CalcFoolDoubleBlock | ResetFlag.CalcFoolStretchOnce
+            | ResetFlag.CalcReplayPowers | ResetFlag.CalcOnceModifiers | ResetFlag.CalcBlockAndLethalGuards | ResetFlag.CalcNecroRegentTruth | ResetFlag.CalcClassTruthMisc;
         if ((c.Flags & ~definedFlags) != 0)
         {
             why = "RESET flags 0x" + c.Flags.ToString("X") + " contain undefined bits";

@@ -101,6 +101,9 @@ public static class LocalizationBootstrap
     /// <summary>SHA256 of the v0.114.0 English bundle that host\tools\prepare_game_dir.py builds from SlayTheSpire2.pck.</summary>
     public const string ExpectedBundleSha256 = "930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb";
 
+    /// <summary>SHA256 of the identical v0.114.0 English bundle without a trailing LF.</summary>
+    public const string ExpectedBundleSha256NoTrailingLf = "dae3f5c34f045ef580fe2ae7731383d3eae8831fa8363829cca35f47e63373b2";
+
     public static int Tables;
     public static int Entries;
 
@@ -108,7 +111,7 @@ public static class LocalizationBootstrap
     {
         byte[] bytes = File.ReadAllBytes(Path.Combine(GameAssemblies.GameDir, BundleName));
         string sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        if (sha != ExpectedBundleSha256)
+        if (sha != ExpectedBundleSha256 && sha != ExpectedBundleSha256NoTrailingLf)
         {
             throw new InvalidOperationException("Localization bundle hash mismatch: " + sha + " (build host\\game with host\\tools\\prepare_game_dir.py)");
         }

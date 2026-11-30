@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Relics;
 using MegaCrit.Sts2.Core.Entities.Rngs;
 using MegaCrit.Sts2.Core.Extensions;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
@@ -51,13 +52,24 @@ public enum PileOrder
 /// </summary>
 public static class Resampler
 {
+    /// <summary>Resampler algorithm version recorded in fork provenance logs (v2 = conditional encounter pools + exact Bayes shared-ancient posterior).</summary>
+    public const int Version = 2;
+
     public sealed class Info
     {
+        public int ResamplerVersion = Version;
         public ulong Seed;
+        public ulong MacroSeed;
         public int CardsRedrawn;
 
         /// <summary>Adjacent draw-pile cards equal under the canonical order (indistinguishable states; their relative order does not matter).</summary>
         public int CanonicalTies;
+
+        public string ActEntry = "";
+        public int NormalVisited;
+        public int EliteVisited;
+        public string FirstNewNormalEncounter = "";
+        public string FirstNewEliteEncounter = "";
     }
 
     private static readonly FieldInfo s_runRngSeedField =
@@ -134,7 +146,8 @@ public static class Resampler
         }
         if (resampleMacroState)
         {
-            RerandomiseMacroState(ctx, r);
+            ulong macroSeed = r.NextUnsignedLong();
+            RerandomiseMacroState(ctx, new Rng(macroSeed), info: null, macroSeed: macroSeed);
         }
     }
 
@@ -252,7 +265,9 @@ public static class Resampler
         }
         if (resampleMacroState)
         {
-            RerandomiseMacroState(ctx, r);
+            ulong macroSeed = r.NextUnsignedLong();
+            info.MacroSeed = macroSeed;
+            RerandomiseMacroState(ctx, new Rng(macroSeed), info, macroSeed);
         }
         return info;
     }
@@ -263,7 +278,7 @@ public static class Resampler
     /// preserving public state (current deck, relics, potions, HP, gold, current Act map, and current Act's
     /// public Boss / SecondBoss / Ancient).
     /// </summary>
-    private static void RerandomiseMacroState(RunContext ctx, Rng r)
+    private static void RerandomiseMacroState(RunContext ctx, Rng r, Info? info, ulong macroSeed)
     {
         RunState run = ctx.Run;
 
@@ -295,44 +310,177 @@ public static class Resampler
         }
 
         // 4. Current Act: keep PUBLIC Boss, SecondBoss, Ancient, and visited prefixes; regenerate unvisited suffixes
+        // strictly from the remaining weak / regular / elite GrabBags conditioned on the public visited prefix.
         bool isMultiplayer = run.Players.Count > 1;
         bool isBlitz = run.GameMode == GameMode.Blitz;
-        ResampleCurrentActRoomSuffixes(run, run.Acts[run.CurrentActIndex], r, isMultiplayer, isBlitz);
+        ResampleCurrentActRoomSuffixes(run, run.Acts[run.CurrentActIndex], r, isMultiplayer, isBlitz, info);
 
-        // 5. Future Acts (i > CurrentActIndex): re-roll hidden Act choices, SharedAncients subsets, RoomSets, and A10 SecondBoss
-        if (run.CurrentActIndex + 1 < run.Acts.Count)
+        // 5. Future Acts (i > CurrentActIndex): exact conditional SharedAncients posterior + fresh acts/rooms/SecondBoss.
+        ResampleFutureActsConditional(run, r, isMultiplayer, isBlitz);
+    }
+
+    /// <summary>
+    /// Samples future Act models and SharedAncients subsets conditioned strictly on the publicly observed
+    /// Ancients of acts [1 .. CurrentActIndex] using exact Bayes likelihood rejection over RunManager.GenerateRooms()'s
+    /// allocation law (never reads any hidden parent _sharedAncientSubset).
+    /// Matches stock Act-3 Darv probability 1/14 when Act-2 showed an exclusive ancient, 0 if Darv was already
+    /// seen, and exact unconditional distribution when forking in Act 1.
+    /// </summary>
+    internal static void ResampleFutureActsConditional(RunState run, Rng r, bool isMultiplayer, bool isBlitz)
+    {
+        int curAct = run.CurrentActIndex;
+        int totalActs = run.Acts.Count;
+        if (curAct + 1 >= totalActs)
         {
-            List<ActModel> acts = run.Acts.ToList();
-            List<AncientEventModel> sharedPool = run.UnlockState.SharedAncients
-                .Where(a => !run.VisitedEventIds.Contains(a.Id) && a.Id != run.Act.Ancient.Id)
+            return;
+        }
+        List<ActModel> acts = run.Acts.ToList();
+        List<AncientEventModel> allShared = run.UnlockState.SharedAncients
+            .OrderBy(a => a.Id.Entry, StringComparer.Ordinal)
+            .ToList();
+
+        // Gather ONLY publicly observed Ancients for acts [1 .. curAct] (Act 0 never receives shared ancients).
+        int nObs = Math.Max(0, curAct); // acts 1 .. curAct inclusive
+        ModelId[] obsAncientId = new ModelId[nObs];
+        HashSet<ModelId>[] localIds = new HashSet<ModelId>[nObs];
+        int[] localCount = new int[nObs];
+        double[] maxProb = new double[nObs];
+        for (int idx = 0; idx < nObs; idx++)
+        {
+            ActModel obsAct = acts[idx + 1];
+            obsAncientId[idx] = obsAct.Ancient.Id;
+            HashSet<ModelId> locs = new HashSet<ModelId>();
+            foreach (AncientEventModel loc in obsAct.GetUnlockedAncients(run.UnlockState))
+            {
+                locs.Add(loc.Id);
+            }
+            localIds[idx] = locs;
+            localCount[idx] = Math.Max(1, locs.Count);
+            bool isLocal = locs.Contains(obsAncientId[idx]);
+            maxProb[idx] = 1.0 / (isLocal ? localCount[idx] : localCount[idx] + 1);
+        }
+
+        int nEligible = totalActs - 1; // acts 1 .. totalActs - 1
+        List<AncientEventModel>[]? accepted = null;
+        Rng allocRng = new Rng(r.NextUnsignedLong());
+        List<AncientEventModel> poolBuf = new List<AncientEventModel>(allShared.Count);
+
+        const int maxTries = 1024;
+        for (int attempt = 0; attempt < maxTries; attempt++)
+        {
+            poolBuf.Clear();
+            poolBuf.AddRange(allShared);
+            poolBuf.UnstableShuffle(allocRng);
+
+            List<AncientEventModel>[] candidate = new List<AncientEventModel>[nEligible];
+            for (int a = 0; a < nEligible; a++)
+            {
+                int takeCount = allocRng.NextInt(poolBuf.Count + 1);
+                List<AncientEventModel> sub = new List<AncientEventModel>(takeCount);
+                for (int k = 0; k < takeCount; k++)
+                {
+                    sub.Add(poolBuf[k]);
+                }
+                if (takeCount > 0)
+                {
+                    poolBuf.RemoveRange(0, takeCount);
+                }
+                candidate[a] = sub;
+            }
+
+            if (nObs == 0)
+            {
+                accepted = candidate;
+                break;
+            }
+
+            bool possible = true;
+            double ratio = 1.0;
+            for (int idx = 0; idx < nObs; idx++)
+            {
+                ModelId want = obsAncientId[idx];
+                List<AncientEventModel> sub = candidate[idx];
+                bool inPool = localIds[idx].Contains(want);
+                if (!inPool)
+                {
+                    for (int k = 0; k < sub.Count; k++)
+                    {
+                        if (sub[k].Id == want)
+                        {
+                            inPool = true;
+                            break;
+                        }
+                    }
+                }
+                if (!inPool)
+                {
+                    possible = false;
+                    break;
+                }
+                double p = 1.0 / (localCount[idx] + sub.Count);
+                ratio *= p / maxProb[idx];
+            }
+
+            if (possible && (ratio >= 1.0 || allocRng.NextDouble() < ratio))
+            {
+                accepted = candidate;
+                break;
+            }
+        }
+
+        if (accepted == null)
+        {
+            // Defensive fallback (unreachable for standard STS2 configurations): allocate unseen shared ancients.
+            HashSet<ModelId> seen = new HashSet<ModelId>();
+            for (int idx = 0; idx < nObs; idx++)
+            {
+                seen.Add(obsAncientId[idx]);
+            }
+            poolBuf.Clear();
+            foreach (AncientEventModel a in allShared)
+            {
+                if (!seen.Contains(a.Id) && !run.VisitedEventIds.Contains(a.Id))
+                {
+                    poolBuf.Add(a);
+                }
+            }
+            poolBuf.UnstableShuffle(allocRng);
+            accepted = new List<AncientEventModel>[nEligible];
+            for (int a = 0; a < nEligible; a++)
+            {
+                if (a < nObs)
+                {
+                    accepted[a] = new List<AncientEventModel>();
+                }
+                else
+                {
+                    int takeCount = allocRng.NextInt(poolBuf.Count + 1);
+                    accepted[a] = poolBuf.Take(takeCount).ToList();
+                    poolBuf.RemoveRange(0, takeCount);
+                }
+            }
+        }
+
+        for (int i = curAct + 1; i < totalActs; i++)
+        {
+            List<ActModel> choices = ModelDb.ActsByIndex[i]
+                .Where(a => a.IsUnlocked(run.UnlockState))
                 .OrderBy(a => a.Id.Entry, StringComparer.Ordinal)
                 .ToList();
-            sharedPool.UnstableShuffle(new Rng(r.NextUnsignedLong()));
-
-            for (int i = run.CurrentActIndex + 1; i < acts.Count; i++)
+            ActModel chosen = r.NextItem(choices)!.ToMutable();
+            chosen.SetSharedAncientSubset(accepted[i - 1]);
+            chosen.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer, isBlitz);
+            if (i == totalActs - 1 && run.AscensionLevel >= (int)AscensionLevel.DoubleBoss)
             {
-                List<ActModel> choices = ModelDb.ActsByIndex[i]
-                    .Where(a => a.IsUnlocked(run.UnlockState))
-                    .OrderBy(a => a.Id.Entry, StringComparer.Ordinal)
+                List<EncounterModel> secondChoices = chosen.AllBossEncounters
+                    .Where(e => e.Id != chosen.BossEncounter.Id)
+                    .OrderBy(e => e.Id.Entry, StringComparer.Ordinal)
                     .ToList();
-                ActModel chosen = r.NextItem(choices)!.ToMutable();
-                int takeCount = r.NextInt(sharedPool.Count + 1);
-                List<AncientEventModel> subset = sharedPool.Take(takeCount).ToList();
-                sharedPool.RemoveRange(0, takeCount);
-                chosen.SetSharedAncientSubset(subset);
-                chosen.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer, isBlitz);
-                if (i == acts.Count - 1 && run.AscensionLevel >= (int)AscensionLevel.DoubleBoss)
-                {
-                    List<EncounterModel> secondChoices = chosen.AllBossEncounters
-                        .Where(e => e.Id != chosen.BossEncounter.Id)
-                        .OrderBy(e => e.Id.Entry, StringComparer.Ordinal)
-                        .ToList();
-                    chosen.SetSecondBossEncounter(r.NextItem(secondChoices));
-                }
-                acts[i] = chosen;
+                chosen.SetSecondBossEncounter(r.NextItem(secondChoices));
             }
-            s_runActsProp.SetValue(run, acts);
+            acts[i] = chosen;
         }
+        s_runActsProp.SetValue(run, acts);
     }
 
     private static void ReshuffleRelicGrabBag(RelicGrabBag bag, Rng r)
@@ -358,14 +506,25 @@ public static class Resampler
         }
     }
 
-    private static void ResampleCurrentActRoomSuffixes(RunState run, ActModel act, Rng r, bool isMultiplayer, bool isBlitz)
+    /// <summary>
+    /// Regenerates all unvisited room suffixes of <paramref name="act"/> strictly from the publicly visited prefix
+    /// (zero reads of unvisited parent encounters). Preserves exact game Weak / Regular / Elite bag state,
+    /// tag-avoidance, single-remaining-candidate fallback, and bag-refill rules.
+    /// </summary>
+    internal static void ResampleCurrentActRoomSuffixes(RunState run, ActModel act, Rng r, bool isMultiplayer, bool isBlitz)
+    {
+        ResampleCurrentActRoomSuffixes(run, act, r, isMultiplayer, isBlitz, info: null);
+    }
+
+    private static void ResampleCurrentActRoomSuffixes(RunState run, ActModel act, Rng r, bool isMultiplayer, bool isBlitz, Info? info)
     {
         RoomSet cur = act.GetRoomsDebug();
+
+        // Events: rebuild from fresh epoch-filtered event pool minus already-visited events, reset eventsVisited=0.
         ActModel freshAct = act.CanonicalInstance.ToMutable();
         freshAct.GenerateRooms(new Rng(r.NextUnsignedLong()), run.UnlockState, isMultiplayer, isBlitz);
         RoomSet fresh = freshAct.GetRoomsDebug();
 
-        // Events: rebuild from unvisited events in fresh order and reset eventsVisited=0 so old skipped indices cannot leak
         List<EventModel> remEvents = fresh.events.Where(e => !run.VisitedEventIds.Contains(e.Id)).ToList();
         if (remEvents.Count == 0)
         {
@@ -375,30 +534,91 @@ public static class Resampler
         cur.events.AddRange(remEvents);
         cur.eventsVisited = 0;
 
-        // Normal & Elite encounters: preserve visited prefix [0..visited-1] (public history & last-encounter no-repeat tag),
-        // and replace every unvisited suffix slot from fresh!
-        SpliceEncounterSuffix(cur.normalEncounters, cur.normalEncountersVisited, fresh.normalEncounters);
-        SpliceEncounterSuffix(cur.eliteEncounters, cur.eliteEncountersVisited, fresh.eliteEncounters);
+        // Normal encounters: keep ONLY visited prefix [0..visited-1], discard unvisited tail immediately,
+        // then draw remaining weak slots [visited..nWeak) from remaining Weak bag and regular slots [nWeak..total) from remaining Regular bag.
+        int nWeak = isBlitz ? 1 : act.NumberOfWeakEncounters;
+        int keepNormal = Math.Min(Math.Max(0, cur.normalEncountersVisited), cur.normalEncounters.Count);
+        int totalNormal = Math.Max(act.GetNumberOfRooms(isMultiplayer), keepNormal);
+        if (keepNormal < cur.normalEncounters.Count)
+        {
+            cur.normalEncounters.RemoveRange(keepNormal, cur.normalEncounters.Count - keepNormal);
+        }
+        Rng normRng = new Rng(r.NextUnsignedLong());
+        EncounterModel[] weakPool = act.AllWeakEncounters.ToArray();
+        EncounterModel[] regPool = act.AllRegularEncounters.ToArray();
+        ResampleEncounterSegment(cur.normalEncounters, segStart: 0, segEnd: Math.Min(nWeak, totalNormal), weakPool, normRng);
+        ResampleEncounterSegment(cur.normalEncounters, segStart: nWeak, segEnd: totalNormal, regPool, normRng);
+
+        // Elite encounters: keep ONLY visited prefix [0..visited-1], discard unvisited tail immediately,
+        // then draw [visited..totalElite) from remaining current-cycle Elite bag with exact refill & tag-avoidance.
+        int keepElite = Math.Min(Math.Max(0, cur.eliteEncountersVisited), cur.eliteEncounters.Count);
+        int totalElite = Math.Max(15, keepElite);
+        if (keepElite < cur.eliteEncounters.Count)
+        {
+            cur.eliteEncounters.RemoveRange(keepElite, cur.eliteEncounters.Count - keepElite);
+        }
+        Rng eliteRng = new Rng(r.NextUnsignedLong());
+        EncounterModel[] elitePool = act.AllEliteEncounters.ToArray();
+        ResampleEncounterSegment(cur.eliteEncounters, segStart: 0, segEnd: totalElite, elitePool, eliteRng);
+
+        if (info != null)
+        {
+            info.ActEntry = act.Id.Entry;
+            info.NormalVisited = keepNormal;
+            info.EliteVisited = keepElite;
+            info.FirstNewNormalEncounter = keepNormal < cur.normalEncounters.Count ? cur.normalEncounters[keepNormal].Id.Entry : "";
+            info.FirstNewEliteEncounter = keepElite < cur.eliteEncounters.Count ? cur.eliteEncounters[keepElite].Id.Entry : "";
+        }
     }
 
-    private static void SpliceEncounterSuffix(List<EncounterModel> cur, int visited, List<EncounterModel> fresh)
+    /// <summary>
+    /// Fills <paramref name="list"/> up to <paramref name="segEnd"/> using exact STS2 v0.114.0 GrabBag +
+    /// AddWithoutRepeatingTags semantics conditioned strictly on the visited entries in [<paramref name="segStart"/>, list.Count).
+    /// </summary>
+    private static void ResampleEncounterSegment(List<EncounterModel> list, int segStart, int segEnd, EncounterModel[] pool, Rng rng)
     {
-        int keep = Math.Min(visited, cur.Count);
-        EncounterModel? lastSeen = keep > 0 ? cur[keep - 1] : null;
-        cur.RemoveRange(keep, cur.Count - keep);
-        for (int i = keep; i < fresh.Count; i++)
+        if (pool.Length == 0 || list.Count >= segEnd)
         {
-            EncounterModel cand = fresh[i];
-            if (cur.Count == keep && lastSeen != null && (cand == lastSeen || cand.SharesTagsWith(lastSeen)))
+            return;
+        }
+        int alreadyInSeg = Math.Max(0, list.Count - segStart);
+        int usedInCycle = alreadyInSeg % pool.Length;
+        GrabBag<EncounterModel> bag = new GrabBag<EncounterModel>();
+        if (usedInCycle > 0)
+        {
+            HashSet<string> taken = new HashSet<string>(StringComparer.Ordinal);
+            int cycleStart = list.Count - usedInCycle;
+            for (int i = cycleStart; i < list.Count; i++)
             {
-                int swap = fresh.FindIndex(i + 1, e => e != lastSeen && !e.SharesTagsWith(lastSeen));
-                if (swap >= 0)
+                taken.Add(list[i].Id.Entry);
+            }
+            for (int i = 0; i < pool.Length; i++)
+            {
+                if (!taken.Contains(pool[i].Id.Entry))
                 {
-                    (fresh[i], fresh[swap]) = (fresh[swap], fresh[i]);
-                    cand = fresh[i];
+                    bag.Add(pool[i], 1.0);
                 }
             }
-            cur.Add(cand);
+        }
+        for (int idx = list.Count; idx < segEnd; idx++)
+        {
+            if (!bag.Any())
+            {
+                for (int i = 0; i < pool.Length; i++)
+                {
+                    bag.Add(pool[i], 1.0);
+                }
+            }
+            EncounterModel? prev = list.Count > 0 ? list[list.Count - 1] : null;
+            EncounterModel? chosen = bag.GrabAndRemove(rng, e => prev == null || (e.Id != prev.Id && !e.SharesTagsWith(prev)));
+            if (chosen == null)
+            {
+                chosen = bag.GrabAndRemove(rng);
+            }
+            if (chosen != null)
+            {
+                list.Add(chosen);
+            }
         }
     }
 

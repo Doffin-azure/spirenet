@@ -101,11 +101,19 @@ public sealed partial class ObsEncoder
         {
             f |= RelicFlag.Melted;
         }
+        if (Options.PublicInputsV2 && zone == ItemZone.Owned && IsRelicTriggerArmed(relic))
+        {
+            f |= RelicFlag.TriggerArmed;
+        }
         row[RelicC.Flags] = f;
         AddModelVars(T.Relics, r, relic, relic.DynamicVars, 0);
         if (Options.StructuredRefs)
         {
             EncodeRelicStructRefs(relic, r);
+        }
+        if (Options.PublicInputsV2 && zone == ItemZone.Owned)
+        {
+            EncodeRelicPubCardMeta(relic, r);
         }
         return r;
     }

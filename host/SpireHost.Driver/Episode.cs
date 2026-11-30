@@ -47,6 +47,12 @@ public sealed class EpisodeOptions
     /// <summary>Gold rewards are taken by the host without asking the policy.</summary>
     public bool AutoGold = true;
 
+    /// <summary>
+    /// When true alongside AutoGold, defers auto-claiming a GoldReward on a Reward screen that also offers
+    /// an unclaimed gold-modifying relic (e.g., Bowler Hat) so the policy can choose the claim order.
+    /// </summary>
+    public bool DeferAutoGoldOnGoldRelic;
+
     /// <summary>Keep actions flagged <see cref="ActionFlags.Abandon"/> in the action list.</summary>
     public bool AllowAbandon;
 

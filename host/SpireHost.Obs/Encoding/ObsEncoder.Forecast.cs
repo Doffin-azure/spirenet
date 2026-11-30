@@ -2,11 +2,16 @@ using System;
 using System.Collections.Generic;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Monsters;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.MonsterMoves;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
+using MegaCrit.Sts2.Core.ValueProps;
 using SpireHost.Obs.Schema;
 
 namespace SpireHost.Obs.Encoding;
@@ -343,6 +348,30 @@ public sealed partial class ObsEncoder
                 else
                 {
                     IntentColumns(row, ownerRow, k, intents[k], enemy);
+                    // CalcSteamEruption (bit 16): on WaterfallGiant's ABOUT_TO_BLOW_MOVE turn, AboutToBlowMove has not yet
+                    // copied SteamEruptionPower.Amount into SteamEruptionDamage, so EXPLODE_MOVE's DeathBlowIntent(() => SteamEruptionDamage)
+                    // evaluates to 0. Project the live SteamEruptionPower amount through ModifyDamage for the forecast slot.
+                    if (Options.CalcSteamEruption
+                        && enemy.Monster is WaterfallGiant
+                        && intents[k] is DeathBlowIntent dbi
+                        && dbi.DamageCalc != null
+                        && dbi.DamageCalc() <= 0m)
+                    {
+                        int seAmt = enemy.GetPowerAmount<SteamEruptionPower>();
+                        if (seAmt > 0)
+                        {
+                            for (int s = 0; s < _nSeats && s < 4; s++)
+                            {
+                                if (Options.ViewMode != 0 && s != Options.ViewSeat)
+                                {
+                                    continue;
+                                }
+                                LocalContext.NetId = _run.Players[s].NetId;
+                                decimal mod = _hooks.ModifyDamage(_run, _cs, _run.Players[s].Creature, enemy, seAmt, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
+                                row[ForecastC.DmgSeat0 + s] = Math.Max(0, (int)mod);
+                            }
+                        }
+                    }
                     row[ForecastC.Flags] |= same;
                 }
                 row[ForecastC.Ahead] = ahead;
