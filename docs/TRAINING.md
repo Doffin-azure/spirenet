@@ -69,8 +69,11 @@ the settings of the final runs. The run configurations themselves are in `py/con
   then fades linearly over that many updates; `smooth` mixes a share of the uniform distribution into the
   teacher's policy at the listed decision kinds.
 - **ExIt** (`spire/exit_teacher.py`, `spire/exit_buffer.py`): teacher workers play their own games, fork
-  the game at chosen decisions and evaluate each candidate action over many worlds in which the hidden
-  information (draw order, future random rolls) is re-sampled, never read. Where the best candidate beats
+  the game at chosen decisions and evaluate each candidate action over many worlds in which hidden
+  information (draw-pile order, future room/event/reward RNG and grab bags) is re-sampled and never read,
+  while already-public/generated contents of the current room remain fixed (out-of-combat search refuses
+  screens with unrevealed pre-rolled contents such as events, treasures, reward screens, crystals, and
+  card rewards when another unopened card reward exists in the same room). Where the best candidate beats
   the network's choice by a margin, the candidates and their search scores are written to a label bank.
   The learner adds a cross-entropy term toward a Boltzmann target over those candidates
   (`ppo.exit_coef`, `exit_soft_beta`), weighted by recency and capped once the policy agrees. On paired
@@ -108,7 +111,11 @@ the settings of the final runs. The run configurations themselves are in `py/con
   probability `p_free` and under a drawn plan otherwise; `p_pivot` and the floor range
   `[pivot_floor_min, pivot_floor_max]` set how often and where an episode changes plan. A plan of mode
   `ban` masks taking its cards at card rewards and in the shop; the network reads the plan id through
-  `model.plan_slots` (trained at `plan_lr_mult` times the learning rate). The FOOL line `S44f` starts
+  `model.plan_slots` (trained at `plan_lr_mult` times the learning rate). During training, row `0`
+  (`plan_id == 0`, the free/unconditioned plan) of all three plan embedding tables (`plan_cond_emb`,
+  `plan_global_emb`, `plan_post_emb`) is detached (`plan_is_free`) so it receives zero gradient and
+  remains anchored at its initialised baseline while non-free plan rows (`1..plan_slots`) train as
+  offsets from free play; inference outputs are unchanged. The FOOL line `S44f` starts
   28 % of its episodes under a plan that bans the melody cards
   (`py/configs/fool_ban_melody_v01140.json`).
 - **Random card bans** (`random_ban`, `spire/random_ban.py`): in a share `p_episode` of the episodes a
@@ -117,8 +124,12 @@ the settings of the final runs. The run configurations themselves are in `py/con
   REGENT line `S47` uses `p_episode` 0.2 and `ban_frac` 0.3.
 - **Hard-case replay** (`hard_case`, `spire/hard_case.py`): a share `p_hard` of the episodes is not a
   fresh seed but a replay - the seed of a recently lost training game (`seed_replay`), a mid-run
-  snapshot of a recently lost game taken at an out-of-combat decision and continued with re-sampled
-  hidden information (`midrun_fork`, needs a `--search` host), or a snapshot of a won game whose deck and
+  snapshot of a recently lost game taken at a safe out-of-combat decision and continued with hidden
+  information (draw-pile order, future room/event/reward RNG and grab bags) re-sampled while
+  already-public/generated contents of the current room remain fixed (`midrun_fork`, needs a `--search`
+  host; screens with unrevealed pre-rolled contents such as events, treasures, reward screens, crystals,
+  and card rewards when another unopened card reward exists in the same room are refused), or a snapshot
+  of a won game whose deck and
   relics are rare among recent games (`rare_fork_prob`). Panel seeds are never replayed, and the win rate
   of fresh-seed games is tracked separately from the replays. Used by `S35v3` and `S44f`.
 - **The Dread switch.** A host started with `--dread` (`py/configs/hosts/linux_dread.toml`) plays every

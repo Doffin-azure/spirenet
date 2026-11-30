@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Entities.Rngs;
 using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Random;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
@@ -33,7 +34,9 @@ namespace SpireHost.Search.Tests;
 ///      resampling with seed 3003, while leakB resamples the untouched truth with the same seed 3003;
 ///   3. rerand2 (seed 7007) genuinely diverges from leakB and from truth;
 ///   4. SearchExtension.CanForkAt refuses DecisionKind.Reward, Crystal, Treasure, and Event even with FlagGame,
-///      refuses non-combat screens without FlagGame, and allows safe non-combat screens with FlagGame.
+///      refuses DecisionKind.CardReward whenever another unopened CardReward (e.g. PrayerWheel / WhiteStar) remains
+///      in the active RewardsSet (allowing CardReward once no other unopened CardReward remains), refuses non-combat
+///      screens without FlagGame, and allows safe non-combat screens with FlagGame.
 ///
 /// --mode macro-leak runs on BOTH Windows and Linux (deterministic episode replay to the exact target decision);
 /// --mode macro-fork-leak runs on Linux using real OS fork() children.
@@ -193,7 +196,16 @@ public static class MacroLeakTests
                 $"leakA==leakB:{abSame} (recs={leakB.Recs.Count}) rerand2_div:{!r2Same} crossedAct={leakB.CrossedActBoundary}");
         }
 
-        bool allOk = totalFailed == 0 && totalPassed == runs && refusalFailedTotal == 0;
+        var cardRewardSiblingGate = RunCardRewardSiblingGateRegression(session);
+        Console.Error.WriteLine(
+            $"[macro-leak] prayer-wheel card-reward gate: ok={cardRewardSiblingGate.Ok} " +
+            $"pw_rewards={cardRewardSiblingGate.PrayerWheelCardRewards} " +
+            $"pw_1st_can={cardRewardSiblingGate.FirstCardRewardCanFork}({cardRewardSiblingGate.FirstCardRewardReason ?? "ok"}) " +
+            $"pw_2nd_can={cardRewardSiblingGate.SecondCardRewardCanFork}({cardRewardSiblingGate.SecondCardRewardReason ?? "ok"}) " +
+            $"single_can={cardRewardSiblingGate.SingleCardRewardCanFork}({cardRewardSiblingGate.SingleCardRewardReason ?? "ok"}) " +
+            $"no_ctx_refused={cardRewardSiblingGate.NoContextRefused}({cardRewardSiblingGate.NoContextReason ?? "ok"})");
+
+        bool allOk = totalFailed == 0 && totalPassed == runs && refusalFailedTotal == 0 && cardRewardSiblingGate.Ok;
         HostJson.Emit(new
         {
             kind = useOsFork ? "macro-fork-leak-test" : "macro-leak-test",
@@ -205,6 +217,7 @@ public static class MacroLeakTests
             act_transitions_verified = actTransitionsVerified,
             refusal_checks_passed = refusalPassedTotal,
             refusal_checks_failed = refusalFailedTotal,
+            card_reward_sibling_gate = cardRewardSiblingGate,
             seconds = Math.Round(wall.Elapsed.TotalSeconds, 2),
             episodes = results,
         }, a.Get("out"));
@@ -492,7 +505,7 @@ public static class MacroLeakTests
         {
             return false;
         }
-        if (d.Kind is DecisionKind.Crystal or DecisionKind.Reward or DecisionKind.Treasure or DecisionKind.Event)
+        if (!SearchExtension.CanForkAt(d, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _))
         {
             return false;
         }
@@ -501,6 +514,40 @@ public static class MacroLeakTests
             return true;
         }
         return d.Kind.ToString().Equals(targetKind, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasAnyUnopenedCardReward(RunContext ctx)
+    {
+        var states = ctx.RunManager?.RewardsSetSynchronizer?._rewardStates;
+        if (states == null)
+        {
+            return true;
+        }
+        for (int s = 0; s < states.Count; s++)
+        {
+            var stack = states[s].rewardsStack;
+            if (stack == null)
+            {
+                return true;
+            }
+            for (int i = 0; i < stack.Count; i++)
+            {
+                RewardsSet? set = stack[i].set;
+                if (set == null || set.Rewards == null)
+                {
+                    return true;
+                }
+                for (int j = 0; j < set.Rewards.Count; j++)
+                {
+                    Reward r = set.Rewards[j];
+                    if (!r.SuccessfullySelected && (r is CardReward || r is LinkedRewardSet))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static void CheckRefusalGates(Decision d, RunTrace tr)
@@ -515,9 +562,29 @@ public static class MacroLeakTests
         bool okNoGame = !SearchExtension.CanForkAt(d, SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
         if (okNoGame) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
 
-        // 2. Reward, Crystal, Treasure & Event MUST be refused even WITH FlagGame; other non-combat screens allowed WITH FlagGame
+        // 2. Reward, Crystal, Treasure & Event MUST be refused even WITH FlagGame;
+        //    CardReward is allowed WITH FlagGame iff no other unopened CardReward/LinkedRewardSet remains;
+        //    CardSelect/Bundle/Confirm are refused if an active reward screen behind them has an unopened CardReward;
+        //    other non-combat screens are allowed WITH FlagGame.
         bool canGame = SearchExtension.CanForkAt(d, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
-        bool expected = d.Kind is not (DecisionKind.Reward or DecisionKind.Crystal or DecisionKind.Treasure or DecisionKind.Event);
+        bool expected;
+        if (d.Kind is DecisionKind.Reward or DecisionKind.Crystal or DecisionKind.Treasure or DecisionKind.Event)
+        {
+            expected = false;
+        }
+        else if (d.Kind == DecisionKind.CardReward)
+        {
+            expected = SearchExtension.IsCardRewardForkSafe(d, out _);
+        }
+        else if (d.Kind is DecisionKind.CardSelect or DecisionKind.Bundle or DecisionKind.Confirm)
+        {
+            int seat = d.ActingSeat >= 0 ? d.ActingSeat : 0;
+            expected = !(ctx.PendingCount > 0 && !ctx.IsMapOpen(seat) && HasAnyUnopenedCardReward(ctx));
+        }
+        else
+        {
+            expected = true;
+        }
         if (canGame == expected) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
 
         // 3. Explicit Crystal refusal check using a synthetic Decision(DecisionKind.Crystal, null)
@@ -539,6 +606,173 @@ public static class MacroLeakTests
         Decision synthEvent = new Decision(DecisionKind.Event, null) { Episode = ctx };
         bool okEvent = !SearchExtension.CanForkAt(synthEvent, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _);
         if (okEvent) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
+
+        // 7. Explicit synthetic CardReward without CardRewardContext MUST fail closed
+        Decision synthCardReward = new Decision(DecisionKind.CardReward, null) { Episode = ctx };
+        bool okCardRewardNoCtx = !SearchExtension.CanForkAt(synthCardReward, SearchWire.FlagGame | SearchWire.FlagDieWithParent, isChild: false, isGameChild: false, forkRoom: null, out _, out string? noCtxWhy)
+            && noCtxWhy == "card_reward_missing_context";
+        if (okCardRewardNoCtx) tr.RefusalChecksPassed++; else tr.RefusalChecksFailed++;
+    }
+
+    private sealed class CardRewardSiblingGateReport
+    {
+        public bool Ok { get; set; }
+        public int PrayerWheelCardRewards { get; set; }
+        public int PrayerWheelOpenedCount { get; set; }
+        public bool RewardScreenRefused { get; set; }
+        public bool FirstCardRewardCanFork { get; set; }
+        public string? FirstCardRewardReason { get; set; }
+        public bool SecondCardRewardCanFork { get; set; }
+        public string? SecondCardRewardReason { get; set; }
+        public bool NoContextRefused { get; set; }
+        public string? NoContextReason { get; set; }
+        public int SingleCaseCardRewards { get; set; }
+        public int SingleOpenedCount { get; set; }
+        public bool SingleCardRewardCanFork { get; set; }
+        public string? SingleCardRewardReason { get; set; }
+        public string? Error { get; set; }
+    }
+
+    /// <summary>
+    /// Dedicated regression test for Audit E P1-1:
+    /// Exercises a real CombatRoom with PrayerWheel (2 pre-rolled CardRewards in the same RewardsSet)
+    /// and a control CombatRoom with a single CardReward:
+    ///   1. CanForkAt REFUSES forking on the first CardReward while the second CardReward is still unopened
+    ///      (reason == "card_reward_unopened_sibling");
+    ///   2. CanForkAt ALLOWS forking on the second CardReward after the first has been completed
+    ///      (no other unopened CardReward remains);
+    ///   3. CanForkAt ALLOWS forking in the single-CardReward control room;
+    ///   4. CanForkAt fails closed on a CardReward missing CardRewardContext.
+    /// </summary>
+    private static CardRewardSiblingGateReport RunCardRewardSiblingGateRegression(HostSession session)
+    {
+        CardRewardSiblingGateReport rep = new CardRewardSiblingGateReport();
+        const int GameFlags = SearchWire.FlagGame | SearchWire.FlagDieWithParent;
+
+        (int initialCards, List<(bool can, string? reason)> opened, bool rewardRefused, bool noCtxRefused, string? noCtxReason, string? err) RunCase(bool withPrayerWheel)
+        {
+            int initCards = -1;
+            List<(bool can, string? reason)> checks = new List<(bool, string?)>();
+            bool rewRef = false;
+            bool ncRef = false;
+            string? ncReason = null;
+
+            EpisodeSpec spec = new EpisodeSpec
+            {
+                Seed = HostSession.SeedFromLabel(withPrayerWheel ? "MACROLEAK_PW_GATE" : "MACROLEAK_SINGLE_GATE"),
+                Characters = new[] { "SILENT" },
+                Ascension = 10,
+                Scenario = new Scenario
+                {
+                    Name = withPrayerWheel ? "prayer-wheel-card-reward-gate" : "single-card-reward-gate",
+                    Setup = async ctx =>
+                    {
+                        if (withPrayerWheel)
+                        {
+                            await ScenarioTools.GiveRelic(ctx, "PRAYER_WHEEL");
+                        }
+                        await ScenarioTools.JumpToEncounter(ctx, "NIBBITS_WEAK");
+                        await ctx.Quiescence();
+                        await ScenarioTools.ApplyPower(ctx, "STRENGTH_POWER", 999, ctx.LocalPlayer.Creature);
+                    },
+                },
+            };
+
+            ReplayPolicy policy = new ReplayPolicy(d =>
+            {
+                if (d.Kind == DecisionKind.Combat)
+                {
+                    int atk = d.Actions.FindIndex(a => a.Verb == Verb.PlayCard && a.Target.Kind == RefKind.Creature);
+                    if (atk >= 0) return atk;
+                    int play = d.Actions.FindIndex(a => a.Verb == Verb.PlayCard);
+                    if (play >= 0) return play;
+                    int end = d.Actions.FindIndex(a => a.Verb == Verb.EndTurn);
+                    return end >= 0 ? end : 0;
+                }
+                if (d.Kind == DecisionKind.Reward)
+                {
+                    if (initCards < 0 && d.Context is RewardContext rc && rc.Set != null)
+                    {
+                        initCards = rc.Set.Rewards.Count(r => r is CardReward && !r.SuccessfullySelected);
+                        rewRef = !SearchExtension.CanForkAt(d, GameFlags, isChild: false, isGameChild: false, forkRoom: null, out _);
+                    }
+                    int crIdx = d.Actions.FindIndex(a => a.Verb == Verb.ChooseOption && a.Source.Kind == RefKind.Reward && a.Source.Reward is CardReward);
+                    if (crIdx >= 0)
+                    {
+                        return crIdx;
+                    }
+                    throw new PolicyStopException("card-reward-gate-case-complete");
+                }
+                if (d.Kind == DecisionKind.CardReward)
+                {
+                    bool can = SearchExtension.CanForkAt(d, GameFlags, isChild: false, isGameChild: false, forkRoom: null, out _, out string? why);
+                    checks.Add((can, why));
+                    if (withPrayerWheel && checks.Count == 1)
+                    {
+                        Decision synthNoCtx = new Decision(DecisionKind.CardReward, null) { Episode = d.Episode };
+                        ncRef = !SearchExtension.CanForkAt(synthNoCtx, GameFlags, isChild: false, isGameChild: false, forkRoom: null, out _, out ncReason);
+                    }
+                    int pick = d.Actions.FindIndex(a => a.Verb == Verb.PickOfferCard);
+                    return pick >= 0 ? pick : 0;
+                }
+                return 0;
+            });
+
+            EpisodeOptions opt = new EpisodeOptions
+            {
+                AutoSingle = false,
+                DebugForcedHp = 9999,
+                MaxPolicyDecisions = 200,
+                MaxCombatTurns = 20,
+            };
+            EpisodeResult res = session.RunEpisode(spec, policy, opt);
+            string? err = res.Abort != null ? $"{res.Abort.Signature}: {res.Abort.Message}" : null;
+            return (initCards, checks, rewRef, ncRef, ncReason, err);
+        }
+
+        var pw = RunCase(withPrayerWheel: true);
+        var single = RunCase(withPrayerWheel: false);
+
+        rep.PrayerWheelCardRewards = pw.initialCards;
+        rep.PrayerWheelOpenedCount = pw.opened.Count;
+        rep.RewardScreenRefused = pw.rewardRefused;
+        if (pw.opened.Count >= 1)
+        {
+            rep.FirstCardRewardCanFork = pw.opened[0].can;
+            rep.FirstCardRewardReason = pw.opened[0].reason;
+        }
+        if (pw.opened.Count >= 2)
+        {
+            rep.SecondCardRewardCanFork = pw.opened[1].can;
+            rep.SecondCardRewardReason = pw.opened[1].reason;
+        }
+        rep.NoContextRefused = pw.noCtxRefused;
+        rep.NoContextReason = pw.noCtxReason;
+
+        rep.SingleCaseCardRewards = single.initialCards;
+        rep.SingleOpenedCount = single.opened.Count;
+        if (single.opened.Count >= 1)
+        {
+            rep.SingleCardRewardCanFork = single.opened[0].can;
+            rep.SingleCardRewardReason = single.opened[0].reason;
+        }
+        rep.Error = pw.err ?? single.err;
+
+        rep.Ok = rep.Error == null
+            && rep.PrayerWheelCardRewards == 2
+            && rep.RewardScreenRefused
+            && pw.opened.Count == 2
+            && !rep.FirstCardRewardCanFork
+            && rep.FirstCardRewardReason == "card_reward_unopened_sibling"
+            && rep.SecondCardRewardCanFork
+            && rep.SecondCardRewardReason == null
+            && rep.NoContextRefused
+            && rep.NoContextReason == "card_reward_missing_context"
+            && rep.SingleCaseCardRewards == 1
+            && single.opened.Count == 1
+            && rep.SingleCardRewardCanFork
+            && rep.SingleCardRewardReason == null;
+        return rep;
     }
 
     /// <summary>

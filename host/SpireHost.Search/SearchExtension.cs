@@ -6,6 +6,8 @@ using System.Linq;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using SpireHost.Driver;
 using SpireHost.Obs.Protocol;
@@ -176,8 +178,11 @@ public sealed class SearchExtension : IServeExtension
     /// Combat decisions allow fight-mode or game-mode forks (subject to fork-room scoping in fight-mode children).
     /// Non-combat decisions require <see cref="SearchWire.FlagGame"/> and strictly exclude <see cref="DecisionKind.Crystal"/>
     /// (hidden fogged grid), <see cref="DecisionKind.Reward"/> (unopened pre-populated CardReward._cards),
-    /// <see cref="DecisionKind.Treasure"/> (unopened pre-generated chest relics), and <see cref="DecisionKind.Event"/>
-    /// (events that pre-roll and cache hidden state/rewards in EventModel fields on room entry).
+    /// <see cref="DecisionKind.Treasure"/> (unopened pre-generated chest relics), <see cref="DecisionKind.Event"/>
+    /// (events that pre-roll and cache hidden state/rewards in EventModel fields on room entry), and
+    /// <see cref="DecisionKind.CardReward"/> whenever any other unopened <see cref="CardReward"/> (or
+    /// <see cref="LinkedRewardSet"/>) remains in an active <see cref="RewardsSet"/> (e.g. Prayer Wheel,
+    /// White Star, Orrery, or nested reward sets), failing closed when the reward stack cannot be proven clean.
     /// </summary>
     public static bool CanForkAt(
         Decision decision,
@@ -186,17 +191,148 @@ public sealed class SearchExtension : IServeExtension
         bool isGameChild,
         CombatRoom? forkRoom,
         out CombatRoom? room)
+        => CanForkAt(decision, flags, isChild, isGameChild, forkRoom, out room, out _);
+
+    public static bool CanForkAt(
+        Decision decision,
+        int flags,
+        bool isChild,
+        bool isGameChild,
+        CombatRoom? forkRoom,
+        out CombatRoom? room,
+        out string? refusalReason)
     {
+        refusalReason = null;
         bool wantGame = (flags & SearchWire.FlagGame) != 0;
         if (InFight(decision.Episode, out room))
         {
-            return !(isChild && !isGameChild && !ReferenceEquals(room, forkRoom));
+            if (isChild && !isGameChild && !ReferenceEquals(room, forkRoom))
+            {
+                refusalReason = "fight_child_wrong_room";
+                return false;
+            }
+            return true;
         }
-        if (!wantGame || (isChild && !isGameChild))
+        if (!wantGame)
+        {
+            refusalReason = "non_combat_requires_flag_game";
+            return false;
+        }
+        if (isChild && !isGameChild)
+        {
+            refusalReason = "fight_child_non_combat";
+            return false;
+        }
+        if (decision.Kind is DecisionKind.Crystal or DecisionKind.Reward or DecisionKind.Treasure or DecisionKind.Event)
+        {
+            refusalReason = "forbidden_kind_" + decision.Kind;
+            return false;
+        }
+        if (decision.Kind == DecisionKind.CardReward)
+        {
+            return IsCardRewardForkSafe(decision, out refusalReason);
+        }
+        if (decision.Kind is DecisionKind.CardSelect or DecisionKind.Bundle or DecisionKind.Confirm)
+        {
+            int seat = decision.ActingSeat >= 0 ? decision.ActingSeat : 0;
+            if (decision.Episode != null && decision.Episode.PendingCount > 0 && !decision.Episode.IsMapOpen(seat)
+                && HasUnopenedCardRewardOnStack(decision.Episode, exclude: null, out bool _, out refusalReason))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Verifies that a <see cref="DecisionKind.CardReward"/> has no other unopened <see cref="CardReward"/>
+    /// (or <see cref="LinkedRewardSet"/>) anywhere on any active <see cref="RewardsSetSynchronizer"/> stack.
+    /// Fails closed if <see cref="CardRewardContext"/> or the reward stack cannot be verified clean.
+    /// </summary>
+    public static bool IsCardRewardForkSafe(Decision decision, out string? refusalReason)
+    {
+        refusalReason = null;
+        if (decision.Context is not CardRewardContext crc || crc.Reward == null)
+        {
+            refusalReason = "card_reward_missing_context";
+            return false;
+        }
+        CardReward curCardReward = crc.Reward;
+        if (curCardReward.ParentRewardSet != null)
+        {
+            refusalReason = "card_reward_unopened_linked_set";
+            return false;
+        }
+        if (HasUnopenedCardRewardOnStack(decision.Episode, exclude: curCardReward, out bool foundCurrent, out refusalReason))
         {
             return false;
         }
-        return decision.Kind is not (DecisionKind.Crystal or DecisionKind.Reward or DecisionKind.Treasure or DecisionKind.Event);
+        if (!foundCurrent)
+        {
+            refusalReason = "card_reward_untracked_set";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool HasUnopenedCardRewardOnStack(
+        RunContext? ctx,
+        CardReward? exclude,
+        out bool foundExcluded,
+        out string? refusalReason)
+    {
+        foundExcluded = false;
+        refusalReason = null;
+        RewardsSetSynchronizer? rss = ctx?.RunManager?.RewardsSetSynchronizer;
+        List<RewardsSetSynchronizer.PlayerRewardState>? states = rss?._rewardStates;
+        if (ctx == null || rss == null || states == null)
+        {
+            refusalReason = "card_reward_unproven_rewards_state";
+            return true;
+        }
+        for (int s = 0; s < states.Count; s++)
+        {
+            List<RewardsSetSynchronizer.RewardsSetState>? stack = states[s].rewardsStack;
+            if (stack == null)
+            {
+                refusalReason = "card_reward_unproven_rewards_stack";
+                return true;
+            }
+            for (int stIdx = 0; stIdx < stack.Count; stIdx++)
+            {
+                RewardsSet? set = stack[stIdx].set;
+                if (set == null || set.Rewards == null)
+                {
+                    refusalReason = "card_reward_unproven_rewards_set";
+                    return true;
+                }
+                List<Reward> rewards = set.Rewards;
+                for (int i = 0; i < rewards.Count; i++)
+                {
+                    Reward r = rewards[i];
+                    if (exclude != null && ReferenceEquals(r, exclude))
+                    {
+                        foundExcluded = true;
+                        continue;
+                    }
+                    if (r.SuccessfullySelected)
+                    {
+                        continue;
+                    }
+                    if (r is CardReward)
+                    {
+                        refusalReason = exclude != null ? "card_reward_unopened_sibling" : "unopened_card_reward_in_active_set";
+                        return true;
+                    }
+                    if (r is LinkedRewardSet)
+                    {
+                        refusalReason = "card_reward_unopened_linked_set";
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------------------------------------- FORK
@@ -224,11 +360,11 @@ public sealed class SearchExtension : IServeExtension
                 Console.Error.WriteLine("[search] FORK refused: mode EXACT needs --allow-debug-options");
                 return ErrorCode.BadMessage;
             }
-            if (!CanForkAt(decision, c.Flags, _isChild, _game, _forkRoom, out CombatRoom? room))
+            if (!CanForkAt(decision, c.Flags, _isChild, _game, _forkRoom, out CombatRoom? room, out string? refusalReason))
             {
                 if (_verbose)
                 {
-                    Console.Error.WriteLine("[search] FORK refused: kind=" + decision.Kind + " flags=" + c.Flags);
+                    Console.Error.WriteLine("[search] FORK refused: kind=" + decision.Kind + " flags=" + c.Flags + " reason=" + (refusalReason ?? "unknown"));
                 }
                 return SearchWire.ErrForkRefused;
             }

@@ -691,7 +691,7 @@ def test_cli_flags_and_fair_play_rejection() -> None:
     ):
         assert flag in r.stdout, f"missing CLI flag {flag}"
 
-    for bad_kind in ("CRYSTAL", "REWARD"):
+    for bad_kind in ("CRYSTAL", "REWARD", "EVENT", "TREASURE"):
         bad_r = subprocess.run(
             [
                 sys.executable,
@@ -985,5 +985,107 @@ def test_boss3_only_joint_double_boss_and_worker_hour_summary(
     assert jdb_calls == [(48, True), (48, True), (49, False), (49, False)]
     assert [r.stage for r in recs] == ["A3-BA", "A3-BB"]
     assert stats["searched_decs"] == 2 and stats["emitted"] == 2 and stats["b3a"] is True
+
+
+def test_card_reward_fork_refused_keeps_macro_supported(
+    vocab: Vocab, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host-side FORK_REFUSED on CARD_REWARD (e.g. Prayer Wheel unopened sibling) skips that decision
+    without disabling macro_supported for subsequent macro screens in the same episode."""
+    from spire.schema import GLOBAL_OFFSET, WORD
+    from spire.synth import RunCtx
+
+    tok = Tokenizer(vocab, TokenizerConfig(token_buckets=(20, 28, 40, 64, 80, 96, 128, 192, 256, 384)))
+    catalog = Catalog(make_synthetic_catalog(vocab, seed=11), vocab)
+    net = SpireNet(tok.layout, TINY, catalog)
+    room_names = tuple(vocab["enum:RoomType"].entries)
+    monster_rid = room_names.index("Monster")
+    gen = FrameGen(vocab)
+    rng = np.random.default_rng(2026)
+
+    def _mk(kind: Kind, floor: int) -> Any:
+        for _ in range(200):
+            buf = bytearray(random_frame(gen, rng, kind, n_seats=1))
+            fr0 = parse_frame(buf)
+            if fr0.n_actions >= 3:
+                w = np.frombuffer(buf, dtype="<i4")
+                g_off = GLOBAL_OFFSET // WORD
+                w[g_off + int(G.ACT_INDEX)] = 1
+                w[g_off + int(G.TOTAL_FLOOR)] = floor
+                w[g_off + int(G.IN_COMBAT)] = 0
+                w[g_off + int(G.ROOM_TYPE)] = monster_rid
+                w[g_off + int(G.BOSSES_WON)] = 1
+                w[g_off + int(G.COMBATS_WON)] = floor
+                return parse_frame(bytes(buf))
+        raise AssertionError("frame gen failed")
+
+    f_cr1 = _mk(Kind.CARD_REWARD, 20)
+    f_cr2 = _mk(Kind.CARD_REWARD, 20)
+    f_rest = _mk(Kind.REST, 21)
+    t_ctx = RunCtx(characters=(gen.characters[0],), ascension=10, act_index=1, total_floor=21, bosses_won=1, step_id=3, hp=[60], max_hp=[75], gold=[100])
+    f_term = parse_frame(gen.terminal(rng, t_ctx, Result.WIN))
+    timeline = [f_cr1, f_cr2, f_rest, f_term]
+
+    class _MockHost:
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def reset_with(self, _cmd: Any) -> Any:
+            self.idx = 0
+            return timeline[0]
+
+        def step(self, _a: int) -> Any:
+            self.idx += 1
+            return timeline[self.idx]
+
+    gl = GameLogger(vocab, tmp_path / ".gl4", {})
+    ctx = TeacherCtx(
+        tok=tok, net=net, policy=None, gl=gl, spec=None, flags=0, removal=None,  # type: ignore[arg-type]
+        vocab_hash=int(vocab.hash), catalog_hash=int(catalog.hash), version=99,
+        room_names=room_names, device=torch.device("cpu"),
+    )
+
+    def _dec(_ctx: Any, items: list[tuple[Any, Any]]) -> Any:
+        frames = [f for f, _ in items]
+        enc = tok.encode_batch(frames, sort=True)
+        order = list(range(len(frames))) if enc.order is None else enc.order.tolist()
+        raw_s = enc.samples()
+        samps = [None] * len(frames)
+        for j, i in enumerate(order):
+            fr, pl = items[i]
+            pl.cycle.observe(fr, raw_s[j])
+            samps[i] = raw_s[j]
+        acts = [0] * len(frames)
+        scs = [np.array([1.0, 0.7] + [-1.0] * (f.n_actions - 2), dtype=np.float64) for f in frames]
+        heads = [{"value": 0.55, "pwin_logit": 0.2, "pwin": 0.55} for _ in frames]
+        return acts, scs, samps, heads
+
+    seen_macro: list[int] = []
+
+    def _eval_macro(_ctx: Any, _host: Any, fr: Any, _pl: Any, cand_rows: list[int], seeds: list[int], *_a: Any, **_kw: Any) -> Any:
+        seen_macro.append(int(fr.kind))
+        if fr is f_cr1:
+            return None  # simulate host FORK_REFUSED (card_reward_unopened_sibling)
+        n = len(seeds)
+        return {
+            r: [{"cand_row": r, "w": w, "score": (0.70 if r == cand_rows[1] else 0.50), "v_after": (0.65 if r == cand_rows[1] else 0.45)} for w in range(n)]
+            for r in cand_rows
+        }
+
+    monkeypatch.setattr(et, "action_canonical_sig", lambda _f, _dec, row: f"row:{row}")
+    monkeypatch.setattr(et, "decide_with_heads", _dec)
+    monkeypatch.setattr(et, "eval_macro_candidates_on_seeds", _eval_macro)
+
+    cfg = ExitTeacherConfig(enable_macro=True, macro_m1=4, macro_m2=4)
+    recs, stats = run_scout_episode(
+        ctx, _MockHost(), "SILENT", 10, "MOCKSEED0004", SeedStream(888), cfg,  # type: ignore[arg-type]
+        listener=None, sock_path="", tag_box=[0], pids=[], calibrator=None,
+    )
+    # 1st CARD_REWARD was refused, 2nd CARD_REWARD and REST still searched & emitted!
+    assert stats["macro_supported"] is True
+    assert stats["macro_searched"] == 2 and stats["macro_emitted"] == 2
+    assert [r.stage for r in recs] == ["MACRO-A2-CARD_REWARD", "MACRO-A2-REST"]
+    assert seen_macro[0] == int(Kind.CARD_REWARD) and int(Kind.REST) in seen_macro
+
 
 

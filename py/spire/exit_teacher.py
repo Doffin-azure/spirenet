@@ -233,9 +233,12 @@ class ExitTeacherConfig:
 
 
 def parse_macro_kinds(spec: str) -> tuple[frozenset[int], bool]:
-    """Parse comma-separated macro kind names (e.g. ``CARD_REWARD,SHOP,REST,EVENT,MAP``).
+    """Parse comma-separated macro kind names (e.g. ``CARD_REWARD,SHOP,REST,MAP``).
 
-    STRICT FAIR-PLAY: ``CRYSTAL`` and ``REWARD`` are unconditionally forbidden.
+    STRICT FAIR-PLAY: ``CRYSTAL``, ``REWARD``, ``EVENT``, and ``TREASURE`` are
+    unconditionally forbidden. ``CARD_REWARD`` is further gated host-side and
+    refused whenever another unopened ``CardReward`` (e.g. Prayer Wheel /
+    White Star) remains in the active room's ``RewardsSet``.
     Returns ``(allowed_kinds, map_explicitly_included)``.
     """
     names = [tok.strip().upper() for tok in spec.split(",") if tok.strip()]
@@ -243,7 +246,7 @@ def parse_macro_kinds(spec: str) -> tuple[frozenset[int], bool]:
         raise ValueError("--macro-kinds cannot be empty")
     allowed: set[int] = set()
     for name in names:
-        if name in ("CRYSTAL", "REWARD"):
+        if name in ("CRYSTAL", "REWARD", "EVENT", "TREASURE"):
             raise ValueError(f"FORBIDDEN macro kind {name!r}: hidden state leak (fair-play ban)")
         try:
             k = Kind[name]
@@ -542,10 +545,9 @@ def should_trigger_macro(
         return False, ""
 
     if cfg.macro_v3:
-        # Macro v3 (§3.2): EVERY Ancient / Relic EVENT, and EVERY Act-3 REST, CARD_REWARD, and funded SHOP
+        # Macro v3 (§3.2): EVERY Act-3 REST, CARD_REWARD, and funded SHOP
         # (never skipped by greedy_gp or cur_pwin >= macro_skip_pwin).
-        if kind == Kind.EVENT and bool(event_flags & int(EventFlag.ANCIENT)):
-            return True, "ancient_relic"
+        # Note: CARD_REWARD forks are additionally gated host-side against unopened sibling card rewards.
         if act_idx == 2:
             if kind == Kind.REST:
                 return True, "act3_rest"
@@ -561,13 +563,6 @@ def should_trigger_macro(
     if cur_pwin >= cfg.macro_skip_pwin:
         return False, ""
     if cfg.macro_min_pwin > 0.0 and cur_pwin < cfg.macro_min_pwin:
-        return False, ""
-
-    if kind == Kind.EVENT:
-        if bool(event_flags & int(EventFlag.ANCIENT)):
-            return True, "ancient_relic"
-        if greedy_gp < cfg.macro_event_uncertain:
-            return True, "event_uncertain"
         return False, ""
 
     if kind == Kind.REST:
@@ -601,7 +596,7 @@ def should_trigger_macro(
             return True, "deck_select"
         return False, ""
 
-    if kind in (Kind.BUNDLE, Kind.TREASURE):
+    if kind == Kind.BUNDLE:
         if greedy_gp < cfg.macro_card_uncertain:
             return True, Kind(int(kind)).name.lower()
         return False, ""
@@ -626,7 +621,7 @@ def select_macro_candidates(reps: list[dict[str, Any]], kind: int, max_k: int) -
     )
 
     reserve_verbs: tuple[int, ...] = ()
-    if kind in (Kind.CARD_REWARD, Kind.BUNDLE, Kind.TREASURE):
+    if kind in (Kind.CARD_REWARD, Kind.BUNDLE):
         reserve_verbs = (Verb.SKIP,)
     elif kind == Kind.SHOP:
         reserve_verbs = (Verb.PROCEED, Verb.SKIP)
@@ -2599,7 +2594,10 @@ def run_scout_episode(
                         if (not cands) or macro_aborted:
                             pass
                         elif res_s1 is None:
-                            macro_supported = False
+                            # Host-side CARD_REWARD / nested-reward refusals (e.g. unopened sibling CardReward
+                            # from Prayer Wheel / White Star) are per-decision; keep macro_supported enabled!
+                            if f.kind not in (Kind.CARD_REWARD, Kind.CARD_SELECT, Kind.BUNDLE):
+                                macro_supported = False
                         else:
                             macro_decs_ep += 1
                             macro_v3_worlds_ep += s1_n
@@ -2652,7 +2650,8 @@ def run_scout_episode(
                                         aborted_later = True
                                         break
                                     if res_more is None:
-                                        macro_supported = False
+                                        if f.kind not in (Kind.CARD_REWARD, Kind.CARD_SELECT, Kind.BUNDLE):
+                                            macro_supported = False
                                         aborted_later = True
                                         break
                                     base_all.extend(x["score"] for x in res_more[greedy_row])
@@ -2734,7 +2733,10 @@ def run_scout_episode(
                         if (not cands) or macro_aborted:
                             pass
                         elif res_s1 is None:
-                            macro_supported = False
+                            # Host-side CARD_REWARD / nested-reward refusals (e.g. unopened sibling CardReward
+                            # from Prayer Wheel / White Star) are per-decision; keep macro_supported enabled!
+                            if f.kind not in (Kind.CARD_REWARD, Kind.CARD_SELECT, Kind.BUNDLE):
+                                macro_supported = False
                         else:
                             macro_decs_ep += 1
                             if f.kind == Kind.SHOP:
@@ -2777,7 +2779,7 @@ def run_scout_episode(
                                     base_v = [x["v_after"] for x in res_s1[greedy_row]] + [x["v_after"] for x in res_s2[greedy_row]]
                                     alt_v = [x["v_after"] for x in res_s1[best_cand["row"]]] + [x["v_after"] for x in res_s2[best_cand["row"]]]
                                     dv_all = float(np.mean(alt_v) - np.mean(base_v))
-                                    is_anc = f.kind == Kind.EVENT and bool(int(gv[G.EVENT_FLAGS]) & int(EventFlag.ANCIENT))
+                                    is_anc = False
 
                                     # Optional Macro Stage-3 borderline CRN confirmation
                                     m3_aborted = False
@@ -3294,7 +3296,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--emergency-hallway", action="store_true", help="Also search hallway/event fights with door_pwin < --emergency-pwin")
     ap.add_argument("--combat-max-child-steps", type=int, default=1200, help="Anti-stalemate step cap per forked combat child (default 1200; 0 = unlimited)")
     ap.add_argument("--enable-macro", action="store_true", help="EXPERIMENTAL: opt-in fair-play Macro ExIt (validate with --ab-paired-lift --no-shards first; do NOT enable in production training without positive paired lift)")
-    ap.add_argument("--macro-kinds", type=str, default=None, help="EXPERIMENTAL: comma-separated macro kinds (e.g. CARD_REWARD,SHOP,REST,EVENT,MAP; CRYSTAL/REWARD forbidden; auto-enables --enable-macro; validate with --ab-paired-lift --no-shards first)")
+    ap.add_argument("--macro-kinds", type=str, default=None, help="EXPERIMENTAL: comma-separated macro kinds (e.g. CARD_REWARD,SHOP,REST,MAP; CRYSTAL/REWARD/EVENT/TREASURE forbidden; CARD_REWARD is additionally gated host-side against unopened sibling card rewards; auto-enables --enable-macro; validate with --ab-paired-lift --no-shards first)")
     ap.add_argument("--macro-enable-map", action="store_true", help="Allow Kind.MAP in Macro ExIt (default False; auto-enabled if MAP is in --macro-kinds)")
     ap.add_argument("--macro-max-k", type=int, default=5, help="Max candidates per Macro v2 decision (default 5)")
     ap.add_argument("--macro-m1", type=int, default=6, help="Macro Stage-1 CRN world count (default 6)")

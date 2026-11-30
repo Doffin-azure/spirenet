@@ -123,7 +123,7 @@ public static class ResamplerCondTests
             // Prefix configurations per act:
             //   normalVisited in {0, 1, 2, nWeak, nWeak+1, nWeak+2} (6 prefixes)
             //   eliteVisited  in {0, 1, 2, nElite} (includes full-cycle refill at nElite!)
-            // Total >= 4 acts * 7 = 28+ distinct prefix configurations (covering all 26+ Codex prefixes!)
+            // Total >= 4 acts * 7 = 28+ distinct prefix configurations (covering all 26+ reference prefixes!)
             List<(int normVis, int eliteVis)> configs = new List<(int, int)>
             {
                 (0, 0),

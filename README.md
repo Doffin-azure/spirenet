@@ -99,9 +99,12 @@ one or more GPUs. Features of the training lines:
 - **random card bans and ban plans**: in a share of the games some cards, or a whole family of cards, are
   banned, and the network is told which;
 - **hard-case replay**: lost seeds are replayed at a fixed share;
-- **ExIt**: search workers replay positions with re-sampled hidden information (draw order and future
-  rolls are re-drawn, never read) and add policy targets where search beats the network by a margin (used
-  by the Silent line).
+- **ExIt**: search workers replay positions with re-sampled hidden information (draw-pile order, future
+  room/event/reward RNG and grab bags are re-drawn, never read; already-public/generated contents of the
+  current room remain fixed, and out-of-combat search refuses screens with unrevealed pre-rolled contents
+  such as events, treasures, reward screens, crystals, and card rewards when another unopened card reward
+  exists in the same room) and add policy targets where search beats the network by a margin (used by the
+  Silent line).
 
 More detail, including every hyperparameter and the lineage of each released model, is in
 [docs/TRAINING.md](docs/TRAINING.md).

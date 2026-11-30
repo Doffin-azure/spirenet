@@ -37,7 +37,7 @@ namespace SpireHost.Obs.Tests;
 ///   0. Protocol bit 13 accept (795->8987, 6939->15131), bit 14 reject, vocab/catalog hashes unchanged
 ///   1. Disintegration (DISINTEGRATION_POWER) end-of-turn damage: 4-arm controlled scenario (0/3/8 block + control)
 ///      in Normal AND Dread mode + Intangible/TungstenRod/Buffer + flag-OFF unchanged
-///   2. History Course (HISTORY_COURSE): Codex reversed-order Strike/Strike+ scenario (frames identical OFF,
+///   2. History Course (HISTORY_COURSE): controlled reversed-order Strike/Strike+ scenario (frames identical OFF,
 ///      differ ON on PUB_CARD_META role 1, match next-turn auto-played damage), pre-first-attack empty,
 ///      dupe exclusion on Turn 2, enchanted instance metadata
 ///   3. 7 (+ Fake) untracked relics: RelicFlag.TriggerArmed (bit 3) Armed -> Unarmed transitions across all 8 relics,
@@ -302,7 +302,7 @@ public static class PublicInputsV2Tests
             }
         }
 
-        // ---- 1. Disintegration (4-arm Codex controlled scenario in Normal + Dread) ----
+        // ---- 1. Disintegration (4-arm controlled scenario in Normal + Dread) ----
         {
             List<object> arms = new List<object>();
             foreach (bool dread in new[] { false, true })
@@ -386,7 +386,7 @@ public static class PublicInputsV2Tests
             facts["item1_disintegration"] = arms;
         }
 
-        // ---- 2. History Course (Codex reversed-order + pre-first-attack empty + dupe exclusion + enchant) ----
+        // ---- 2. History Course (controlled reversed-order + pre-first-attack empty + dupe exclusion + enchant) ----
         {
             byte[]? baseOffStep3 = null, upOffStep3 = null, baseOnStep3 = null, upOnStep3 = null;
             int baseNextEnemyHp = -1, upNextEnemyHp = -1;

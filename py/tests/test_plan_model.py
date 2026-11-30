@@ -213,16 +213,21 @@ def test_plan_nonzero_distinct_outputs_and_ppo_gradients(vocab: Vocab, catalog: 
         for pid in (0, 1, 2, 3, 4):
             outs.append(net(_pack_cond_plan(batch, pid)))
 
-    # Every pair of distinct plan_ids produces distinct logits and values on the exact same state
+    # Every pair of distinct plan_ids produces finite, distinct logits and values on the exact same state
     for i in range(5):
+        assert torch.isfinite(outs[i]["value"]).all(), f"non-finite value for plan {i}"
+        assert torch.isfinite(outs[i]["pwin_logit"]).all(), f"non-finite pwin_logit for plan {i}"
         for j in range(i + 1, 5):
             fin = torch.isfinite(outs[i]["logits"])
+            assert torch.equal(fin, torch.isfinite(outs[j]["logits"])), f"legal mask mismatch for plans {i} and {j}"
             logit_diff = float((outs[i]["logits"][fin] - outs[j]["logits"][fin]).abs().max())
             val_diff = float((outs[i]["value"] - outs[j]["value"]).abs().max())
             assert logit_diff > 1e-4, f"plans {i} and {j} produced identical logits: {logit_diff}"
             assert val_diff > 1e-4, f"plans {i} and {j} produced identical values: {val_diff}"
 
-    # Verify gradients flow cleanly into all 3 plan_*_emb tables during PPO backward (even from exact zero init!)
+    # Verify gradients under the intentional plan_is_free (plan_id == 0) detach contract:
+    # row 0 (free/unconditioned plan) receives exact zero gradient, while non-free plan rows
+    # 1..plan_slots receive non-zero gradient during PPO backward (even from exact zero init).
     torch.manual_seed(13)
     net_zero = SpireNet(tok.layout, cfg4, catalog).train()
     plan_ids = [i % 5 for i in range(len(samples))]
@@ -246,8 +251,10 @@ def test_plan_nonzero_distinct_outputs_and_ppo_gradients(vocab: Vocab, catalog: 
         assert param.grad is not None, f"{name} got None grad"
         assert torch.isfinite(param.grad).all(), f"{name} got non-finite grad"
         assert float(param.grad.abs().sum()) > 0.0, f"{name} got zero grad"
-        # Every visited plan_id row 0..4 received gradient
-        for pid in range(5):
+        # Row 0 (free/unconditioned plan) is detached during forward -> exact zero gradient
+        assert float(param.grad[0].abs().max()) == 0.0, (name, 0)
+        # Every visited non-free plan_id row 1..4 received non-zero gradient
+        for pid in range(1, 5):
             assert float(param.grad[pid].abs().sum()) > 0.0, (name, pid)
 
 

@@ -564,7 +564,7 @@ class SpireNet(nn.Module):
         if config.critic is not None:
             with torch.random.fork_rng(devices=[]):
                 self.critic = CriticTower(config.critic, d, c, config.init_std)
-        # Zero-init Plan Token embeddings (notes/next/review-1125.md §10b):
+        # Zero-init Plan Token embeddings (review-1125.md §10b):
         # only instantiated when plan_slots > 0; zero RNG impact when off or on, exact 0.0 delta at Step 0.
         if config.plan_slots > 0:
             n_plans = config.plan_slots + 1

@@ -47,6 +47,7 @@ EPISODE_SOURCES = ("normal", "hard_seed", "hard_fork", "rare_fork")
 
 # Non-combat + combat screens permitted by C# SpireHost SearchExtension.CanForkAt with FLAG_GAME:
 # strictly excludes Kind.CRYSTAL, Kind.REWARD, Kind.TREASURE, and Kind.EVENT (hidden pre-populated state).
+# Kind.CARD_REWARD is further gated host-side and refused whenever another unopened CardReward remains in the room.
 _FORK_SAFE_KINDS = frozenset((
     int(Kind.MAP),
     int(Kind.COMBAT),
