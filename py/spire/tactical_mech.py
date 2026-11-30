@@ -444,6 +444,13 @@ class TacticalMech(nn.Module):
         self._id_buffer = _opt_id(vocab, "power", "BUFFER_POWER")
         self._id_artifact = _opt_id(vocab, "power", "ARTIFACT_POWER")
         self._id_hardened_shell = _opt_id(vocab, "power", "HARDENED_SHELL_POWER")
+        self._id_slippery = _opt_id(vocab, "power", "SLIPPERY_POWER")
+        self._id_hard_to_kill = _opt_id(vocab, "power", "HARD_TO_KILL_POWER")
+        # Independent truth-fix gate for Defect DarkOrb exact target tie-break & damage-cap powers:
+        # default ON iff public_inputs_v2=True, disable via SPIRE_DISABLE_DARK_ORB_FIX=1.
+        self._dark_orb_fix: bool = bool(getattr(layout, "public_inputs_v2", False)) and (
+            os.environ.get("SPIRE_DISABLE_DARK_ORB_FIX", "").strip().lower() not in ("1", "true", "yes")
+        )
         self._id_corruption = _opt_id(vocab, "power", "CORRUPTION_POWER")
         self._id_weak = _opt_id(vocab, "power", "WEAK_POWER")
         self._id_vuln = _opt_id(vocab, "power", "VULNERABLE_POWER")
@@ -682,10 +689,25 @@ class TacticalMech(nn.Module):
                 0, torch.where(is_hit_enemy, b_tok, sink_b_rows), cr_hp, reduce="amin", include_self=True
             )[:B]
             is_weakest = is_hit_enemy & (cr_hp <= min_ehp[b_tok] + 0.5)
-            weakest_ehp_blk = torch.full((B + sink_b,), 1e9, device=dev, dtype=torch.float32).scatter_reduce(
-                0, torch.where(is_weakest, b_tok, sink_b_rows), cr_hp + cr_blk, reduce="amin", include_self=True
-            )[:B]
             has_enemy_b = min_ehp < 1e8
+            if self._dark_orb_fix:
+                # DarkOrb.Evoke() uses HittableEnemies.MinBy(c => c.CurrentHp): first enemy in stable Table.CREATURES
+                # order (smallest dest token index), NOT minimum HP+Block across tied enemies.
+                first_weak_dest = torch.full((B + sink_b,), BT + 1, device=dev, dtype=torch.long).scatter_reduce(
+                    0, torch.where(is_weakest, b_tok, sink_b_rows), dest, reduce="amin", include_self=True
+                )[:B]
+                is_dark_tgt = is_weakest & (dest == first_weak_dest[b_tok])
+                dark_tgt_hp = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(is_dark_tgt, b_tok, sink_b_rows), cr_hp
+                )[:B]
+                dark_tgt_blk = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(is_dark_tgt, b_tok, sink_b_rows), cr_blk
+                )[:B]
+                weakest_ehp_blk = dark_tgt_hp + dark_tgt_blk
+            else:
+                weakest_ehp_blk = torch.full((B + sink_b,), 1e9, device=dev, dtype=torch.float32).scatter_reduce(
+                    0, torch.where(is_weakest, b_tok, sink_b_rows), cr_hp + cr_blk, reduce="amin", include_self=True
+                )[:B]
 
             tot_enemy_poison = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).index_add(
                 0,
@@ -699,6 +721,35 @@ class TacticalMech(nn.Module):
             pw_amt = torch.where(is_pow, raw[:, self._pw_amt].to(torch.int32), 0)
             pw_on_p = shared.pw_on_p
             pw_on_e = shared.pw_on_e
+            if self._dark_orb_fix:
+                on_dark_tgt = is_pow & (shared.rel0_tok == first_weak_dest[rel0_b])
+                on_dark_tgt_pos = on_dark_tgt & (pw_amt > 0)
+                dark_tgt_flags = torch.zeros((B + sink_b, 3), device=dev, dtype=torch.float32).index_add(
+                    0,
+                    torch.where(on_dark_tgt_pos, rel0_b, sink_b_rows),
+                    torch.stack(
+                        [
+                            (pw_pid == self._id_intangible) & (self._id_intangible > 0),
+                            (pw_pid == self._id_buffer) & (self._id_buffer > 0),
+                            (pw_pid == self._id_slippery) & (self._id_slippery > 0),
+                        ],
+                        dim=1,
+                    ).float(),
+                )[:B]
+                dark_tgt_intang = dark_tgt_flags[:, 0] > 0.5
+                dark_tgt_buffer = dark_tgt_flags[:, 1] > 0.5
+                dark_tgt_slippery = dark_tgt_flags[:, 2] > 0.5
+                is_amt_cap_pw = (
+                    (on_dark_tgt_pos & (pw_pid == self._id_hard_to_kill) & (self._id_hard_to_kill > 0))
+                    | (on_dark_tgt & (pw_amt >= 0) & (pw_pid == self._id_hardened_shell) & (self._id_hardened_shell > 0))
+                )
+                dark_tgt_hp_cap = torch.full((B + sink_b,), 1e9, device=dev, dtype=torch.float32).scatter_reduce(
+                    0,
+                    torch.where(is_amt_cap_pw, rel0_b, sink_b_rows),
+                    pw_amt.float().clamp_min(0.0),
+                    reduce="amin",
+                    include_self=True,
+                )[:B]
 
             pw_bkt = torch.where(pw_amt < -4, 0, torch.where(pw_amt > 16, 22, (pw_amt + 5).clamp(1, 21)))
             pw_bkt = torch.where(is_pow, pw_bkt, 5).long()
@@ -1004,7 +1055,15 @@ class TacticalMech(nn.Module):
             glass_pas_tot = orb_b[:, 9]
             front_is_glass = orb_b[:, 14].clamp(0.0, 1.0)
             front_dark_evo = orb_b[:, 16]
-            dark_kills_weakest = (has_enemy_b & (front_dark_evo > 0.0) & (front_dark_evo >= weakest_ehp_blk)).float()
+            if self._dark_orb_fix:
+                dark_dmg = torch.where(dark_tgt_intang, front_dark_evo.clamp_max(1.0), front_dark_evo)
+                dark_unblocked = (dark_dmg - dark_tgt_blk).clamp_min(0.0)
+                dark_hp_lost = torch.minimum(dark_unblocked, dark_tgt_hp_cap)
+                dark_hp_lost = torch.where(dark_tgt_slippery, dark_hp_lost.clamp_max(1.0), dark_hp_lost)
+                dark_hp_lost = torch.where(dark_tgt_buffer, dark_hp_lost.new_zeros(()), dark_hp_lost)
+                dark_kills_weakest = (has_enemy_b & (front_dark_evo > 0.0) & (dark_hp_lost >= dark_tgt_hp)).float()
+            else:
+                dark_kills_weakest = (has_enemy_b & (front_dark_evo > 0.0) & (front_dark_evo >= weakest_ehp_blk)).float()
             last_orb_evo = orb_b[:, 18]
             unique_orb_types = (orb_b[:, 1:6] > 0.5).float().sum(dim=1)
             overflow_evo_blk = torch.where(orbs_full_b, orb_b[:, 17], 0.0)

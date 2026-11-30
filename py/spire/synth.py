@@ -53,6 +53,29 @@ from .schema import (
     STRUCT_REF_MAX_ROWS,
     STRUCT_REF_N_COLS,
     STRUCT_REF_TABLE,
+    PUB_CARD_META_MAX_ROWS,
+    PUB_CARD_META_N_COLS,
+    PUB_CARD_ROW_EXTRA_MAX_ROWS,
+    PUB_CARD_ROW_EXTRA_N_COLS,
+    PUB_FOE_PASSIVE_MAX_ROWS,
+    PUB_FOE_PASSIVE_N_COLS,
+    PUB_MAP_NODE_ODDS_MAX_ROWS,
+    PUB_MAP_NODE_ODDS_N_COLS,
+    PUB_MAP_NODE_ODDS_TABLE,
+    PUB_PARENT_MENU_MAX_ROWS,
+    PUB_PARENT_MENU_N_COLS,
+    PUB_RUN_N_COLS,
+    PUB_V2_MAX_ROWS,
+    PUB_V2_N_COLS,
+    PUB_V2_TABLES,
+    PubCardMetaFlag,
+    PubCardMetaRole,
+    PubCardRowExtraFlag,
+    PubFoePassiveFlag,
+    PubMapNodeOddsFlag,
+    PubParentMenuFlag,
+    PubParentMenuItemKind,
+    PubParentMenuVocabCat,
     StructRefCol,
     StructRefRole,
     G_ERROR_CODE,
@@ -185,6 +208,7 @@ class FrameBuilder:
         self.forecast: I64 | None = None  # (n, 17) FORECAST rows: the frame gets the trailer (N_TABLES 17)
         self.calc: tuple[I64, I64, I64] | None = None  # TURN / FOE / ROUTE rows: the calc trailers (N_TABLES + 3)
         self.struct_refs: I64 | None = None  # (n, 7) STRUCT_REF rows: Table 20 structured refs (N_TABLES + 1)
+        self.pub_v2: tuple[I64, I64, I64, I64] | None = None  # PUB_RUN / PUB_CARD_META / PUB_FOE_PASSIVE / PUB_CARD_ROW_EXTRA (Tables 21-24, +4)
         self.hdraw: I64 | None = None  # (n, 3) HDRAW rows: the hidden trailer after the calc tables (N_TABLES + 1)
 
     def n_rows(self, t: int) -> int:
@@ -365,6 +389,20 @@ class FrameBuilder:
             entry = np.array([STRUCT_REF_TABLE, len(a), STRUCT_REF_N_COLS, (pos + DIR_STRIDE) * WORD, _to_i32_signed(h)], "<i4")
             out = np.concatenate([out, entry, a.astype("<i4").ravel()])
             pos += DIR_STRIDE + a.size
+        n_pub_emitted = 0
+        if self.pub_v2 is not None:  # PUB_V2 Tables 21-24 (4-tuple) or 21-26 (6-tuple, CONTRACT_INPUT_1129.md)
+            assert len(self.pub_v2) in (4, 6), f"pub_v2 must be a 4-tuple or 6-tuple, got {len(self.pub_v2)}"
+            n_pub_emitted = len(self.pub_v2)
+            for k in range(n_pub_emitted):
+                tid, nc, cap, rows = PUB_V2_TABLES[k], PUB_V2_N_COLS[k], PUB_V2_MAX_ROWS[k], self.pub_v2[k]
+                a = np.asarray(rows, np.int64).reshape(-1, nc)
+                if len(a) > cap or (a.size and (a.min() < _I32_MIN or a.max() > _I32_MAX)):
+                    raise ValueError(f"public_inputs_v2 table {tid}: rows exceed the cap or int32")
+                data = a.astype("<i4").tobytes()
+                h = fnv1a32(data) if (hashes or not data) else 0
+                entry = np.array([tid, len(a), nc, (pos + DIR_STRIDE) * WORD, _to_i32_signed(h)], "<i4")
+                out = np.concatenate([out, entry, a.astype("<i4").ravel()])
+                pos += DIR_STRIDE + a.size
         if self.hdraw is not None:  # HDRAW closes the chain (notes/critic/contract.md 1.3)
             a = np.asarray(self.hdraw, np.int64).reshape(-1, HDRAW_N_COLS)
             if len(a) > HDRAW_MAX_ROWS or (a.size and (a.min() < _I32_MIN or a.max() > _I32_MAX)):
@@ -387,7 +425,7 @@ class FrameBuilder:
         head[H.STEP_ID] = self.step_id
         head[H.FRAME_BYTES] = out.nbytes
         head[H.N_TABLES] = ((N_TABLES if self.forecast is None else N_TABLES_FORECAST) + 3 * (self.calc is not None)
-                            + (self.struct_refs is not None) + (self.hdraw is not None))
+                            + (self.struct_refs is not None) + n_pub_emitted + (self.hdraw is not None))
         head[H.GLOBAL_LEN] = GLOBAL_LEN
         head[H.FLAGS] = self.flags
         head[H.RESULT] = self.result
@@ -437,9 +475,10 @@ def strip_hidden(payload: bytes | bytearray | memoryview) -> bytes:
 
 
 def keep_trailers(payload: bytes | bytearray | memoryview, *, forecast: bool, calc: bool,
-                  hidden: bool = False, structured_obs: bool = False) -> bytes:
+                  hidden: bool = False, structured_obs: bool = False, public_inputs_v2: bool = False) -> bytes:
     """The frame with only the named trailers (each must be present): the v1 data, then [FORECAST], then [TURN FOE
-    ROUTE], then [STRUCT_REF], then [HDRAW], entries re-addressed; header FRAME_BYTES / N_TABLES set."""
+    ROUTE], then [STRUCT_REF], then [PUB_RUN PUB_CARD_META PUB_FOE_PASSIVE], then [HDRAW], entries re-addressed;
+    header FRAME_BYTES / N_TABLES set."""
     f = parse_frame(payload)
     assert not f.elided, "resolve elided tables first"
     w = f.words
@@ -456,6 +495,11 @@ def keep_trailers(payload: bytes | bytearray | memoryview, *, forecast: bool, ca
     if structured_obs:
         assert f.struct_refs is not None
         trailers.append((STRUCT_REF_TABLE, STRUCT_REF_N_COLS, f.struct_refs, f.sr_hash))
+    n_pub_kept = 0
+    if public_inputs_v2:
+        assert f.pub_rows is not None and f.pub_hash is not None
+        n_pub_kept = len(f.pub_rows)
+        trailers += [(PUB_V2_TABLES[k], PUB_V2_N_COLS[k], f.pub_v2_table(k), f.pub_hash[k]) for k in range(n_pub_kept)]
     if hidden:
         assert f.hdraw is not None
         trailers.append((HDRAW_TABLE, HDRAW_N_COLS, f.hdraw, f.hd_hash))
@@ -465,7 +509,7 @@ def keep_trailers(payload: bytes | bytearray | memoryview, *, forecast: bool, ca
         pos += DIR_STRIDE + a.size
     out = np.concatenate(parts).astype("<i4")
     out[H.FRAME_BYTES] = out.nbytes
-    out[H.N_TABLES] = N_TABLES + int(forecast) + 3 * int(calc) + int(structured_obs) + int(hidden)
+    out[H.N_TABLES] = N_TABLES + int(forecast) + 3 * int(calc) + int(structured_obs) + n_pub_kept + int(hidden)
     return out.tobytes()
 
 
@@ -497,6 +541,13 @@ def strip_map_in_combat(payload: bytes | bytearray | memoryview) -> bytes:
     if f.cc_rows is not None:
         trailers += [(tid, nc, f.calc_table(k)[:0] if tid == CALC_TABLES[2] else f.calc_table(k))
                      for k, (tid, nc) in enumerate(zip(CALC_TABLES, CALC_N_COLS))]
+    if f.struct_refs is not None:
+        trailers.append((STRUCT_REF_TABLE, STRUCT_REF_N_COLS, f.struct_refs))
+    if f.pub_rows is not None:
+        trailers += [
+            (PUB_V2_TABLES[k], PUB_V2_N_COLS[k], f.pub_v2_table(k)[:0] if PUB_V2_TABLES[k] == PUB_MAP_NODE_ODDS_TABLE else f.pub_v2_table(k))
+            for k in range(len(f.pub_rows))
+        ]
     if f.hdraw is not None:  # CARDS rows keep their indices: HDRAW is unchanged
         trailers.append((HDRAW_TABLE, HDRAW_N_COLS, f.hdraw))
     for tid, nc, a in trailers:
@@ -934,9 +985,131 @@ class _Draft:
             self.b.calc = self.calc_rows()
         if self.ctx.reset_flags & ResetFlag.STRUCTURED_REFS:
             self.b.struct_refs = self.struct_ref_rows()
+        if self.ctx.reset_flags & ResetFlag.PUBLIC_INPUTS_V2:
+            self.b.pub_v2 = self.pub_v2_rows()
         if self.ctx.reset_flags & ResetFlag.HIDDEN:
             self.b.hdraw = self.hdraw_rows()
         return self.b
+
+    def pub_v2_rows(self) -> tuple[I64, I64, I64, I64]:
+        """Canonical Tables 21-24 (PUB_RUN, PUB_CARD_META, PUB_FOE_PASSIVE, PUB_CARD_ROW_EXTRA; CONTRACT_INPUT_1129.md)."""
+        r, g, b = self.rng, self.g, self.b
+        rem_used = int(r.integers(0, 5))
+        rem_price = 75 + 25 * rem_used
+        norm_vis = int(r.integers(0, 6))
+        el_vis = int(r.integers(0, 4))
+        weak_len = int(r.choice([2, 3]))
+        last_norm = g.rid(r, "encounter") if norm_vis > 0 else 0
+        last_el = g.rid(r, "encounter") if el_vis > 0 else 0
+        p_m, p_e, p_t, p_s = int(r.integers(0, 2500)), int(r.integers(0, 1500)), int(r.integers(0, 1000)), int(r.integers(0, 1000))
+        p_ev = 10000 - (p_m + p_e + p_t + p_s)
+        pub_run = np.array([[rem_used, rem_price, norm_vis, el_vis, weak_len, last_norm, last_el,
+                             p_m, p_e, p_t, p_s, p_ev]], np.int64)
+
+        pcm_rows: list[tuple[int, ...]] = []
+        n_rel = b.n_rows(Table.RELICS)
+        if n_rel and r.random() < 0.6:
+            rl = int(r.integers(0, n_rel))
+            if self.in_combat and r.random() < 0.5:
+                pcm_rows.append((int(Table.RELICS), rl, int(PubCardMetaRole.HISTORY_COURSE_ATTACK),
+                                 g.rid(r, "card"), int(r.integers(0, 2)), 0, -1, int(r.integers(0, 4)),
+                                 int(r.integers(6, 30)), -1, 0, int(PubCardMetaFlag.IS_AUTO_PLAY if r.random() < 0.2 else 0), 1))
+            else:
+                pcm_rows.append((int(Table.RELICS), rl, int(PubCardMetaRole.RELIC_STORED_CARD),
+                                 g.rid(r, "card"), int(r.integers(0, 2)), g.rid(r, "enchantment") if r.random() < 0.3 else 0,
+                                 -1, -1, -1, -1, 0, 0, int(r.integers(1, 3))))
+        n_pow = b.n_rows(Table.POWERS)
+        if n_pow and r.random() < 0.5:
+            pw = int(r.integers(0, n_pow))
+            role = int(PubCardMetaRole.POWER_STOLEN_CARD if r.random() < 0.5 else PubCardMetaRole.POWER_NIGHTMARE_CARD)
+            ench = g.rid(r, "enchantment") if r.random() < 0.4 else 0
+            eamt = int(r.integers(1, 5)) if ench > 0 else -1
+            fl = int(PubCardMetaFlag.ENCHANT_SHOW_AMOUNT) if eamt >= 0 else 0
+            pcm_rows.append((int(Table.POWERS), pw, role, g.rid(r, "card"), int(r.integers(0, 2)), ench, eamt,
+                             int(r.integers(0, 4)), int(r.integers(0, 20)), int(r.integers(0, 15)), 0, fl, 1))
+        if pcm_rows:
+            dedup: dict[tuple[int, ...], int] = {}
+            for row in pcm_rows:
+                k = row[:12]
+                dedup[k] = dedup.get(k, 0) + row[12]
+            pcm = np.array([(*k, cnt) for k, cnt in sorted(dedup.items())][:PUB_CARD_META_MAX_ROWS], np.int64)
+        else:
+            pcm = np.zeros((0, PUB_CARD_META_N_COLS), np.int64)
+
+        pfoe_rows: list[tuple[int, int, int, int, int]] = []
+        if self.in_combat and b.n_rows(Table.CREATURES):
+            cre = b.rows(Table.CREATURES)
+            for idx in range(len(cre)):
+                if cre[idx, CreatureCol.KIND] == CreatureKind.ENEMY and cre[idx, CreatureCol.ALIVE] > 0:
+                    ed = int(r.choice([0, 0, 6, 20, 52])) if cre[idx, CreatureCol.HITTABLE] > 0 else 0
+                    nd = int(r.choice([0, 0, 3, 5])) if cre[idx, CreatureCol.HITTABLE] > 0 else 0
+                    stuck = int(r.choice([0, 0, 1, 2]))
+                    hp, blk = int(cre[idx, CreatureCol.HP]), int(cre[idx, CreatureCol.BLOCK])
+                    fl = 0
+                    if cre[idx, CreatureCol.HITTABLE] > 0 and hp >= 0:
+                        if ed >= hp + blk and ed > 0:
+                            fl |= int(PubFoePassiveFlag.END_TURN_CAN_KILL)
+                        if nd >= hp + blk and nd > 0:
+                            fl |= int(PubFoePassiveFlag.NEXT_TURN_CAN_KILL)
+                    if r.random() < 0.1:
+                        fl |= int(PubFoePassiveFlag.HAS_RANDOM_END_TURN_PASSIVE)
+                    if r.random() < 0.08:
+                        fl |= int(PubFoePassiveFlag.DIES_BEFORE_ENEMY_ACTS_NOW)
+                    elif r.random() < 0.08:
+                        fl |= int(PubFoePassiveFlag.DIES_AFTER_ENEMY_ACTS_NOW)
+                    pfoe_rows.append((idx, ed, nd, stuck, fl))
+        pfoe = np.array(pfoe_rows[:PUB_FOE_PASSIVE_MAX_ROWS], np.int64) if pfoe_rows else np.zeros((0, PUB_FOE_PASSIVE_N_COLS), np.int64)
+
+        pcrex_rows: list[tuple[int, int, int, int, int, int]] = []
+        n_cards = b.n_rows(Table.CARDS)
+        if n_cards and r.random() < 0.6:
+            cr = int(r.integers(0, n_cards))
+            if self.in_combat and r.random() < 0.5:
+                pcrex_rows.append((cr, 1, 0, 0, 0, int(PubCardRowExtraFlag.HAS_RETURNS_NEXT_TURN)))
+            else:
+                ct = int(r.integers(1, 4))
+                rd = int(r.integers(1, 10))
+                pcrex_rows.append((cr, 0, ct, rd, 1, int(PubCardRowExtraFlag.IS_MAD_SCIENCE)))
+        if pcrex_rows:
+            pcrex_rows.sort(key=lambda x: (x[0], x[2], x[3]))
+            pcrex = np.array(pcrex_rows[:PUB_CARD_ROW_EXTRA_MAX_ROWS], np.int64)
+        else:
+            pcrex = np.zeros((0, PUB_CARD_ROW_EXTRA_N_COLS), np.int64)
+
+        pmno_rows: list[tuple[int, int, int, int, int, int, int]] = []
+        if int(b.glob[G.KIND]) == int(Kind.MAP) and b.n_rows(Table.MAP_NODES):
+            n_mn = b.n_rows(Table.MAP_NODES)
+            for idx in range(min(3, n_mn)):
+                if r.random() < 0.6:
+                    fl = int(PubMapNodeOddsFlag.BLACKLIST_SHOP) if (idx == 1 and r.random() < 0.5) else 0
+                    pshop = 0 if (fl & int(PubMapNodeOddsFlag.BLACKLIST_SHOP)) else 300
+                    pmno_rows.append((idx, 1000, 0, 200, pshop, 10000 - 1200 - pshop, fl))
+        pmno = (
+            np.array(pmno_rows[:PUB_MAP_NODE_ODDS_MAX_ROWS], np.int64)
+            if pmno_rows else np.zeros((0, PUB_MAP_NODE_ODDS_N_COLS), np.int64)
+        )
+
+        ppm_rows: list[tuple[int, int, int, int, int, int, int, int]] = []
+        if int(b.glob[G.KIND]) in (int(Kind.CARD_REWARD), int(Kind.CARD_SELECT), int(Kind.CONFIRM), int(Kind.BUNDLE)):
+            if r.random() < 0.7:
+                ppm_rows.append((
+                    int(Kind.REWARD), int(PubParentMenuItemKind.REWARD_RELIC), int(PubParentMenuVocabCat.RELIC),
+                    g.rid(r, "relic"), -1, -1, int(PubParentMenuFlag.PENDING), 0,
+                ))
+                ppm_rows.append((
+                    int(Kind.SHOP), int(PubParentMenuItemKind.SHOP_RELIC), int(PubParentMenuVocabCat.RELIC),
+                    g.rid(r, "relic"), int(r.choice([250, 300])), -1, int(PubParentMenuFlag.AFFORDABLE), 1,
+                ))
+                ppm_rows.append((
+                    int(Kind.REST), int(PubParentMenuItemKind.REST_OPTION), int(PubParentMenuVocabCat.REST_OPTION),
+                    g.rid(r, "rest_option"), -1, -1, int(PubParentMenuFlag.ENABLED), 0,
+                ))
+        if ppm_rows:
+            ppm_rows.sort(key=lambda x: (x[0], x[1], x[7], x[2], x[3], x[4], x[5]))
+            ppm = np.array(ppm_rows[:PUB_PARENT_MENU_MAX_ROWS], np.int64)
+        else:
+            ppm = np.zeros((0, PUB_PARENT_MENU_N_COLS), np.int64)
+        return pub_run, pcm, pfoe, pcrex, pmno, ppm
 
     def struct_ref_rows(self) -> I64:
         """Canonical sorted STRUCT_REF rows (Table 20, STRUCTURED_OBS_CONTRACT.md) covering all 5 roles."""

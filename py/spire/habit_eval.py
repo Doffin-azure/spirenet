@@ -930,6 +930,30 @@ class _PlanHostProxy:
         return getattr(self._host, name)
 
 
+class _TerminalRecorderHostProxy:
+    """Thin Host proxy forwarding full TERMINAL frames (post-final-action) to ``HabitRecorder.observe_terminal``."""
+
+    def __init__(self, host: Any, env_id: int, recorder: HabitRecorder) -> None:
+        self._host = host
+        self._env_id = env_id
+        self._recorder = recorder
+
+    def receive(self, item: Any) -> Frame:
+        f = self._host.receive(item)
+        if f.is_terminal:
+            self._recorder.observe_terminal(self._env_id, f)
+        return f
+
+    def deliver(self, item: Any) -> Frame:
+        f = self._host.deliver(item)
+        if f.is_terminal:
+            self._recorder.observe_terminal(self._env_id, f)
+        return f
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._host, name)
+
+
 class _PlanTokenizerProxy:
     """Thin Tokenizer proxy registering each ``EncodedBatch``'s ordered frames for plan stamping."""
 
@@ -1013,6 +1037,7 @@ def union_reset_flags(*tokenizers: Tokenizer) -> int:
         map_in_combat=any(t.config.route_summary for t in tokenizers),
         known_draw_positions=any(t.config.known_draw_positions for t in tokenizers),
         structured_obs=any(t.config.structured_obs for t in tokenizers),
+        public_inputs_v2=any(t.config.public_inputs_v2 for t in tokenizers),
     )
 
 
@@ -1029,10 +1054,12 @@ def adapt_frame_for_tokenizer(
     has_fc = frame.fc_rows >= 0
     has_cc = frame.cc_rows is not None
     has_sr = frame.sr_rows >= 0
+    has_pv2 = frame.pub_rows is not None
     has_hd = frame.hd_rows >= 0
     want_fc = tok.config.forecast
     want_cc = tok.config.calc
     want_sr = tok.config.structured_obs
+    want_pv2 = tok.config.public_inputs_v2
     want_hd = tok.allow_hidden
     assert not want_fc or has_fc, "frame lacks FORECAST trailer required by tokenizer"
     assert not want_cc or has_cc, "frame lacks CALC trailers required by tokenizer"
@@ -1050,6 +1077,7 @@ def adapt_frame_for_tokenizer(
         (has_fc != want_fc)
         or (has_cc != want_cc)
         or (has_sr and not want_sr)
+        or (has_pv2 and not want_pv2)
         or (has_hd != want_hd)
     )
     if not need_strip_map and not need_trailer_change:
@@ -1059,7 +1087,10 @@ def adapt_frame_for_tokenizer(
     if need_strip_map:
         payload = strip_map_in_combat(payload)
     if need_trailer_change:
-        payload = keep_trailers(payload, forecast=want_fc, calc=want_cc, structured_obs=(has_sr and want_sr), hidden=want_hd)
+        payload = keep_trailers(
+            payload, forecast=want_fc, calc=want_cc, structured_obs=(has_sr and want_sr),
+            public_inputs_v2=(has_pv2 and want_pv2), hidden=want_hd,
+        )
     return parse_frame(payload)
 
 
@@ -2097,6 +2128,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         eval_tok = _PlanTokenizerProxy(tok, plan_ctl) if need_proxy else tok
         eval_policy = _PlanPolicyWrapper(base_policy, plan_ctl) if need_proxy else base_policy
+
+    eval_hosts = [_TerminalRecorderHostProxy(h, i, recorder) for i, h in enumerate(eval_hosts)]
 
     info: dict[str, Any] = {"checkpoint": str(a.checkpoint), "version": version, "mode": "greedy",
                             "weights": a.weights, "habit": a.habit, "commit_select": a.commit_select == "on",

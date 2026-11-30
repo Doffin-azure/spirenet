@@ -225,10 +225,17 @@ def _groups(params: list[nn.Parameter], no_decay: set[int], weight_decay: float)
     return [g for g in groups if g["params"]]
 
 
-def optimizer_groups(net: nn.Module, weight_decay: float, critic_lr: float) -> list[dict[str, Any]]:
+def optimizer_groups(
+    net: nn.Module,
+    weight_decay: float,
+    critic_lr: float,
+    public_inputs_v2_lr_mult: float = 1.0,
+    fool_mech_lr_mult: float = 1.0,
+) -> list[dict[str, Any]]:
     """AdamW groups of a critic network (notes/critic/contract.md 4.3): the trunk's groups are exactly
     ``learner._param_groups`` of the network without the tower (same parameters, same order, same settings), then
-    the tower's decay / no-decay groups by the same rule, tagged ``critic: True`` with ``lr = critic_lr``."""
+    the tower's decay / no-decay groups by the same rule, tagged ``critic: True`` with ``lr = critic_lr``,
+    followed by dedicated ``public_inputs_v2`` and ``fool_mech`` decay / no-decay groups when present."""
     tower = getattr(net, "critic")
     assert isinstance(tower, CriticTower), "optimizer_groups needs a network with the critic tower"
     no_decay: set[int] = set()
@@ -236,9 +243,34 @@ def optimizer_groups(net: nn.Module, weight_decay: float, critic_lr: float) -> l
         if isinstance(mod, (nn.Embedding, nn.LayerNorm, nn.BatchNorm1d, nn.GroupNorm)):
             no_decay.update(id(p) for p in mod.parameters(recurse=False))
     mine = {id(p) for p in tower.parameters()}
-    trunk = [p for p in net.parameters() if id(p) not in mine]
+    trunk: list[nn.Parameter] = []
+    pv2: list[nn.Parameter] = []
+    fm: list[nn.Parameter] = []
+    for name, p in net.named_parameters():
+        if id(p) in mine:
+            continue
+        if name.startswith("public_inputs_v2."):
+            pv2.append(p)
+        elif name.startswith("fool_mech."):
+            fm.append(p)
+        else:
+            trunk.append(p)
+    assert public_inputs_v2_lr_mult == 1.0 or bool(pv2), (
+        f"ppo.public_inputs_v2_lr_mult={public_inputs_v2_lr_mult} requires model.public_inputs_v2 = True"
+    )
+    assert fool_mech_lr_mult == 1.0 or bool(fm), (
+        f"ppo.fool_mech_lr_mult={fool_mech_lr_mult} requires model.fool_mech = True"
+    )
     crit = [{**g, "lr": critic_lr, "critic": True} for g in _groups(list(tower.parameters()), no_decay, weight_decay)]
-    return _groups(trunk, no_decay, weight_decay) + crit
+    pv2_groups = [
+        {**g, "lr_mult": float(public_inputs_v2_lr_mult), "public_inputs_v2": True}
+        for g in _groups(pv2, no_decay, weight_decay)
+    ]
+    fm_groups = [
+        {**g, "lr_mult": float(fool_mech_lr_mult), "fool_mech": True}
+        for g in _groups(fm, no_decay, weight_decay)
+    ]
+    return _groups(trunk, no_decay, weight_decay) + crit + pv2_groups + fm_groups
 
 
 def tower_parameters(net: nn.Module) -> set[int]:

@@ -21,12 +21,13 @@
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #include <numpy/arrayobject.h> /* concat_into reads ndarray data pointers directly (headers only) */
 
-#define NATIVE_VERSION 7
+#define NATIVE_VERSION 9
 #define N_TABLES 16 /* v1 tables (references name only these) */
-#define N_TAB 22    /* + FORECAST (16), calc TURN FOE ROUTE (17-19), AHEAD (20), STRUCT_REF (21) */
-#define N_SEG 21 /* token tables (10) + kids (POWERS INTENTS REFS FORECAST TURN FOE ROUTE AHEAD SREF) + VARS + ACTIONS */
-#define N_KID_END 19 /* segments [10, 19) are kids */
+#define N_TAB 28    /* + FORECAST (16), calc TURN FOE ROUTE (17-19), AHEAD (20), STRUCT_REF (21), PUB_V2 (22-27) */
+#define N_SEG 27 /* token tables (10) + kids (POWERS..SREF PRUN PCMETA PFOE PCREX PMNO PPM = 15) + VARS + ACTIONS */
+#define N_KID_END 25 /* segments [10, 25) are kids */
 #define N_CALC 3
+#define N_PUB_V2 6
 #define N_AH_PAIRS 10 /* AHEAD: ROUTE columns with a MIN and a MAX slot */
 #define N_AH_TYPES 6  /* AHEAD: room types counted in slots 1-6 */
 #define N_AH_MAX 32   /* AHEAD slots fit the record width */
@@ -76,6 +77,12 @@ enum {
     NP_HIDDEN = NP_PT_IDS + N_AH_TYPES, NP_T_HDRAW, NP_HD_NCOLS,
     /* version 7 (STRUCTURED_OBS_CONTRACT.md): opt-in AoE rel1 binding + Table 20 STRUCT_REF kids */
     NP_STRUCTURED_OBS, NP_T_SREF, NP_WIRE_SREF, NP_SR_NCOLS, NP_SR_MAX_ROWS, NP_SR_OT, NP_SR_OR,
+    /* version 8/9 (CONTRACT_INPUT_1129.md): opt-in Tables 21-26 (PUB_RUN..PUB_PARENT_MENU; accepts 4 or 6 tables) */
+    NP_PUBLIC_INPUTS_V2, NP_T_PUB_V2,
+    NP_WIRE_PUB_V2 = NP_T_PUB_V2 + N_PUB_V2,
+    NP_PUB_NCOLS = NP_WIRE_PUB_V2 + N_PUB_V2,
+    NP_PUB_MAX_ROWS = NP_PUB_NCOLS + N_PUB_V2,
+    NP_PCM_OT = NP_PUB_MAX_ROWS + N_PUB_V2, NP_PCM_OR, NP_PFOE_OR, NP_PCREX_OR, NP_PMNO_OR,
     NP__END
 };
 
@@ -134,14 +141,27 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
     int64_t base_ntab =
         N_TABLES + (P[NP_FORECAST] ? 1 : 0) + (P[NP_CALC] ? N_CALC : 0) + (P[NP_HIDDEN] ? 1 : 0);
     int64_t hdr_ntab = W[fb + P[NP_H_N_TABLES]];
-    int has_sr = 0;
-    if (P[NP_STRUCTURED_OBS] && hdr_ntab == base_ntab + 1) {
+    int64_t diff = hdr_ntab - base_ntab;
+    int has_sr = 0, n_pv2 = 0;
+    if (diff == 0) {
+        /* neither STRUCT_REF nor PUB_V2 */
+    } else if (diff == 1 && P[NP_STRUCTURED_OBS]) {
         has_sr = 1;
-    } else if (hdr_ntab != base_ntab) {
+    } else if (diff == 4 && P[NP_PUBLIC_INPUTS_V2]) {
+        n_pv2 = 4;
+    } else if (diff == 5 && P[NP_STRUCTURED_OBS] && P[NP_PUBLIC_INPUTS_V2]) {
+        has_sr = 1;
+        n_pv2 = 4;
+    } else if (diff == 6 && P[NP_PUBLIC_INPUTS_V2]) {
+        n_pv2 = 6;
+    } else if (diff == 7 && P[NP_STRUCTURED_OBS] && P[NP_PUBLIC_INPUTS_V2]) {
+        has_sr = 1;
+        n_pv2 = 6;
+    } else {
         PyErr_Format(PyExc_AssertionError,
-                     "frame has N_TABLES %d, tokenizer.forecast=%d calc=%d allow_hidden=%d structured_obs=%d",
+                     "frame has N_TABLES %d, tokenizer.forecast=%d calc=%d allow_hidden=%d structured_obs=%d public_inputs_v2=%d",
                      (int)hdr_ntab, (int)P[NP_FORECAST], (int)P[NP_CALC], (int)P[NP_HIDDEN],
-                     (int)P[NP_STRUCTURED_OBS]);
+                     (int)P[NP_STRUCTURED_OBS], (int)P[NP_PUBLIC_INPUTS_V2]);
         return -1;
     }
     const int32_t *d = W + fb + P[NP_DIR_W0];
@@ -198,7 +218,7 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
             o[tc] = fb + off;
             x0 = off + rows * nc;
         }
-        if (!has_sr && !P[NP_HIDDEN] && x0 != len) {
+        if (!has_sr && !n_pv2 && !P[NP_HIDDEN] && x0 != len) {
             PyErr_SetString(PyExc_ValueError, "calc trailer chain does not end at the frame end");
             return -1;
         }
@@ -222,8 +242,36 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
         n[tsr] = rows;
         o[tsr] = fb + off;
         x0 = off + rows * nc;
-        if (!P[NP_HIDDEN] && x0 != len) {
+        if (!n_pv2 && !P[NP_HIDDEN] && x0 != len) {
             PyErr_SetString(PyExc_ValueError, "STRUCT_REF trailer chain does not end at the frame end");
+            return -1;
+        }
+    }
+    for (int k = 0; k < N_PUB_V2; k++) {
+        const int64_t tp = P[NP_T_PUB_V2 + k];
+        n[tp] = 0;
+        o[tp] = fb;
+    }
+    if (n_pv2 > 0) {
+        for (int k = 0; k < n_pv2; k++) {
+            const int64_t tp = P[NP_T_PUB_V2 + k], nc = P[NP_PUB_NCOLS + k], cap = P[NP_PUB_MAX_ROWS + k];
+            if (x0 + P[NP_DIR_STRIDE] > len) {
+                PyErr_SetString(PyExc_ValueError, "public_inputs_v2 entry beyond the frame");
+                return -1;
+            }
+            const int32_t *e = W + fb + x0;
+            int64_t rows = e[1], off = e[3] >> 2;
+            if (e[0] != P[NP_WIRE_PUB_V2 + k] || e[2] != nc || rows < 0 || rows > cap ||
+                off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+                PyErr_SetString(PyExc_ValueError, "public_inputs_v2 entry of a frame is malformed or out of bounds");
+                return -1;
+            }
+            n[tp] = rows;
+            o[tp] = fb + off;
+            x0 = off + rows * nc;
+        }
+        if (!P[NP_HIDDEN] && x0 != len) {
+            PyErr_SetString(PyExc_ValueError, "public_inputs_v2 trailer chain does not end at the frame end");
             return -1;
         }
     }
@@ -319,6 +367,7 @@ static int frame_v5(const int32_t *W, int64_t fb, const int64_t *P, int64_t *n, 
         n[tn] = 0;
         n[P[NP_T_EDGES]] = 0;
         n[tr] = 0;
+        n[P[NP_T_PUB_V2 + 4]] = 0;
     }
     return 0;
 }
@@ -650,6 +699,65 @@ static PyObject *encode_fill(PyObject *self, PyObject *args) {
                                       : -1;
                     rl0[(b0 + r) * 3] = wrap16(dst);
                 }
+            }
+            /* PUB_RUN (Table 21): kid of the sample's GLOBAL token (row 0) */
+            {
+                const int64_t tpr = P[NP_T_PUB_V2 + 0];
+                int64_t b0 = base[tpr];
+                for (int64_t r = 0; r < n[tpr]; r++)
+                    rl0[(b0 + r) * 3] = 0;
+            }
+            /* PUB_CARD_META (Table 22): kids of their owning entity (RELIC token / POWER kid) */
+            {
+                const int64_t tpcm = P[NP_T_PUB_V2 + 1];
+                const int32_t *c = W + o[tpcm];
+                int64_t nc = P[NP_NCOLS + tpcm], b0 = base[tpcm];
+                for (int64_t r = 0; r < n[tpcm]; r++) {
+                    int64_t ot = c[r * nc + P[NP_PCM_OT]], orow = c[r * nc + P[NP_PCM_OR]];
+                    int64_t dst = (ot >= 0 && ot < N_TABLES && base[ot] >= 0 && orow >= 0 && orow < n[ot])
+                                      ? base[ot] + orow
+                                      : -1;
+                    rl0[(b0 + r) * 3] = wrap16(dst);
+                }
+            }
+            /* PUB_FOE_PASSIVE (Table 23): kids of their owning enemy CREATURE token */
+            {
+                const int64_t tpf = P[NP_T_PUB_V2 + 2];
+                const int32_t *c = W + o[tpf];
+                int64_t nc = P[NP_NCOLS + tpf], b0 = base[tpf];
+                for (int64_t r = 0; r < n[tpf]; r++) {
+                    int64_t orow = c[r * nc + P[NP_PFOE_OR]];
+                    int64_t dst = (orow >= 0 && orow < ncre) ? bcr + orow : -1;
+                    rl0[(b0 + r) * 3] = wrap16(dst);
+                }
+            }
+            /* PUB_CARD_ROW_EXTRA (Table 24): kids of their owning CARD token */
+            {
+                const int64_t tpce = P[NP_T_PUB_V2 + 3];
+                const int32_t *c = W + o[tpce];
+                int64_t nc = P[NP_NCOLS + tpce], b0 = base[tpce];
+                int64_t ncards = n[T_CARDS], bcard = base[T_CARDS];
+                for (int64_t r = 0; r < n[tpce]; r++) {
+                    int64_t orow = c[r * nc + P[NP_PCREX_OR]];
+                    int64_t dst = (orow >= 0 && orow < ncards) ? bcard + orow : -1;
+                    rl0[(b0 + r) * 3] = wrap16(dst);
+                }
+            }
+            /* PUB_MAP_NODE_ODDS (Table 25): owner MAP_NODES row */
+            if (P[NP_PUBLIC_INPUTS_V2]) {
+                int64_t tp = P[NP_T_PUB_V2 + 4], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                int64_t bn = base[T_NODES], nn = n[T_NODES];
+                const int32_t *c = W + o[tp];
+                for (int64_t r = 0; r < nr; r++) {
+                    int64_t orow = c[r * nc + P[NP_PMNO_OR]];
+                    int64_t dst = (orow >= 0 && orow < nn) ? bn + orow : -1;
+                    rl0[(b0 + r) * 3] = wrap16(dst);
+                }
+            }
+            /* PUB_PARENT_MENU (Table 26): kid of GLOBAL (row 0) */
+            if (P[NP_PUBLIC_INPUTS_V2]) {
+                int64_t tp = P[NP_T_PUB_V2 + 5], b0 = base[tp], nr = n[tp];
+                for (int64_t r = 0; r < nr; r++) rl0[(b0 + r) * 3] = 0;
             }
             /* REFS */
             {

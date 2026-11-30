@@ -408,7 +408,8 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
         reset_flags_for(tokenizer.config.forecast, calc=tokenizer.config.calc,
                         map_in_combat=tokenizer.config.route_summary,
                         known_draw_positions=tokenizer.config.known_draw_positions,
-                        structured_obs=tokenizer.config.structured_obs)
+                        structured_obs=tokenizer.config.structured_obs,
+                        public_inputs_v2=tokenizer.config.public_inputs_v2)
         if reset_flags is None else int(reset_flags)
     )
     actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),

@@ -34,6 +34,10 @@ from .schema import (
     OptionKind,
     PotionCol,
     PowerCol,
+    PubCardMetaCol,
+    PubCardRowExtraCol,
+    PubFoePassiveCol,
+    PubMapNodeOddsCol,
     RefCol,
     RelicCol,
     RouteCol,
@@ -133,6 +137,13 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
     assert (frame.hd_rows >= 0) == tok.allow_hidden, "HDRAW trailer iff tokenizer.allow_hidden"
     sr = frame.struct_refs
     assert tok.config.structured_obs or sr is None, "STRUCT_REF trailer requires tokenizer.structured_obs"
+    pr = frame.pub_run
+    pcm = frame.pub_card_meta
+    pfoe = frame.pub_foe_passive
+    pcrex = frame.pub_card_row_extra
+    pmno = frame.pub_map_node_odds
+    ppm = frame.pub_parent_menu
+    assert tok.config.public_inputs_v2 or frame.pub_rows is None, "PUB_V2 trailers require tokenizer.public_inputs_v2"
     T = list(cast(list[I32], frame.tables))
     glob = frame.glob
     L = tok.layout
@@ -155,6 +166,8 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
         T[_NODES], T[_EDGES] = T[_NODES][:0], T[_EDGES][:0]
         if calc_tabs:
             calc_tabs[2] = calc_tabs[2][:0]
+        if pmno is not None:
+            pmno = pmno[:0]
     cols = [L.slot_cols[e] for e in Ent]
     pooled = tok.config.pool_children
     d = L.derived_slot
@@ -243,6 +256,42 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
         seg_n.append(sr.shape[0])
         seg_a.append((n, sr, cols[Ent.STRUCT_REF]))
         n += sr.shape[0]
+    pr_base = n
+    if tok.config.public_inputs_v2 and pr is not None and pr.shape[0]:
+        seg_e.append(int(Ent.PUB_RUN))
+        seg_n.append(pr.shape[0])
+        seg_a.append((n, pr, cols[Ent.PUB_RUN]))
+        n += pr.shape[0]
+    pcm_base = n
+    if tok.config.public_inputs_v2 and pcm is not None and pcm.shape[0]:
+        seg_e.append(int(Ent.PUB_CARD_META))
+        seg_n.append(pcm.shape[0])
+        seg_a.append((n, pcm, cols[Ent.PUB_CARD_META]))
+        n += pcm.shape[0]
+    pfoe_base = n
+    if tok.config.public_inputs_v2 and pfoe is not None and pfoe.shape[0]:
+        seg_e.append(int(Ent.PUB_FOE_PASSIVE))
+        seg_n.append(pfoe.shape[0])
+        seg_a.append((n, pfoe, cols[Ent.PUB_FOE_PASSIVE]))
+        n += pfoe.shape[0]
+    pcrex_base = n
+    if tok.config.public_inputs_v2 and pcrex is not None and pcrex.shape[0]:
+        seg_e.append(int(Ent.PUB_CARD_ROW_EXTRA))
+        seg_n.append(pcrex.shape[0])
+        seg_a.append((n, pcrex, cols[Ent.PUB_CARD_ROW_EXTRA]))
+        n += pcrex.shape[0]
+    pmno_base = n
+    if tok.config.public_inputs_v2 and pmno is not None and pmno.shape[0]:
+        seg_e.append(int(Ent.PUB_MAP_NODE_ODDS))
+        seg_n.append(pmno.shape[0])
+        seg_a.append((n, pmno, cols[Ent.PUB_MAP_NODE_ODDS]))
+        n += pmno.shape[0]
+    ppm_base = n
+    if tok.config.public_inputs_v2 and ppm is not None and ppm.shape[0]:
+        seg_e.append(int(Ent.PUB_PARENT_MENU))
+        seg_n.append(ppm.shape[0])
+        seg_a.append((n, ppm, cols[Ent.PUB_PARENT_MENU]))
+        n += ppm.shape[0]
     n_kid = n - n_tok
     v_grp = vars_ if tok_var is None else vars_[~tok_var]
     var_base = n
@@ -342,6 +391,30 @@ def encode_reference(tok: Tokenizer, frame: Frame) -> Sample:
         cnt_a = np.array(cnt, np.int64)
         ok = ok_t & (bt[ot_c] >= 0) & (orow >= 0) & (orow < cnt_a[ot_c])
         rel[sr_base : sr_base + sr.shape[0], 0] = np.where(ok, bt[ot_c] + orow, -1)
+    if tok.config.public_inputs_v2 and pr is not None and pr.shape[0]:
+        rel[pr_base : pr_base + pr.shape[0], 0] = 0
+    if tok.config.public_inputs_v2 and pcm is not None and pcm.shape[0]:
+        ot = pcm[:, int(PubCardMetaCol.OWNER_TABLE)]
+        orow = pcm[:, int(PubCardMetaCol.OWNER_ROW)]
+        ok_t = (ot >= 0) & (ot < N_TABLES)
+        ot_c = np.clip(ot, 0, N_TABLES - 1)
+        cnt_a = np.array(cnt, np.int64)
+        ok = ok_t & (bt[ot_c] >= 0) & (orow >= 0) & (orow < cnt_a[ot_c])
+        rel[pcm_base : pcm_base + pcm.shape[0], 0] = np.where(ok, bt[ot_c] + orow, -1)
+    if tok.config.public_inputs_v2 and pfoe is not None and pfoe.shape[0]:
+        orow = pfoe[:, int(PubFoePassiveCol.OWNER_ROW)]
+        ok = (orow >= 0) & (orow < cnt[_CREATURES])
+        rel[pfoe_base : pfoe_base + pfoe.shape[0], 0] = np.where(ok, bcr + orow, -1)
+    if tok.config.public_inputs_v2 and pcrex is not None and pcrex.shape[0]:
+        orow = pcrex[:, int(PubCardRowExtraCol.OWNER_CARD_ROW)]
+        ok = (orow >= 0) & (orow < cnt[_CARDS])
+        rel[pcrex_base : pcrex_base + pcrex.shape[0], 0] = np.where(ok, base[_CARDS] + orow, -1)
+    if tok.config.public_inputs_v2 and pmno is not None and pmno.shape[0]:
+        orow = pmno[:, int(PubMapNodeOddsCol.OWNER_MAP_NODE_ROW)]
+        ok = (orow >= 0) & (orow < cnt[_NODES])
+        rel[pmno_base : pmno_base + pmno.shape[0], 0] = np.where(ok, base[_NODES] + orow, -1)
+    if tok.config.public_inputs_v2 and ppm is not None and ppm.shape[0]:
+        rel[ppm_base : ppm_base + ppm.shape[0], 0] = 0
     if cnt[_REFS]:
         b0 = base[_REFS]
         sl = slice(b0, b0 + cnt[_REFS])

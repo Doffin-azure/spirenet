@@ -63,11 +63,26 @@ from .schema import (
     HDRAW_N_COLS,
     HDRAW_TABLE,
     MAX_FRAME_BYTES_HIDDEN,
+    MAX_FRAME_BYTES_PUBLIC_V2,
     MAX_FRAME_BYTES_STRUCT_REF,
+    PUB_CARD_META_N_COLS,
+    PUB_FOE_PASSIVE_N_COLS,
+    PUB_RUN_N_COLS,
+    PUB_V2_MAX_ROWS,
+    PUB_V2_N_COLS,
+    PUB_V2_TABLES,
     STRUCT_REF_MAX_ROWS,
     STRUCT_REF_N_COLS,
     STRUCT_REF_TABLE,
     HDrawCol,
+    PubCardMetaCol,
+    PubCardMetaRole,
+    PubCardRowExtraCol,
+    PubCardRowExtraFlag,
+    PubFoePassiveCol,
+    PubMapNodeOddsCol,
+    PubParentMenuCol,
+    PubRunCol,
     StructRefCol,
     StructRefRole,
     ActionCol,
@@ -114,9 +129,10 @@ _FC_DIR = struct.Struct(f"<{DIR_STRIDE}i")  # the FORECAST directory entry at X0
 _FC_ROW_BYTES = FORECAST_N_COLS * WORD
 _CC_ROW_BYTES = tuple(c * WORD for c in CALC_N_COLS)
 _SR_ROW_BYTES = STRUCT_REF_N_COLS * WORD
+_PUB_ROW_BYTES = tuple(c * WORD for c in PUB_V2_N_COLS)
 _HD_ROW_BYTES = HDRAW_N_COLS * WORD
-# header N_TABLES -> number of trailer entries (16 + [forecast] + 3 * [calc] + [struct_ref] + [hidden]: 0..6)
-_N_TAB_KIND = {N_TABLES + k: k for k in range(7)}
+# header N_TABLES -> number of trailer entries (16 + [forecast] + 3 * [calc] + [struct_ref] + (4 or 6) * [pub_v2] + [hidden]: 0..12)
+_N_TAB_KIND = {N_TABLES + k: k for k in range(13)}
 (_H_MAGIC, _H_VERSION, _H_N_TABLES, _H_GLOBAL_LEN, _H_FRAME_BYTES, _H_MSG_TYPE, _H_FLAGS, _H_RESULT, _H_N_ACTIONS,
  _H_EPISODE_ID, _H_STEP_ID, _H_AUTO_STEPS, _H_VOCAB_HASH, _H_CATALOG_HASH) = (
     int(h) for h in (H.MAGIC, H.SCHEMA_VERSION, H.N_TABLES, H.GLOBAL_LEN, H.FRAME_BYTES, H.MSG_TYPE, H.FLAGS, H.RESULT,
@@ -171,6 +187,7 @@ class Frame:
         "msg_type", "episode_id", "step_id", "flags", "result", "n_actions", "auto_steps",
         "vocab_hash", "catalog_hash", "fc_rows", "fc_off", "fc_hash", "cc_rows", "cc_off", "cc_hash",
         "sr_rows", "sr_off", "sr_hash",
+        "pub_rows", "pub_off", "pub_hash",
         "hd_rows", "hd_off", "hd_hash", "hd_entry",
     )
 
@@ -199,6 +216,9 @@ class Frame:
     sr_rows: int
     sr_off: int
     sr_hash: int
+    pub_rows: tuple[int, ...] | None
+    pub_off: tuple[int, ...] | None
+    pub_hash: tuple[int, ...] | None
     hd_rows: int
     hd_off: int
     hd_hash: int
@@ -285,6 +305,48 @@ class Frame:
             return None
         o = self.sr_off
         return self.words[o : o + self.sr_rows * STRUCT_REF_N_COLS].reshape(self.sr_rows, STRUCT_REF_N_COLS)
+
+    def pub_v2_table(self, k: int) -> I32 | None:
+        """Public Inputs v2 trailer ``k`` (0 PUB_RUN, 1 PUB_CARD_META, 2 PUB_FOE_PASSIVE, 3 PUB_CARD_ROW_EXTRA,
+        4 PUB_MAP_NODE_ODDS, 5 PUB_PARENT_MENU) view, or None if frame lacks PublicInputsV2."""
+        if self.pub_rows is None:
+            return None
+        assert self.pub_off is not None
+        c = PUB_V2_N_COLS[k]
+        if k >= len(self.pub_rows):
+            return np.zeros((0, c), dtype=np.int32)
+        n, o = self.pub_rows[k], self.pub_off[k]
+        return self.words[o : o + n * c].reshape(n, c)
+
+    @property
+    def pub_run(self) -> I32 | None:
+        """The PUB_RUN table (n, 12) of a frame with PublicInputsV2 trailers, else None."""
+        return self.pub_v2_table(0)
+
+    @property
+    def pub_card_meta(self) -> I32 | None:
+        """The PUB_CARD_META table (n, 13) of a frame with PublicInputsV2 trailers, else None."""
+        return self.pub_v2_table(1)
+
+    @property
+    def pub_foe_passive(self) -> I32 | None:
+        """The PUB_FOE_PASSIVE table (n, 5) of a frame with PublicInputsV2 trailers, else None."""
+        return self.pub_v2_table(2)
+
+    @property
+    def pub_card_row_extra(self) -> I32 | None:
+        """The PUB_CARD_ROW_EXTRA table (n, 6) of a frame with PublicInputsV2 trailers, else None."""
+        return self.pub_v2_table(3)
+
+    @property
+    def pub_map_node_odds(self) -> I32 | None:
+        """The PUB_MAP_NODE_ODDS table (n, 7) of a frame with PublicInputsV2 trailers, else None."""
+        return self.pub_v2_table(4)
+
+    @property
+    def pub_parent_menu(self) -> I32 | None:
+        """The PUB_PARENT_MENU table (n, 8) of a frame with PublicInputsV2 trailers, else None."""
+        return self.pub_v2_table(5)
 
     @property
     def hdraw(self) -> I32 | None:
@@ -409,6 +471,7 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
     fc_rows = fc_off = fc_hash = -1
     cc_rows = cc_off = cc_hash = None
     sr_rows = sr_off = sr_hash = -1
+    pub_rows = pub_off = pub_hash = None
     hd_rows = hd_off = hd_hash = hd_entry = -1
     if n_tab != N_TABLES:
         end = DATA_OFFSET + sum([r * b for r, b in zip(rows, _ROW_BYTES) if r > 0])  # X0 (elided tables count 0)
@@ -450,6 +513,45 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
                 sr_rows, sr_off, sr_hash = nr, off >> 2, h
                 x = off + nr * _SR_ROW_BYTES
                 parsed += 1
+        if parsed < kind and x + _FC_DIR.size <= n and _FC_DIR.unpack_from(payload, x)[0] == PUB_V2_TABLES[0]:
+            if parsed + 4 > kind:
+                raise SchemaError(f"header n_tables={n_tab}: insufficient trailer count for public_inputs_v2 tables")
+            pr, po, ph = [], [], []
+            # Parse mandatory base block (Tables 21..24), then optional r2 extension block (Tables 25..26).
+            for k in range(4):
+                want, nc, cap = PUB_V2_TABLES[k], PUB_V2_N_COLS[k], PUB_V2_MAX_ROWS[k]
+                if n < x + _FC_DIR.size:
+                    raise SchemaError(f"public_inputs_v2 directory entry {want} at {x} beyond the frame ({n} bytes)")
+                tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
+                if (tid != want or ncols != nc or not 0 <= nr <= cap or off != x + _FC_DIR.size
+                        or n < off + nr * _PUB_ROW_BYTES[k]):
+                    raise SchemaError(f"public_inputs_v2 entry ({tid}, {nr}, {ncols}, {off}) at {x}, "
+                                      f"expected table {want}, frame {n} bytes")
+                pr.append(nr)
+                po.append(off >> 2)
+                ph.append(h)
+                x = off + nr * _PUB_ROW_BYTES[k]
+            parsed += 4
+            if parsed < kind and x + _FC_DIR.size <= n and _FC_DIR.unpack_from(payload, x)[0] == PUB_V2_TABLES[4]:
+                if parsed + 2 > kind:
+                    raise SchemaError(f"header n_tables={n_tab}: insufficient trailer count for public_inputs_v2 tables 25-26")
+                for k in (4, 5):
+                    want, nc, cap = PUB_V2_TABLES[k], PUB_V2_N_COLS[k], PUB_V2_MAX_ROWS[k]
+                    if n < x + _FC_DIR.size:
+                        raise SchemaError(f"public_inputs_v2 directory entry {want} at {x} beyond the frame ({n} bytes)")
+                    tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
+                    if (tid != want or ncols != nc or not 0 <= nr <= cap or off != x + _FC_DIR.size
+                            or n < off + nr * _PUB_ROW_BYTES[k]):
+                        raise SchemaError(f"public_inputs_v2 entry ({tid}, {nr}, {ncols}, {off}) at {x}, "
+                                          f"expected table {want}, frame {n} bytes")
+                    pr.append(nr)
+                    po.append(off >> 2)
+                    ph.append(h)
+                    x = off + nr * _PUB_ROW_BYTES[k]
+                parsed += 2
+            pub_rows = tuple(pr)
+            pub_off = tuple(po)
+            pub_hash = tuple(ph)
         if parsed < kind and x + _FC_DIR.size <= n:
             tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
             if tid == HDRAW_TABLE and ncols == HDRAW_N_COLS:
@@ -491,6 +593,7 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
     f.fc_rows, f.fc_off, f.fc_hash = fc_rows, fc_off, fc_hash
     f.cc_rows, f.cc_off, f.cc_hash = cc_rows, cc_off, cc_hash
     f.sr_rows, f.sr_off, f.sr_hash = sr_rows, sr_off, sr_hash
+    f.pub_rows, f.pub_off, f.pub_hash = pub_rows, pub_off, pub_hash
     f.hd_rows, f.hd_off, f.hd_hash, f.hd_entry = hd_rows, hd_off, hd_hash, hd_entry
     if verify_hashes:
         verify_table_hashes(f)
@@ -522,6 +625,14 @@ def verify_table_hashes(f: Frame) -> None:
         got = fnv1a32(memoryview(f.payload)[o : o + f.sr_rows * _SR_ROW_BYTES])
         if got != f.sr_hash & _U32:
             raise HashMismatch(f"table STRUCT_REF: fnv1a {got:#010x} != directory {f.sr_hash & _U32:#010x}")
+    if f.pub_rows is not None:
+        assert f.pub_off is not None and f.pub_hash is not None
+        for k in range(len(f.pub_rows)):
+            tid = PUB_V2_TABLES[k]
+            o = f.pub_off[k] * WORD
+            got = fnv1a32(memoryview(f.payload)[o : o + f.pub_rows[k] * _PUB_ROW_BYTES[k]])
+            if got != f.pub_hash[k] & _U32:
+                raise HashMismatch(f"public_inputs_v2 table {tid}: fnv1a {got:#010x} != directory {f.pub_hash[k] & _U32:#010x}")
     if f.hd_rows >= 0:
         o = f.hd_off * WORD
         got = fnv1a32(memoryview(f.payload)[o : o + f.hd_rows * _HD_ROW_BYTES])
@@ -532,7 +643,7 @@ def verify_table_hashes(f: Frame) -> None:
 # --------------------------------------------------------------------------- message framing
 
 
-def read_message(stream: IO[bytes], max_bytes: int = MAX_FRAME_BYTES_STRUCT_REF) -> bytearray | None:
+def read_message(stream: IO[bytes], max_bytes: int = MAX_FRAME_BYTES_PUBLIC_V2) -> bytearray | None:
     """Read exactly one length-prefixed message from a binary stream.
 
     Returns the payload, or ``None`` on a clean EOF at a message boundary. Raises
@@ -825,6 +936,8 @@ def frame_problems(f: Frame) -> list[str]:
     out.extend(_multiset_problems(T[Table.CARDS], v))
     if f.sr_rows >= 0:
         out.extend(struct_ref_problems(f))
+    if f.pub_rows is not None:
+        out.extend(public_inputs_v2_problems(f))
     if f.hd_rows >= 0:
         out.extend(hdraw_problems(f))
     return out
@@ -858,6 +971,145 @@ def struct_ref_problems(f: Frame) -> list[str]:
         out.append("STRUCT_REF: negative ENCHANT_ID")
     if (sr[:, StructRefCol.COUNT] < 1).any():
         out.append("STRUCT_REF: COUNT < 1")
+    return out
+
+
+def public_inputs_v2_problems(f: Frame) -> list[str]:
+    """Invariants of Tables 21-24 (PUB_RUN, PUB_CARD_META, PUB_FOE_PASSIVE, PUB_CARD_ROW_EXTRA; CONTRACT_INPUT_1129.md)."""
+    pr, pcm, pf, pce = f.pub_run, f.pub_card_meta, f.pub_foe_passive, f.pub_card_row_extra
+    assert pr is not None and pcm is not None and pf is not None and pce is not None, "frame without PublicInputsV2 trailers"
+    out: list[str] = []
+    if pr.shape[0] > 1:
+        out.append(f"PUB_RUN: {pr.shape[0]} rows > 1")
+    elif pr.shape[0] == 1:
+        r = pr[0]
+        for col in (PubRunCol.REMOVALS_USED, PubRunCol.NEXT_REMOVAL_PRICE, PubRunCol.ACT_NORMAL_VISITED,
+                    PubRunCol.ACT_ELITE_VISITED, PubRunCol.ACT_WEAK_POOL_LEN,
+                    PubRunCol.LAST_NORMAL_ENCOUNTER, PubRunCol.LAST_ELITE_ENCOUNTER):
+            if int(r[col]) < 0:
+                out.append(f"PUB_RUN: negative {col.name}")
+        probs = r[PubRunCol.UNK_PROB_MONSTER : PubRunCol.UNK_PROB_EVENT + 1].astype(np.int64)
+        if ((probs < 0) | (probs > 10000)).any():
+            out.append("PUB_RUN: unknown room prob outside [0, 10000]")
+        elif int(probs.sum()) != 10000:
+            out.append(f"PUB_RUN: unknown room probs sum to {int(probs.sum())} != 10000")
+    if pcm.shape[0]:
+        if pcm.shape[0] > 1 and not strictly_ascending(pcm[:, : PubCardMetaCol.COUNT]).all():
+            out.append("PUB_CARD_META not strictly ascending by cols 0..11")
+        ot = pcm[:, PubCardMetaCol.OWNER_TABLE]
+        orow = pcm[:, PubCardMetaCol.OWNER_ROW]
+        if ((ot != int(Table.RELICS)) & (ot != int(Table.POWERS))).any():
+            out.append("PUB_CARD_META: OWNER_TABLE must be RELICS or POWERS")
+        else:
+            n = np.array([f.table(t).shape[0] for t in range(N_TABLES)], dtype=np.int64)
+            if ((orow < 0) | (orow >= n[ot])).any():
+                out.append("PUB_CARD_META: OWNER_ROW outside owner table")
+        role = pcm[:, PubCardMetaCol.ROLE]
+        if ((role < int(min(PubCardMetaRole))) | (role > int(max(PubCardMetaRole)))).any():
+            out.append("PUB_CARD_META: invalid ROLE")
+        else:
+            want_rel = (role == int(PubCardMetaRole.HISTORY_COURSE_ATTACK)) | (role == int(PubCardMetaRole.RELIC_STORED_CARD))
+            want_pow = (role == int(PubCardMetaRole.POWER_STOLEN_CARD)) | (role == int(PubCardMetaRole.POWER_NIGHTMARE_CARD))
+            if (want_rel & (ot != int(Table.RELICS))).any() or (want_pow & (ot != int(Table.POWERS))).any():
+                out.append("PUB_CARD_META: ROLE/OWNER_TABLE mismatch")
+        if (pcm[:, PubCardMetaCol.CARD_ID] <= 0).any():
+            out.append("PUB_CARD_META: CARD_ID <= 0")
+        if (pcm[:, PubCardMetaCol.UPGRADE_LEVEL] < 0).any():
+            out.append("PUB_CARD_META: negative UPGRADE_LEVEL")
+        if (pcm[:, PubCardMetaCol.ENCHANT_ID] < 0).any():
+            out.append("PUB_CARD_META: negative ENCHANT_ID")
+        if (pcm[:, PubCardMetaCol.ENCHANT_AMOUNT] < -1).any():
+            out.append("PUB_CARD_META: ENCHANT_AMOUNT < -1")
+        if (pcm[:, PubCardMetaCol.ENERGY_COST] < -1).any():
+            out.append("PUB_CARD_META: ENERGY_COST < -1")
+        if (pcm[:, PubCardMetaCol.BASE_DAMAGE] < -1).any():
+            out.append("PUB_CARD_META: BASE_DAMAGE < -1")
+        if (pcm[:, PubCardMetaCol.BASE_BLOCK] < -1).any():
+            out.append("PUB_CARD_META: BASE_BLOCK < -1")
+        if (pcm[:, PubCardMetaCol.REPLAY_COUNT] < 0).any():
+            out.append("PUB_CARD_META: negative REPLAY_COUNT")
+        if (pcm[:, PubCardMetaCol.COUNT] < 1).any():
+            out.append("PUB_CARD_META: COUNT < 1")
+    if pf.shape[0]:
+        n_cre = f.table(Table.CREATURES).shape[0]
+        orow = pf[:, PubFoePassiveCol.OWNER_ROW]
+        if ((orow < 0) | (orow >= n_cre)).any():
+            out.append("PUB_FOE_PASSIVE: OWNER_ROW outside CREATURES")
+        if (pf[:, PubFoePassiveCol.END_TURN_PASSIVE_DMG] < 0).any():
+            out.append("PUB_FOE_PASSIVE: negative END_TURN_PASSIVE_DMG")
+        if (pf[:, PubFoePassiveCol.NEXT_TURN_START_DMG] < 0).any():
+            out.append("PUB_FOE_PASSIVE: negative NEXT_TURN_START_DMG")
+        if (pf[:, PubFoePassiveCol.STUCK_ARROWS] < 0).any():
+            out.append("PUB_FOE_PASSIVE: negative STUCK_ARROWS")
+        if ((pf[:, PubFoePassiveCol.FLAGS] & ~0x7F) != 0).any():
+            out.append("PUB_FOE_PASSIVE: unknown FLAGS bits")
+    if pce.shape[0]:
+        keys = pce[:, [PubCardRowExtraCol.OWNER_CARD_ROW, PubCardRowExtraCol.MAD_SCIENCE_CARD_TYPE,
+                       PubCardRowExtraCol.MAD_SCIENCE_RIDER]]
+        if pce.shape[0] > 1 and not strictly_ascending(keys).all():
+            out.append("PUB_CARD_ROW_EXTRA not strictly ascending by (OWNER_CARD_ROW, MAD_SCIENCE_CARD_TYPE, MAD_SCIENCE_RIDER)")
+        n_cards = f.table(Table.CARDS).shape[0]
+        orow = pce[:, PubCardRowExtraCol.OWNER_CARD_ROW]
+        if ((orow < 0) | (orow >= n_cards)).any():
+            out.append("PUB_CARD_ROW_EXTRA: OWNER_CARD_ROW outside CARDS")
+        if (pce[:, PubCardRowExtraCol.RETURNS_NEXT_TURN_COUNT] < 0).any():
+            out.append("PUB_CARD_ROW_EXTRA: negative RETURNS_NEXT_TURN_COUNT")
+        ct = pce[:, PubCardRowExtraCol.MAD_SCIENCE_CARD_TYPE]
+        if ((ct < 0) | (ct > 6)).any():
+            out.append("PUB_CARD_ROW_EXTRA: MAD_SCIENCE_CARD_TYPE outside [0, 6]")
+        rd = pce[:, PubCardRowExtraCol.MAD_SCIENCE_RIDER]
+        if ((rd < 0) | (rd > 9)).any():
+            out.append("PUB_CARD_ROW_EXTRA: MAD_SCIENCE_RIDER outside [0, 9]")
+        vc = pce[:, PubCardRowExtraCol.VARIANT_COUNT]
+        if (vc < 0).any():
+            out.append("PUB_CARD_ROW_EXTRA: negative VARIANT_COUNT")
+        fl = pce[:, PubCardRowExtraCol.FLAGS]
+        if ((fl & ~0x3) != 0).any():
+            out.append("PUB_CARD_ROW_EXTRA: unknown FLAGS bits")
+        if (((fl & int(PubCardRowExtraFlag.IS_MAD_SCIENCE)) != 0) & (vc < 1)).any():
+            out.append("PUB_CARD_ROW_EXTRA: IS_MAD_SCIENCE with VARIANT_COUNT < 1")
+        if (((fl & int(PubCardRowExtraFlag.HAS_RETURNS_NEXT_TURN)) != 0)
+                & (pce[:, PubCardRowExtraCol.RETURNS_NEXT_TURN_COUNT] < 1)).any():
+            out.append("PUB_CARD_ROW_EXTRA: HAS_RETURNS_NEXT_TURN with RETURNS_NEXT_TURN_COUNT < 1")
+    pmno = f.pub_map_node_odds
+    if pmno is not None and pmno.shape[0]:
+        orow = pmno[:, PubMapNodeOddsCol.OWNER_MAP_NODE_ROW]
+        n_mn = f.table(Table.MAP_NODES).shape[0]
+        if pmno.shape[0] > 1 and not (orow[1:] > orow[:-1]).all():
+            out.append("PUB_MAP_NODE_ODDS not strictly ascending by OWNER_MAP_NODE_ROW")
+        if ((orow < 0) | (orow >= n_mn)).any():
+            out.append("PUB_MAP_NODE_ODDS: OWNER_MAP_NODE_ROW outside MAP_NODES")
+        probs = pmno[:, PubMapNodeOddsCol.PROB_MONSTER : PubMapNodeOddsCol.PROB_EVENT + 1]
+        if ((probs < 0) | (probs > 10000)).any():
+            out.append("PUB_MAP_NODE_ODDS: probability outside [0, 10000]")
+        if ((pmno[:, PubMapNodeOddsCol.FLAGS] & ~0x1F) != 0).any():
+            out.append("PUB_MAP_NODE_ODDS: unknown FLAGS bits")
+    ppm = f.pub_parent_menu
+    if ppm is not None and ppm.shape[0]:
+        keys = ppm[:, [
+            PubParentMenuCol.PARENT_KIND, PubParentMenuCol.ITEM_KIND, PubParentMenuCol.SLOT_POS,
+            PubParentMenuCol.VOCAB_CAT, PubParentMenuCol.VOCAB_ID, PubParentMenuCol.PRICE, PubParentMenuCol.AMOUNT,
+        ]]
+        if ppm.shape[0] > 1 and not strictly_ascending(keys).all():
+            out.append("PUB_PARENT_MENU not strictly ascending by (PARENT_KIND, ITEM_KIND, SLOT_POS, VOCAB_CAT, VOCAB_ID, PRICE, AMOUNT)")
+        ik = ppm[:, PubParentMenuCol.ITEM_KIND]
+        if ((ik < 1) | (ik > 9)).any():
+            out.append("PUB_PARENT_MENU: ITEM_KIND outside [1, 9]")
+        vc = ppm[:, PubParentMenuCol.VOCAB_CAT]
+        vid = ppm[:, PubParentMenuCol.VOCAB_ID]
+        if ((vc < 0) | (vc > 4)).any():
+            out.append("PUB_PARENT_MENU: VOCAB_CAT outside [0, 4]")
+        if ((vc == 0) & (vid != 0)).any() or (vid < 0).any():
+            out.append("PUB_PARENT_MENU: invalid VOCAB_ID for VOCAB_CAT")
+        if (ppm[:, PubParentMenuCol.PRICE] < -1).any():
+            out.append("PUB_PARENT_MENU: PRICE < -1")
+        if (ppm[:, PubParentMenuCol.AMOUNT] < -1).any():
+            out.append("PUB_PARENT_MENU: AMOUNT < -1")
+        if ((ppm[:, PubParentMenuCol.FLAGS] & ~0xF) != 0).any():
+            out.append("PUB_PARENT_MENU: unknown FLAGS bits")
+        sp = ppm[:, PubParentMenuCol.SLOT_POS]
+        if ((sp < 0) | (sp > 63)).any():
+            out.append("PUB_PARENT_MENU: SLOT_POS outside [0, 63]")
     return out
 
 

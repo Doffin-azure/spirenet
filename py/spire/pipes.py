@@ -41,7 +41,7 @@ import time
 from typing import Any, Callable
 
 from .proto import ProtocolError
-from .schema import MAX_FRAME_BYTES_HIDDEN
+from .schema import MAX_FRAME_BYTES_PUBLIC_V2
 
 if sys.platform == "win32":
     import _overlapped  # type: ignore[import-not-found]
@@ -139,7 +139,7 @@ class PipeConn:
 class PipeMux:
     """Completion port shared by the pipe connections of one actor thread."""
 
-    def __init__(self, max_bytes: int = MAX_FRAME_BYTES_HIDDEN, *, auto_close: bool = True,
+    def __init__(self, max_bytes: int = MAX_FRAME_BYTES_PUBLIC_V2, *, auto_close: bool = True,
                  native: bool | None = None) -> None:
         """``native``: use ``spire._pipemux`` (default: when built, unless ``SPIRE_PIPEMUX=python``);
         ``True`` requires it."""
@@ -514,7 +514,7 @@ class PosixPipeMux:
     Writes are blocking (one command per host in flight; commands are far below the pipe buffer); EOF on
     the host's stdout ends the connection like a closed named pipe."""
 
-    def __init__(self, max_bytes: int = MAX_FRAME_BYTES_HIDDEN, *, auto_close: bool = True) -> None:
+    def __init__(self, max_bytes: int = MAX_FRAME_BYTES_PUBLIC_V2, *, auto_close: bool = True) -> None:
         import select
         if not hasattr(select, "epoll"):
             raise OSError("PosixPipeMux needs Linux epoll")

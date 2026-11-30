@@ -154,7 +154,9 @@ class ModelSection:
     tactical_mech: bool = False  # direct zero-init PowerMech + Forecast + Map DAG DP + Shop/Event encoder
     plan_slots: int = 0  # plan-conditioned policy embedding slots (0 = off, omitted from config_dict)
     structured_obs: bool = False  # zero-init AoE var binding + FORECAST candidate grouping + Table 20 STRUCT_REF
+    public_inputs_v2: bool = False  # zero-init Public Inputs v2 (TriggerArmed + Tables 21-26)
     random_ban_input: bool = False  # zero-init per-episode random-ban card-set conditioning (False = off)
+    fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -163,7 +165,9 @@ class ModelSection:
         config = dataclasses.replace(config, class_mech=True) if self.class_mech else config
         config = dataclasses.replace(config, tactical_mech=True) if self.tactical_mech else config
         config = dataclasses.replace(config, structured_obs=True) if self.structured_obs else config
+        config = dataclasses.replace(config, public_inputs_v2=True) if self.public_inputs_v2 else config
         config = dataclasses.replace(config, random_ban_input=True) if self.random_ban_input else config
+        config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -360,8 +364,12 @@ class TrainConfig:
     migrate_plan: bool = False
     # one-time structured_obs migration: adds zero-init AoE/FORECAST/STRUCT_REF weights; cleared in persisted resume config
     migrate_structured_obs: bool = False
+    # one-time public_inputs_v2 migration: adds zero-init Public Inputs v2 weights; cleared in persisted resume config
+    migrate_public_inputs_v2: bool = False
     # one-time random-ban-input migration: adds zero-init ban_cond_proj weights; cleared in persisted resume config
     migrate_random_ban_input: bool = False
+    # one-time fool_mech migration: adds zero-init FoolMechModule weights; cleared in persisted resume config
+    migrate_fool_mech: bool = False
 
     @property
     def run_dir(self) -> Path:
@@ -649,6 +657,14 @@ def check_forecast_flags(cfg: TrainConfig) -> None:
         "actor.reset_flags bit 12 (STRUCTURED_REFS) requires tokenizer.structured_obs = true"
     assert not cfg.model.config().structured_obs or cfg.tokenizer.structured_obs, \
         "model.structured_obs requires tokenizer.structured_obs = true"
+    assert cfg.tokenizer.public_inputs_v2 or not (cfg.actor.reset_flags & int(ResetFlag.PUBLIC_INPUTS_V2)), \
+        "actor.reset_flags bit 13 (PUBLIC_INPUTS_V2) requires tokenizer.public_inputs_v2 = true"
+    assert not cfg.model.config().public_inputs_v2 or cfg.tokenizer.public_inputs_v2, \
+        "model.public_inputs_v2 requires tokenizer.public_inputs_v2 = true"
+    assert cfg.ppo.public_inputs_v2_lr_mult == 1.0 or cfg.model.config().public_inputs_v2, \
+        "ppo.public_inputs_v2_lr_mult != 1.0 requires model.public_inputs_v2 = true"
+    assert cfg.ppo.fool_mech_lr_mult == 1.0 or cfg.model.config().fool_mech, \
+        "ppo.fool_mech_lr_mult != 1.0 requires model.fool_mech = true"
 
 
 def check_plans(cfg: TrainConfig, vocab: Vocab | None = None, catalog: Catalog | None = None) -> PlanLibrary | None:
@@ -807,8 +823,12 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["model"]["plan_slots"]
     if not cfg.model.structured_obs:
         del d["model"]["structured_obs"]
+    if not cfg.model.public_inputs_v2:
+        del d["model"]["public_inputs_v2"]
     if not cfg.model.random_ban_input:
         del d["model"]["random_ban_input"]
+    if not cfg.model.fool_mech:
+        del d["model"]["fool_mech"]
     if cfg.model.override is not None:
         if cfg.model.override.critic is None:
             del d["model"]["override"]["critic"]
@@ -828,8 +848,12 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["model"]["override"]["plan_slots"]
         if not getattr(cfg.model.override, "structured_obs", False) and "structured_obs" in d["model"]["override"]:
             del d["model"]["override"]["structured_obs"]
+        if not getattr(cfg.model.override, "public_inputs_v2", False) and "public_inputs_v2" in d["model"]["override"]:
+            del d["model"]["override"]["public_inputs_v2"]
         if not getattr(cfg.model.override, "random_ban_input", False) and "random_ban_input" in d["model"]["override"]:
             del d["model"]["override"]["random_ban_input"]
+        if not getattr(cfg.model.override, "fool_mech", False) and "fool_mech" in d["model"]["override"]:
+            del d["model"]["override"]["fool_mech"]
     if not cfg.tokenizer.mask_dominated_potion_discard:
         del d["tokenizer"]["mask_dominated_potion_discard"]
     if not cfg.tokenizer.mask_reward_relic_before_card:
@@ -838,6 +862,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["tokenizer"]["known_draw_positions"]
     if not cfg.tokenizer.structured_obs:
         del d["tokenizer"]["structured_obs"]
+    if not cfg.tokenizer.public_inputs_v2:
+        del d["tokenizer"]["public_inputs_v2"]
     if not cfg.actor.pile_cap_exclude_exhaust:
         del d["actor"]["pile_cap_exclude_exhaust"]
     if not cfg.ppo.exclude_discard_potion_uniform:
@@ -850,8 +876,12 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["migrate_plan"]
     if not cfg.migrate_structured_obs:
         del d["migrate_structured_obs"]
+    if not cfg.migrate_public_inputs_v2:
+        del d["migrate_public_inputs_v2"]
     if not cfg.migrate_random_ban_input:
         del d["migrate_random_ban_input"]
+    if not cfg.migrate_fool_mech:
+        del d["migrate_fool_mech"]
     if not cfg.ppo.plans.on:
         del d["ppo"]["plans"]
     if not cfg.learner.pipeline_prepare:  # a run without the pipelined prepare has the config.json of tree p5
@@ -880,6 +910,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["ppo"]["potion_exploration"]
     if cfg.ppo.potion_exploration_rooms == DEFAULT_POTION_EXPLORATION_ROOMS:
         del d["ppo"]["potion_exploration_rooms"]
+    if cfg.ppo.public_inputs_v2_lr_mult == 1.0:
+        del d["ppo"]["public_inputs_v2_lr_mult"]
+    if cfg.ppo.fool_mech_lr_mult == 1.0:
+        del d["ppo"]["fool_mech_lr_mult"]
     for k, v in _EXIT_CONFIG_DEFAULTS:
         if d["ppo"].get(k) == v:
             del d["ppo"][k]
@@ -1172,7 +1206,11 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
     # the critic tower (notes/critic/contract.md 1.2, 3): this training actor alone sets RESET bit 10, on hosts
     # made with training_hidden, and its tokenizer accepts (and never reads) the hidden table
     critic = cfg.ppo.critic is not None
-    reset_flags = a.reset_flags | (int(ResetFlag.STRUCTURED_REFS) if cfg.tokenizer.structured_obs else 0)
+    reset_flags = (
+        a.reset_flags
+        | (int(ResetFlag.STRUCTURED_REFS) if cfg.tokenizer.structured_obs else 0)
+        | (int(ResetFlag.PUBLIC_INPUTS_V2) if cfg.tokenizer.public_inputs_v2 else 0)
+    )
     if critic:
         assert cfg.ppo.critic is not None and cfg.model.config().critic is not None
         reset_flags = training_reset_flags(reset_flags)
@@ -1443,8 +1481,12 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         assert resume and src.is_file(), "plan migration requires an existing resume checkpoint"
     if cfg.migrate_structured_obs:
         assert resume and src.is_file(), "structured_obs migration requires an existing resume checkpoint"
+    if cfg.migrate_public_inputs_v2:
+        assert resume and src.is_file(), "public_inputs_v2 migration requires an existing resume checkpoint"
     if cfg.migrate_random_ban_input:
         assert resume and src.is_file(), "random-ban-input migration requires an existing resume checkpoint"
+    if cfg.migrate_fool_mech:
+        assert resume and src.is_file(), "fool_mech migration requires an existing resume checkpoint"
     if resume and src.exists():
         ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
                                 migrate_public_history=cfg.migrate_public_history,
@@ -1456,7 +1498,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                                 reset_seat_symmetry_optimizer=cfg.reset_seat_symmetry_optimizer,
                                 migrate_critic=cfg.migrate_critic, migrate_plan=cfg.migrate_plan,
                                 migrate_structured_obs=cfg.migrate_structured_obs,
-                                migrate_random_ban_input=cfg.migrate_random_ban_input)
+                                migrate_public_inputs_v2=cfg.migrate_public_inputs_v2,
+                                migrate_random_ban_input=cfg.migrate_random_ban_input,
+                                migrate_fool_mech=cfg.migrate_fool_mech)
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -2287,7 +2331,8 @@ class Supervisor:
             cfg, resume_from="", migrate_public_history=False, migrate_seat_symmetry=False,
             migrate_coop_features=False, migrate_forecast=False, migrate_calc=False, migrate_inputs2=False,
             migrate_rules=False, rules_free=False, reset_seat_symmetry_optimizer=False, migrate_critic=False,
-            migrate_plan=False, migrate_structured_obs=False, migrate_random_ban_input=False)),
+            migrate_plan=False, migrate_structured_obs=False, migrate_public_inputs_v2=False,
+            migrate_random_ban_input=False, migrate_fool_mech=False)),
                                                              indent=1), encoding="utf-8")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl", elapsed_offset=float(state.get("elapsed", 0.0)))
         self.agg = Aggregator(cfg, self.metrics, JsonlWriter(self.run_dir / "episodes.jsonl"),
@@ -2675,9 +2720,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--migrate-structured-obs", action="store_true",
                     help="once, with --resume: add zero-init structured_obs weights (AoE var binding, FORECAST "
                          "candidate grouping, Table 20 STRUCT_REF) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-public-inputs-v2", action="store_true",
+                    help="once, with --resume: add zero-init public_inputs_v2 weights (TriggerArmed + Tables 21-26) "
+                         "and preserve every old weight and Adam state")
     ap.add_argument("--migrate-random-ban-input", action="store_true",
                     help="once, with --resume: add zero-init random-ban set conditioning weights "
                          "(model.random_ban_input = true) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-fool-mech", action="store_true",
+                    help="once, with --resume: add zero-init pure-Python FoolMechModule weights "
+                         "(model.fool_mech = true) and preserve every old weight and Adam state")
     ap.add_argument("--reset-seat-symmetry-optimizer", action="store_true",
                     help="with --migrate-seat-symmetry: discard all Adam moments and steps")
     ap.add_argument("--duration", type=float, default=None, help="override duration_s")
@@ -2728,10 +2779,18 @@ def main(argv: list[str] | None = None) -> int:
         if not a.resume or not cfg.tokenizer.structured_obs or not cfg.model.config().structured_obs:
             ap.error("--migrate-structured-obs needs --resume, tokenizer.structured_obs=true and model.structured_obs=true")
         cfg = dataclasses.replace(cfg, migrate_structured_obs=True)
+    if a.migrate_public_inputs_v2:
+        if not a.resume or not cfg.tokenizer.public_inputs_v2 or not cfg.model.config().public_inputs_v2:
+            ap.error("--migrate-public-inputs-v2 needs --resume, tokenizer.public_inputs_v2=true and model.public_inputs_v2=true")
+        cfg = dataclasses.replace(cfg, migrate_public_inputs_v2=True)
     if a.migrate_random_ban_input:
         if not a.resume or not cfg.model.config().random_ban_input:
             ap.error("--migrate-random-ban-input needs --resume and model.random_ban_input=true")
         cfg = dataclasses.replace(cfg, migrate_random_ban_input=True)
+    if a.migrate_fool_mech:
+        if not a.resume or not cfg.model.config().fool_mech:
+            ap.error("--migrate-fool-mech needs --resume and model.fool_mech=true")
+        cfg = dataclasses.replace(cfg, migrate_fool_mech=True)
     if a.reset_seat_symmetry_optimizer:
         if not a.migrate_seat_symmetry:
             ap.error("--reset-seat-symmetry-optimizer needs --migrate-seat-symmetry")

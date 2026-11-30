@@ -80,6 +80,27 @@ from .schema import (
     N_TABLES,
     N_TABLES_FORECAST,
     OPTION_KEY_VOCAB,
+    PUB_CARD_META_MAX_ROWS,
+    PUB_CARD_META_N_COLS,
+    PUB_CARD_META_TABLE,
+    PUB_CARD_ROW_EXTRA_MAX_ROWS,
+    PUB_CARD_ROW_EXTRA_N_COLS,
+    PUB_CARD_ROW_EXTRA_TABLE,
+    PUB_FOE_PASSIVE_MAX_ROWS,
+    PUB_FOE_PASSIVE_N_COLS,
+    PUB_FOE_PASSIVE_TABLE,
+    PUB_MAP_NODE_ODDS_MAX_ROWS,
+    PUB_MAP_NODE_ODDS_N_COLS,
+    PUB_MAP_NODE_ODDS_TABLE,
+    PUB_PARENT_MENU_MAX_ROWS,
+    PUB_PARENT_MENU_N_COLS,
+    PUB_PARENT_MENU_TABLE,
+    PUB_RUN_MAX_ROWS,
+    PUB_RUN_N_COLS,
+    PUB_RUN_TABLE,
+    PUB_V2_MAX_ROWS,
+    PUB_V2_N_COLS,
+    PUB_V2_TABLES,
     REF_CATEGORY_VOCAB,
     ROUTE_TABLE,
     STRUCT_REF_MAX_ROWS,
@@ -109,6 +130,12 @@ from .schema import (
     OrbCol,
     PotionCol,
     PowerCol,
+    PubCardMetaCol,
+    PubCardRowExtraCol,
+    PubFoePassiveCol,
+    PubMapNodeOddsCol,
+    PubParentMenuCol,
+    PubRunCol,
     RefCol,
     RelicCol,
     RouteCol,
@@ -172,6 +199,12 @@ class Ent(IntEnum):
     ROUTE = 23
     AHEAD = 24  # the route summary row, a kid of the GLOBAL token (TokenizerConfig.route_summary; notes/inputs2)
     STRUCT_REF = 25  # Table 20 structured refs (TokenizerConfig.structured_obs; handled by StructuredObsModule)
+    PUB_RUN = 26  # Table 21 run/act/shop/unknown-room state (TokenizerConfig.public_inputs_v2; PublicInputsV2Module)
+    PUB_CARD_META = 27  # Table 22 HistoryCourse/Swipe/Nightmare/PaelsTooth card meta (TokenizerConfig.public_inputs_v2)
+    PUB_FOE_PASSIVE = 28  # Table 23 enemy passive dmg + stuck arrows + death-phase flags (TokenizerConfig.public_inputs_v2)
+    PUB_CARD_ROW_EXTRA = 29  # Table 24 ReturnsNextTurnCount + MAD_SCIENCE TinkerTime variants (TokenizerConfig.public_inputs_v2)
+    PUB_MAP_NODE_ODDS = 30  # Table 25 per-reachable-?-node effective odds + blacklist flags (TokenizerConfig.public_inputs_v2)
+    PUB_PARENT_MENU = 31  # Table 26 visible parent menu items/prices/options on submenus (TokenizerConfig.public_inputs_v2)
 
 
 N_ENT = len(Ent)
@@ -451,7 +484,7 @@ class TokenLayout:
     def __init__(self, vocab: Vocab, *, public_history: bool = False, cycle_ban: bool = False,
                  coop_features: bool = False, mend_target: bool = False, forecast: bool = False,
                  calc: bool = False, route_summary: bool = False, second_boss_table: bool = False,
-                 rules_mode: str = "mask", structured_obs: bool = False) -> None:
+                 rules_mode: str = "mask", structured_obs: bool = False, public_inputs_v2: bool = False) -> None:
         self.public_history = public_history
         self.cycle_ban = cycle_ban
         self.rules_mode = rules_mode  # spire.rules: the model's removal teach term (and "free" acting) unless "mask"
@@ -462,9 +495,10 @@ class TokenLayout:
         self.route_summary = route_summary
         self.second_boss_table = second_boss_table
         self.structured_obs = structured_obs
+        self.public_inputs_v2 = public_inputs_v2
         assert not route_summary or calc, "the route summary needs calc"
         # type_emb rows (with calc: 24, row 20 unused without the forecast; with the route summary: 25)
-        # structured_obs does NOT resize type_emb (Ent.STRUCT_REF is encoded by StructuredObsModule directly).
+        # structured_obs / public_inputs_v2 do NOT resize type_emb (handled directly by their zero-init modules).
         self.n_types = N_ENT_AHEAD if route_summary else N_ENT_CALC if calc else N_ENT_FORECAST if forecast else N_ENT_LEGACY
         self.specs = dict(SPECS)
         if second_boss_table:  # notes/inputs2/contract.md 4: the second boss id indexes a table of its own
@@ -547,6 +581,43 @@ class TokenLayout:
             )
             self.derived_slot[Ent.STRUCT_REF] = {}
             width = max(width, len(self.slot_cols[Ent.STRUCT_REF]))
+        if public_inputs_v2:
+            # Tables 21-24 (PUB_RUN / PUB_CARD_META / PUB_FOE_PASSIVE / PUB_CARD_ROW_EXTRA); widths 12/11/4/5 fit width!
+            self.slot_cols[Ent.PUB_RUN] = np.arange(PUB_RUN_N_COLS, dtype=np.int64)
+            self.derived_slot[Ent.PUB_RUN] = {}
+            self.slot_cols[Ent.PUB_CARD_META] = np.array(
+                [int(PubCardMetaCol.ROLE), int(PubCardMetaCol.CARD_ID), int(PubCardMetaCol.UPGRADE_LEVEL),
+                 int(PubCardMetaCol.ENCHANT_ID), int(PubCardMetaCol.ENCHANT_AMOUNT), int(PubCardMetaCol.ENERGY_COST),
+                 int(PubCardMetaCol.BASE_DAMAGE), int(PubCardMetaCol.BASE_BLOCK), int(PubCardMetaCol.REPLAY_COUNT),
+                 int(PubCardMetaCol.FLAGS), int(PubCardMetaCol.COUNT)],
+                np.int64,
+            )
+            self.derived_slot[Ent.PUB_CARD_META] = {}
+            self.slot_cols[Ent.PUB_FOE_PASSIVE] = np.array(
+                [int(PubFoePassiveCol.END_TURN_PASSIVE_DMG), int(PubFoePassiveCol.NEXT_TURN_START_DMG),
+                 int(PubFoePassiveCol.STUCK_ARROWS), int(PubFoePassiveCol.FLAGS)],
+                np.int64,
+            )
+            self.derived_slot[Ent.PUB_FOE_PASSIVE] = {}
+            self.slot_cols[Ent.PUB_CARD_ROW_EXTRA] = np.array(
+                [int(PubCardRowExtraCol.RETURNS_NEXT_TURN_COUNT), int(PubCardRowExtraCol.MAD_SCIENCE_CARD_TYPE),
+                 int(PubCardRowExtraCol.MAD_SCIENCE_RIDER), int(PubCardRowExtraCol.VARIANT_COUNT),
+                 int(PubCardRowExtraCol.FLAGS)],
+                np.int64,
+            )
+            self.derived_slot[Ent.PUB_CARD_ROW_EXTRA] = {}
+            self.slot_cols[Ent.PUB_MAP_NODE_ODDS] = np.array(
+                [int(PubMapNodeOddsCol.PROB_MONSTER), int(PubMapNodeOddsCol.PROB_ELITE),
+                 int(PubMapNodeOddsCol.PROB_TREASURE), int(PubMapNodeOddsCol.PROB_SHOP),
+                 int(PubMapNodeOddsCol.PROB_EVENT), int(PubMapNodeOddsCol.FLAGS)],
+                np.int64,
+            )
+            self.derived_slot[Ent.PUB_MAP_NODE_ODDS] = {}
+            self.slot_cols[Ent.PUB_PARENT_MENU] = np.arange(PUB_PARENT_MENU_N_COLS, dtype=np.int64)
+            self.derived_slot[Ent.PUB_PARENT_MENU] = {}
+            assert max(len(self.slot_cols[Ent.PUB_RUN]), len(self.slot_cols[Ent.PUB_CARD_META]),
+                       len(self.slot_cols[Ent.PUB_FOE_PASSIVE]), len(self.slot_cols[Ent.PUB_CARD_ROW_EXTRA]),
+                       len(self.slot_cols[Ent.PUB_MAP_NODE_ODDS]), len(self.slot_cols[Ent.PUB_PARENT_MENU])) <= width
         self.width = width
         # FORECAST adds no slot width: Sample.raw and history_width stay the same (contract 3.2)
         assert not forecast or len(self.slot_cols[Ent.FORECAST]) == (16 if structured_obs else 13) <= max(
@@ -732,6 +803,12 @@ class TokenizerConfig:
 
     Auto-enables ``ResetFlag.STRUCTURED_REFS`` (1 << 12) when True; leaves ``reset_flags`` unchanged when False.
     Needs ``pool_children``."""
+    public_inputs_v2: bool = False
+    """Opt-in Public Inputs v2 (CONTRACT_INPUT_1129.md: Disintegration calc fix, RelicFlag.TRIGGER_ARMED,
+    HandFlag.RETURNS_NEXT_TURN, and Tables 21-23 PUB_RUN / PUB_CARD_META / PUB_FOE_PASSIVE).
+
+    Auto-enables ``ResetFlag.PUBLIC_INPUTS_V2`` (1 << 13) when True; leaves ``reset_flags`` unchanged when False.
+    Needs ``pool_children``."""
 
     def __post_init__(self) -> None:
         assert self.removal_rule == bool(self.removal_ratings), "tokenizer.removal_rule iff tokenizer.removal_ratings"
@@ -747,6 +824,7 @@ class TokenizerConfig:
         assert not self.route_summary or (self.calc and self.pool_children and self.map_tokens == "no_combat"), \
             "tokenizer.route_summary needs calc, pool_children and map_tokens = 'no_combat'"
         assert not self.structured_obs or self.pool_children, "tokenizer.structured_obs needs pool_children"
+        assert not self.public_inputs_v2 or self.pool_children, "tokenizer.public_inputs_v2 needs pool_children"
 
     def bucket(self, n_tokens: int) -> int:
         for e in self.token_buckets:
@@ -962,10 +1040,22 @@ _AHEAD = _N_TAB_ALL  # 20: the AHEAD row, one more "table" of the batch encoder 
 _N_TAB_AH = _AHEAD + 1
 _SREF = _N_TAB_AH  # 21: internal batch-encoder slot for wire Table 20 (STRUCT_REF, 7 cols)
 _N_TAB_SR = _SREF + 1
+_PRUN = _N_TAB_SR  # 22: internal slot for wire Table 21 (PUB_RUN, 12 cols)
+_PCMETA = _PRUN + 1  # 23: internal slot for wire Table 22 (PUB_CARD_META, 13 cols)
+_PFOE = _PCMETA + 1  # 24: internal slot for wire Table 23 (PUB_FOE_PASSIVE, 5 cols)
+_PCREX = _PFOE + 1  # 25: internal slot for wire Table 24 (PUB_CARD_ROW_EXTRA, 6 cols)
+_PMNO = _PCREX + 1  # 26: internal slot for wire Table 25 (PUB_MAP_NODE_ODDS, 7 cols)
+_PPM = _PMNO + 1  # 27: internal slot for wire Table 26 (PUB_PARENT_MENU, 8 cols)
+_N_TAB_PV2 = _PPM + 1
+_NCOLS_A28 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS, *PUB_V2_N_COLS), np.int64)
 _NCOLS_A22 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS), np.int64)
 _NCOLS_A21 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS), np.int64)
 _NCOLS_A20 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS), np.int64)
 _SR_OT, _SR_OR = int(StructRefCol.OWNER_TABLE), int(StructRefCol.OWNER_ROW)
+_PCM_OT, _PCM_OR = int(PubCardMetaCol.OWNER_TABLE), int(PubCardMetaCol.OWNER_ROW)
+_PFOE_OR = int(PubFoePassiveCol.OWNER_ROW)
+_PCREX_OR = int(PubCardRowExtraCol.OWNER_CARD_ROW)
+_PMNO_OR = int(PubMapNodeOddsCol.OWNER_MAP_NODE_ROW)
 _TU_OWNER, _FO_OWNER, _RO_OWNER = int(TurnCol.OWNER_ROW), int(FoeCol.OWNER_ROW), int(RouteCol.OWNER_ROW)
 _G_IN_COMBAT, _KIND_MAP, _H_STEP = int(G.IN_COMBAT), int(Kind.MAP), int(H.STEP_ID)
 _MN_PT, _MN_FLAGS = int(MapNodeCol.POINT_TYPE), int(MapNodeCol.FLAGS)
@@ -992,7 +1082,9 @@ _TAB_ENT = {_SEATS: Ent.SEAT, _CARDS: Ent.CARD, _CREATURES: Ent.CREATURE, _RELIC
             _POTIONS: Ent.POTION, _ORBS: Ent.ORB, _ARROWS: Ent.ARROW, _NODES: Ent.MAP_NODE, _OPTIONS: Ent.OPTION,
             _CELLS: Ent.CELL, _POWERS: Ent.POWER, _INTENTS: Ent.INTENT, _REFS: Ent.REF, _VARS: Ent.VAR,
             _ACTIONS: Ent.ACTION, _FORECAST: Ent.FORECAST, _TURN: Ent.TURN, _FOE: Ent.FOE, _ROUTE: Ent.ROUTE,
-            _AHEAD: Ent.AHEAD, _SREF: Ent.STRUCT_REF}
+            _AHEAD: Ent.AHEAD, _SREF: Ent.STRUCT_REF, _PRUN: Ent.PUB_RUN, _PCMETA: Ent.PUB_CARD_META,
+            _PFOE: Ent.PUB_FOE_PASSIVE, _PCREX: Ent.PUB_CARD_ROW_EXTRA,
+            _PMNO: Ent.PUB_MAP_NODE_ODDS, _PPM: Ent.PUB_PARENT_MENU}
 _ENT_OF_TAB = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS, _VARS, _ACTIONS))
 # forecast (pooled only): GLOBAL DECISION | tok tables | POWERS INTENTS REFS FORECAST | VARS | ACTIONS
 _BT_TABS_FC = _BT_TABS + (_FORECAST,)
@@ -1014,6 +1106,11 @@ _BT_TABS_SR = _BT_TABS_AH + (_SREF,)
 _SEG_TABS_SR = _BT_TABS_SR + (_VARS, _ACTIONS)
 _ENT_OF_TAB_SR = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS_SR, _VARS, _ACTIONS))
 _BT_TABS_SR_A, _SEG_TABS_SR_A = np.array(_BT_TABS_SR, np.int64), np.array(_SEG_TABS_SR, np.int64)
+# public_inputs_v2 (pooled only): ... | SREF PRUN PCMETA PFOE PCREX PMNO PPM | VARS | ACTIONS
+_BT_TABS_PV2 = _BT_TABS_SR + (_PRUN, _PCMETA, _PFOE, _PCREX, _PMNO, _PPM)
+_SEG_TABS_PV2 = _BT_TABS_PV2 + (_VARS, _ACTIONS)
+_ENT_OF_TAB_PV2 = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS_PV2, _VARS, _ACTIONS))
+_BT_TABS_PV2_A, _SEG_TABS_PV2_A = np.array(_BT_TABS_PV2, np.int64), np.array(_SEG_TABS_PV2, np.int64)
 
 
 def _seg_arrays(seg_tabs: tuple[int, ...], pooled: bool, n_tab: int = N_TABLES) -> tuple[NDArray[np.int8], I64]:
@@ -1030,6 +1127,7 @@ _SEG_ENT_FC, _SEG_OF_TAB_FC = _seg_arrays(_SEG_TABS_FC, True, N_TABLES_FORECAST)
 _SEG_ENT_CC, _SEG_OF_TAB_CC = _seg_arrays(_SEG_TABS_CC, True, _N_TAB_ALL)
 _SEG_ENT_AH, _SEG_OF_TAB_AH = _seg_arrays(_SEG_TABS_AH, True, _N_TAB_AH)
 _SEG_ENT_SR, _SEG_OF_TAB_SR = _seg_arrays(_SEG_TABS_SR, True, _N_TAB_SR)
+_SEG_ENT_PV2, _SEG_OF_TAB_PV2 = _seg_arrays(_SEG_TABS_PV2, True, _N_TAB_PV2)
 
 # table columns read by the derived slots / relations of each entity type (besides its slot columns)
 _EXTRA: Mapping[Ent, tuple[int, ...]] = {
@@ -1047,6 +1145,10 @@ _EXTRA: Mapping[Ent, tuple[int, ...]] = {
     Ent.FOE: (_FO_OWNER,),
     Ent.ROUTE: (_RO_OWNER,),
     Ent.STRUCT_REF: (_SR_OT, _SR_OR),
+    Ent.PUB_CARD_META: (_PCM_OT, _PCM_OR),
+    Ent.PUB_FOE_PASSIVE: (_PFOE_OR,),
+    Ent.PUB_CARD_ROW_EXTRA: (_PCREX_OR,),
+    Ent.PUB_MAP_NODE_ODDS: (_PMNO_OR,),
     Ent.REF: (_RF_CAT, _RF_VOC, _RF_OT, _RF_OR, _RF_ET, _RF_ER),
     Ent.VAR: (_V_OWNER_T, _V_OWNER_R, _V_TGT),
     Ent.ACTION: (_A_SRC_T, _A_SRC_R, _A_TGT, _A_SEAT),
@@ -1091,6 +1193,14 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
         parts.append(np.array([STRUCT_REF_TABLE, sr.shape[0], STRUCT_REF_N_COLS, off + DIR_STRIDE * WORD, f.sr_hash], np.int32))
         parts.append(sr.ravel())
         off += DIR_STRIDE * WORD + sr.size * WORD
+    if f.pub_rows is not None:
+        assert f.pub_hash is not None
+        for k in range(len(f.pub_rows)):
+            tid = PUB_V2_TABLES[k]
+            a = cast(I32, f.pub_v2_table(k))
+            parts.append(np.array([tid, a.shape[0], PUB_V2_N_COLS[k], off + DIR_STRIDE * WORD, f.pub_hash[k]], np.int32))
+            parts.append(a.ravel())
+            off += DIR_STRIDE * WORD + a.size * WORD
     hd = f.hdraw
     if hd is not None:  # the HDRAW trailer closes the chain (never read by the tokenizer: notes/critic/contract.md 1.2)
         parts.append(np.array([HDRAW_TABLE, hd.shape[0], HDRAW_N_COLS, off + DIR_STRIDE * WORD, f.hd_hash], np.int32))
@@ -1099,7 +1209,7 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
     return np.concatenate(parts).astype("<i4").tobytes()
 
 
-_NATIVE_VERSION = 7
+_NATIVE_VERSION = 9
 
 
 def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
@@ -1133,9 +1243,9 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
         _DIR_W0, _GLOB_W0, DIR_STRIDE,
         int(Ent.GLOBAL), int(Ent.DECISION),
         len(L.creature_off), len(L.opt_key_off), len(L.ref_off),
-        *N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS,
-        *_SEG_TABS_SR,
-        *(int(_TAB_ENT[t]) for t in _SEG_TABS_SR),
+        *N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS, *PUB_V2_N_COLS,
+        *_SEG_TABS_PV2,
+        *(int(_TAB_ENT[t]) for t in _SEG_TABS_PV2),
         int(tok.config.mend_target), int(tok.config.coop_features),
         d[Ent.OPTION]["vote_count"] if tok.config.coop_features else -1,
         int(G.SEAT_SCREEN0), int(G.SEAT_STATUS0), int(SeatCol.SEAT), int(OptionCol.FLAGS),
@@ -1152,6 +1262,16 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
         int(tok.allow_hidden), HDRAW_TABLE, HDRAW_N_COLS,
         # version 7 (STRUCTURED_OBS_CONTRACT.md): opt-in AoE rel1 binding + Table 20 STRUCT_REF kids (slot _SREF)
         int(tok.config.structured_obs), _SREF, STRUCT_REF_TABLE, STRUCT_REF_N_COLS, STRUCT_REF_MAX_ROWS, _SR_OT, _SR_OR,
+        # version 8/9 (CONTRACT_INPUT_1129.md): opt-in Tables 21-26 (PUB_RUN, PUB_CARD_META, PUB_FOE_PASSIVE,
+        # PUB_CARD_ROW_EXTRA, PUB_MAP_NODE_ODDS, PUB_PARENT_MENU) — accepts both 4-table (21-24) and 6-table (21-26) frames!
+        int(tok.config.public_inputs_v2), _PRUN, _PCMETA, _PFOE, _PCREX, _PMNO, _PPM,
+        PUB_RUN_TABLE, PUB_CARD_META_TABLE, PUB_FOE_PASSIVE_TABLE, PUB_CARD_ROW_EXTRA_TABLE,
+        PUB_MAP_NODE_ODDS_TABLE, PUB_PARENT_MENU_TABLE,
+        PUB_RUN_N_COLS, PUB_CARD_META_N_COLS, PUB_FOE_PASSIVE_N_COLS, PUB_CARD_ROW_EXTRA_N_COLS,
+        PUB_MAP_NODE_ODDS_N_COLS, PUB_PARENT_MENU_N_COLS,
+        PUB_RUN_MAX_ROWS, PUB_CARD_META_MAX_ROWS, PUB_FOE_PASSIVE_MAX_ROWS, PUB_CARD_ROW_EXTRA_MAX_ROWS,
+        PUB_MAP_NODE_ODDS_MAX_ROWS, PUB_PARENT_MENU_MAX_ROWS,
+        _PCM_OT, _PCM_OR, _PFOE_OR, _PCREX_OR, _PMNO_OR,
     ]
     vals[0] = len(vals)
     if _native is not None and (len(vals) != _native.N_PARAMS or _native.VERSION != _NATIVE_VERSION):
@@ -1319,10 +1439,12 @@ class Tokenizer:
                                      coop_features=config.coop_features, mend_target=config.mend_target,
                                      forecast=config.forecast, calc=config.calc,
                                      route_summary=config.route_summary, second_boss_table=config.second_boss_table,
-                                     rules_mode=config.rules_mode, structured_obs=config.structured_obs)
-        # tables the batch encoder reads (with structured_obs all 22: unused intermediate slots have 0 rows)
-        self._n_tab = (_N_TAB_SR if config.structured_obs else _N_TAB_AH if config.route_summary else
-                       _N_TAB_ALL if config.calc else N_TABLES_FORECAST if config.forecast else N_TABLES)
+                                     rules_mode=config.rules_mode, structured_obs=config.structured_obs,
+                                     public_inputs_v2=config.public_inputs_v2)
+        # tables the batch encoder reads (unused intermediate slots have 0 rows)
+        self._n_tab = (_N_TAB_PV2 if config.public_inputs_v2 else _N_TAB_SR if config.structured_obs else
+                       _N_TAB_AH if config.route_summary else _N_TAB_ALL if config.calc else
+                       N_TABLES_FORECAST if config.forecast else N_TABLES)
         self._drop = config.map_tokens == "no_combat"  # the DROP rule (notes/inputs2/contract.md 1)
         # vocab ids of the six room types of AHEAD slots 1-6 (unused, 0, without the route summary)
         self._pt_ids = (tuple(vocab.id("enum:MapPointType", n) for n in AHEAD_TYPES) if config.route_summary
@@ -1417,19 +1539,23 @@ class Tokenizer:
         lens >>= 2
         W = np.frombuffer(b"".join(parts), "<i4")  # one copy of every frame, in order
         fb = np.cumsum(lens) - lens
-        # strict: a frame carries the FORECAST/calc/HDRAW trailers iff enabled; with structured_obs, Table 20 is
-        # accepted when present (N_TABLES == _n_hdr + 1) and treated as 0 rows when absent (N_TABLES == _n_hdr).
+        # strict: a frame carries FORECAST/calc/HDRAW trailers iff enabled; with structured_obs, Table 20 is
+        # accepted (+1) or treated as 0 rows (+0); with public_inputs_v2, Tables 21-24 are accepted (+4) or
+        # treated as 0 rows (+0). Differences {0, 1, 4, 5} are unambiguous!
         ntabs = W[fb + _H_NTAB]
+        diff = ntabs - self._n_hdr
+        ok = diff == 0
         if self.config.structured_obs:
-            assert ((ntabs == self._n_hdr) | (ntabs == self._n_hdr + 1)).all(), (
-                f"frames with N_TABLES {np.unique(ntabs).tolist()} for tokenizer.forecast={self.config.forecast} "
-                f"calc={self.config.calc} allow_hidden={self._allow_hidden} structured_obs=True"
-            )
-        else:
-            assert (ntabs == self._n_hdr).all(), (
-                f"frames with N_TABLES {np.unique(ntabs).tolist()} for tokenizer.forecast={self.config.forecast} "
-                f"calc={self.config.calc} allow_hidden={self._allow_hidden}"
-            )
+            ok = ok | (diff == 1)
+        if self.config.public_inputs_v2:
+            ok = ok | (diff == 4) | (diff == 6)
+        if self.config.structured_obs and self.config.public_inputs_v2:
+            ok = ok | (diff == 5) | (diff == 7)
+        assert ok.all(), (
+            f"frames with N_TABLES {np.unique(ntabs).tolist()} for tokenizer.forecast={self.config.forecast} "
+            f"calc={self.config.calc} allow_hidden={self._allow_hidden} structured_obs={self.config.structured_obs} "
+            f"public_inputs_v2={self.config.public_inputs_v2}"
+        )
         if self._nat is not None:
             return self._encode_native(W, fb, lens, sort)
         if not sort:
@@ -1499,7 +1625,7 @@ class Tokenizer:
         C = D[:, :, 1].astype(np.int64)  # rows per table
         A = fb[:, None] + (D[:, :, 3] >> 2)  # absolute word of each table's row 0
         ncols = _NCOLS_A
-        if self.config.structured_obs:
+        if self.config.structured_obs or self.config.public_inputs_v2:
             x = fb + _DATA_W0 + (C * _NCOLS_A).sum(1)
             CX = np.zeros((B, 4), np.int64)
             AX = np.repeat(fb[:, None], 4, 1)
@@ -1511,16 +1637,47 @@ class Tokenizer:
                 CX[:, k] = DX[:, 1]
                 AX[:, k] = fb + (DX[:, 3] >> 2)
                 x = AX[:, k] + CX[:, k] * _NCOLS_A20[tid]
+            diff = W[fb + _H_NTAB] - self._n_hdr
             CS = np.zeros((B, 1), np.int64)
             AS = fb[:, None].copy()
-            has_sr = W[fb + _H_NTAB] == self._n_hdr + 1
+            has_sr = (diff == 1) | (diff == 5) | (diff == 7)
             if has_sr.any():
+                assert self.config.structured_obs
                 xs = x[has_sr]
                 DS = W[xs[:, None] + np.arange(DIR_STRIDE)]
                 assert (DS[:, 0] == STRUCT_REF_TABLE).all() and (DS[:, 2] == STRUCT_REF_N_COLS).all()
                 assert (DS[:, 1] >= 0).all() and (DS[:, 1] <= STRUCT_REF_MAX_ROWS).all()
                 CS[has_sr, 0] = DS[:, 1]
                 AS[has_sr, 0] = fb[has_sr] + (DS[:, 3] >> 2)
+                x[has_sr] = AS[has_sr, 0] + CS[has_sr, 0] * STRUCT_REF_N_COLS
+            CP = np.zeros((B, 6), np.int64)
+            AP = np.repeat(fb[:, None], 6, 1)
+            has_pv2_6 = (diff == 6) | (diff == 7)
+            has_pv2 = (diff == 4) | (diff == 5) | has_pv2_6
+            if has_pv2.any():
+                assert self.config.public_inputs_v2
+                xp = x[has_pv2]
+                fbp = fb[has_pv2]
+                for k in range(4):
+                    tid, nc, cap = PUB_V2_TABLES[k], PUB_V2_N_COLS[k], PUB_V2_MAX_ROWS[k]
+                    DP = W[xp[:, None] + np.arange(DIR_STRIDE)]
+                    assert (DP[:, 0] == tid).all() and (DP[:, 2] == nc).all()
+                    assert (DP[:, 1] >= 0).all() and (DP[:, 1] <= cap).all()
+                    CP[has_pv2, k] = DP[:, 1]
+                    AP[has_pv2, k] = fbp + (DP[:, 3] >> 2)
+                    xp = AP[has_pv2, k] + CP[has_pv2, k] * nc
+                x[has_pv2] = xp
+            if has_pv2_6.any():
+                xp6 = x[has_pv2_6]
+                fbp6 = fb[has_pv2_6]
+                for k in (4, 5):
+                    tid, nc, cap = PUB_V2_TABLES[k], PUB_V2_N_COLS[k], PUB_V2_MAX_ROWS[k]
+                    DP = W[xp6[:, None] + np.arange(DIR_STRIDE)]
+                    assert (DP[:, 0] == tid).all() and (DP[:, 2] == nc).all()
+                    assert (DP[:, 1] >= 0).all() and (DP[:, 1] <= cap).all()
+                    CP[has_pv2_6, k] = DP[:, 1]
+                    AP[has_pv2_6, k] = fbp6 + (DP[:, 3] >> 2)
+                    xp6 = AP[has_pv2_6, k] + CP[has_pv2_6, k] * nc
             C = np.concatenate([C, CX], 1)
             A = np.concatenate([A, AX], 1)
             ncols = _NCOLS_A20
@@ -1560,20 +1717,26 @@ class Tokenizer:
                 C[drop, _EDGES] = 0
                 if self.config.calc:
                     C[drop, _ROUTE] = 0
+                if self.config.public_inputs_v2:
+                    CP[drop, 4] = 0
         if self.config.route_summary:  # the AHEAD rows become table _AHEAD: one row per frame after the frames' words
             C = np.concatenate([C, np.ones((B, 1), np.int64)], 1)
             A = np.concatenate([A, (W.shape[0] + AHEAD_SLOTS * ar_b)[:, None]], 1)
             W = np.concatenate([W, AH.ravel()])
             ncols = _NCOLS_A21
-        elif self.config.structured_obs:
+        elif self.config.structured_obs or self.config.public_inputs_v2:
             # Pad absent AHEAD slot (table 20) with 0 rows so _SREF always lives at slot 21.
             C = np.concatenate([C, np.zeros((B, 1), np.int64)], 1)
             A = np.concatenate([A, fb[:, None]], 1)
             ncols = _NCOLS_A21
-        if self.config.structured_obs:
+        if self.config.structured_obs or self.config.public_inputs_v2:
             C = np.concatenate([C, CS], 1)
             A = np.concatenate([A, AS], 1)
             ncols = _NCOLS_A22
+        if self.config.public_inputs_v2:
+            C = np.concatenate([C, CP], 1)
+            A = np.concatenate([A, AP], 1)
+            ncols = _NCOLS_A28
 
         # ---- every table row of every frame, table-major then frame (one pass for all tables)
         L_run = C.T.ravel()
@@ -1620,7 +1783,10 @@ class Tokenizer:
         if pooled:
             seg_tabs = _SEG_TABS_POOLED_A
             seg_ent, seg_of_tab = _SEG_ENT_POOLED, _SEG_OF_TAB_POOLED
-            if self.config.structured_obs:
+            if self.config.public_inputs_v2:
+                seg_tabs, bt_tabs, ent_of_tab = _SEG_TABS_PV2_A, _BT_TABS_PV2_A, _ENT_OF_TAB_PV2
+                seg_ent, seg_of_tab = _SEG_ENT_PV2, _SEG_OF_TAB_PV2
+            elif self.config.structured_obs:
                 seg_tabs, bt_tabs, ent_of_tab = _SEG_TABS_SR_A, _BT_TABS_SR_A, _ENT_OF_TAB_SR
                 seg_ent, seg_of_tab = _SEG_ENT_SR, _SEG_OF_TAB_SR
             elif self.config.route_summary:
@@ -1776,6 +1942,30 @@ class Tokenizer:
                 n_own = C[f, ot_c]
                 ok = ok_t & (b_own >= 0) & (orow >= 0) & (orow < n_own)
                 rel[r, 0] = np.where(ok, b_own + orow, -1)
+            elif t == _PRUN:
+                rel[r, 0] = 0  # the sample's GLOBAL token
+            elif t == _PCMETA:
+                ot, orow = Y[:, ex[_PCM_OT]], Y[:, ex[_PCM_OR]]
+                ok_t = (ot >= 0) & (ot < N_TABLES)
+                ot_c = np.clip(ot, 0, N_TABLES - 1)
+                b_own = bt_flat[f * NT + ot_c]
+                n_own = C[f, ot_c]
+                ok = ok_t & (b_own >= 0) & (orow >= 0) & (orow < n_own)
+                rel[r, 0] = np.where(ok, b_own + orow, -1)
+            elif t == _PFOE:
+                orow = Y[:, ex[_PFOE_OR]]
+                ok = (orow >= 0) & (orow < C[f, _CREATURES])
+                rel[r, 0] = np.where(ok, bt_cre[f] + orow, -1)
+            elif t == _PCREX:
+                orow = Y[:, ex[_PCREX_OR]]
+                ok = (orow >= 0) & (orow < C[f, _CARDS])
+                rel[r, 0] = np.where(ok, bt[f, _CARDS] + orow, -1)
+            elif t == _PMNO:
+                orow = Y[:, ex[_PMNO_OR]]
+                ok = (orow >= 0) & (orow < C[f, _NODES])
+                rel[r, 0] = np.where(ok, bt[f, _NODES] + orow, -1)
+            elif t == _PPM:
+                rel[r, 0] = 0  # the sample's GLOBAL token
             elif t == _REFS:
                 Y[:, self._d_ref] = _resolve(L.ref_off, L.ref_rows, Y[:, ex[_RF_CAT]], Y[:, ex[_RF_VOC]])
                 rel[r, 0] = ref(f, Y[:, ex[_RF_OT]], Y[:, ex[_RF_OR]])

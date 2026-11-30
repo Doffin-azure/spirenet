@@ -46,6 +46,8 @@ from .tokenize import (CALC_ENTS, CYCLE_BAN_SLOTS, HISTORY_ROWS, HISTORY_STATS, 
                        Tokenizer, history_width)
 from .critic import CriticConfig, CriticTower, crit_width
 from .class_mech import ClassMech
+from .fool_mech import FoolMechModule
+from .public_inputs_v2 import PublicInputsV2Module
 from .relic_mech import MechSlots, RelicMech, build_mech_shared, build_orb_type_table
 from .rules import removal_terms
 from .structured_obs import StructuredObsModule
@@ -132,8 +134,12 @@ class ModelConfig:
     """Zero-init Plan Token slots (0 = off, omitted from model_config_dict; 1..MAX_PLAN_SLOTS)."""
     structured_obs: bool = False
     """Zero-init Structured Obs encoder: AoE per-target var binding, FORECAST candidate grouping, Table 20 STRUCT_REF."""
+    public_inputs_v2: bool = False
+    """Zero-init Public Inputs v2 encoder (CONTRACT_INPUT_1129.md): TriggerArmed + Tables 21-24."""
     random_ban_input: bool = False
     """Zero-init per-episode random-ban card-set conditioning (False = off, omitted from model_config_dict)."""
+    fool_mech: bool = False
+    """Zero-init pure-Python Fool mechanism completion module (False = off, omitted from model_config_dict)."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -152,7 +158,9 @@ class ModelConfig:
         assert (isinstance(self.plan_slots, int) and not isinstance(self.plan_slots, bool)
                 and 0 <= self.plan_slots <= MAX_PLAN_SLOTS), \
             f"plan_slots {self.plan_slots}: 0 <= plan_slots <= {MAX_PLAN_SLOTS}"
+        assert isinstance(self.public_inputs_v2, bool), f"public_inputs_v2 {self.public_inputs_v2!r}: bool"
         assert isinstance(self.random_ban_input, bool), f"random_ban_input {self.random_ban_input!r}: bool"
+        assert isinstance(self.fool_mech, bool), f"fool_mech {self.fool_mech!r}: bool"
 
 
 def model_config_dict(config: ModelConfig) -> dict[str, Any]:
@@ -176,8 +184,12 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["plan_slots"]
     if not config.structured_obs:
         del d["structured_obs"]
+    if not config.public_inputs_v2:
+        del d["public_inputs_v2"]
     if not config.random_ban_input:
         del d["random_ban_input"]
+    if not config.fool_mech:
+        del d["fool_mech"]
     return d
 
 
@@ -417,7 +429,9 @@ class SpireNet(nn.Module):
         self.plan_global_emb: nn.Embedding | None = None
         self.plan_post_emb: nn.Embedding | None = None
         self.structured_obs: StructuredObsModule | None = None
+        self.public_inputs_v2: PublicInputsV2Module | None = None
         self.ban_cond_proj: nn.Linear | None = None
+        self.fool_mech: FoolMechModule | None = None
         self._ban_card_off, self._ban_card_rows = layout.regions["card"]
         if "card" in layout.static:
             self._ban_card_static_off, _, self._ban_card_levels = layout.static["card"]
@@ -506,7 +520,7 @@ class SpireNet(nn.Module):
         if config.tactical_mech:
             self.tactical_mech = TacticalMech(layout, catalog, d, config.init_std)
         self._mech_slots: MechSlots | None = None
-        if self.relic_mech is not None or self.class_mech is not None or self.tactical_mech is not None:
+        if self.relic_mech is not None or self.class_mech is not None or self.tactical_mech is not None or config.fool_mech:
             mslots = MechSlots.from_layout(layout)
             self._mech_slots = mslots
             self.register_buffer("_mech_seat_cols", torch.tensor(mslots.seat_cols_tuple, dtype=torch.long), persistent=False)
@@ -540,6 +554,12 @@ class SpireNet(nn.Module):
             assert layout.structured_obs, "model.structured_obs requires tokenizer.structured_obs=true"
             with torch.random.fork_rng(devices=[]):
                 self.structured_obs = StructuredObsModule(layout, d, config.d_id, config.init_std)
+        # Zero-init Public Inputs v2 module (CONTRACT_INPUT_1129.md: TriggerArmed + Tables 21-24):
+        # zero RNG impact when off or on, exact 0.0 forward diff at Step 0.
+        if config.public_inputs_v2:
+            assert layout.public_inputs_v2, "model.public_inputs_v2 requires tokenizer.public_inputs_v2=true"
+            with torch.random.fork_rng(devices=[]):
+                self.public_inputs_v2 = PublicInputsV2Module(layout, d, config.d_id, config.init_std)
         # Zero-init per-episode random-ban card-set conditioning (learning/report.md §2):
         # reuses existing learned + static card embeddings, projects [mean_emb | ban_active | ban_frac] into c
         # with exact 0.0 delta on free episodes and at Step 0 after hot-migration; zero RNG impact.
@@ -548,6 +568,11 @@ class SpireNet(nn.Module):
                 self.ban_cond_proj = nn.Linear(config.d_id + 2, c, bias=True)
             nn.init.zeros_(self.ban_cond_proj.weight)
             nn.init.zeros_(self.ban_cond_proj.bias)
+        # Zero-init pure-Python Fool mechanism completion module:
+        # independent residual additions (never widening legacy GEMMs), exact 0.0 Step-0 diff, zero RNG impact.
+        if config.fool_mech:
+            with torch.random.fork_rng(devices=[]):
+                self.fool_mech = FoolMechModule(layout, catalog, d, config.init_std)
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
@@ -595,9 +620,13 @@ class SpireNet(nn.Module):
             nn.init.zeros_(self.plan_post_emb.weight)
         if self.structured_obs is not None:
             self.structured_obs.reset_deterministic(self.config.init_std)
+        if self.public_inputs_v2 is not None:
+            self.public_inputs_v2.reset_deterministic(self.config.init_std)
         if self.ban_cond_proj is not None:
             nn.init.zeros_(self.ban_cond_proj.weight)
             nn.init.zeros_(self.ban_cond_proj.bias)
+        if self.fool_mech is not None:
+            self.fool_mech.reset_deterministic(self.config.init_std)
 
     @property
     def n_params(self) -> int:
@@ -665,7 +694,11 @@ class SpireNet(nn.Module):
         # 1. entity embedding (unpadded rows), scattered into the padded layout: rows 0..N-1, zero
         #    row N ("none"), sink row N+1 for capacity padding (dropped)
         types, dest = batch["types"], batch["dest"]
-        dec_types = types.masked_fill(types == int(Ent.STRUCT_REF), 0) if self.structured_obs is not None else types
+        dec_types = (
+            types.masked_fill(types >= int(Ent.STRUCT_REF), 0)
+            if (self.structured_obs is not None or self.public_inputs_v2 is not None)
+            else types
+        )
         ids, wide = self.decoder(dec_types, batch["raw"])
         if self.ahead_in is not None:
             wide_ah = wide[:, self._ah_lo : self._ah_hi]
@@ -704,6 +737,7 @@ class SpireNet(nn.Module):
             has_r = self.relic_mech is not None
             has_c = self.class_mech is not None
             has_t = self.tactical_mech is not None
+            has_f = self.fool_mech is not None
             shared = build_mech_shared(
                 self._mech_slots,
                 self._mech_seat_cols,
@@ -716,7 +750,7 @@ class SpireNet(nn.Module):
                 B,
                 T,
                 need_relic=has_r,
-                need_class=has_c,
+                need_class=(has_c or has_f),
                 need_tactical=has_t,
             )
             ent_feats: list[Tensor] = []
@@ -751,14 +785,22 @@ class SpireNet(nn.Module):
                 g_feats.append(gf)
                 g_pre_ws.append(gpw)
                 g_post_ws.append(gpow)
-            feat_all = torch.cat(ent_feats, dim=1)
-            weight_all = ent_weights[0] if len(ent_weights) == 1 else torch.cat(ent_weights, dim=1)
-            x = x + F.linear(feat_all, weight_all)
-            g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
-            g_pre_w = g_pre_ws[0] if len(g_pre_ws) == 1 else torch.cat(g_pre_ws, dim=1)
-            g_post_w = g_post_ws[0] if len(g_post_ws) == 1 else torch.cat(g_post_ws, dim=1)
-            mech_global_delta = F.linear(g_all, g_pre_w)
-            mech_post_delta = F.linear(g_all, g_post_w)
+            if ent_feats:
+                feat_all = torch.cat(ent_feats, dim=1)
+                weight_all = ent_weights[0] if len(ent_weights) == 1 else torch.cat(ent_weights, dim=1)
+                x = x + F.linear(feat_all, weight_all)
+                g_all = g_feats[0] if len(g_feats) == 1 else torch.cat(g_feats, dim=1)
+                g_pre_w = g_pre_ws[0] if len(g_pre_ws) == 1 else torch.cat(g_pre_ws, dim=1)
+                g_post_w = g_post_ws[0] if len(g_post_ws) == 1 else torch.cat(g_post_ws, dim=1)
+                mech_global_delta = F.linear(g_all, g_pre_w)
+                mech_post_delta = F.linear(g_all, g_post_w)
+            if self.fool_mech is not None:
+                fm_ent, fm_pre, fm_post = self.fool_mech(
+                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                )
+                x = x + fm_ent
+                mech_global_delta = fm_pre if mech_global_delta is None else mech_global_delta + fm_pre
+                mech_post_delta = fm_post if mech_post_delta is None else mech_post_delta + fm_post
         H = x.new_zeros(N + 2, d).index_copy(0, dest, x)[: N + 1]
         R = torch.full((N + 2, 3), N, dtype=torch.long, device=x.device).index_copy(0, dest, batch["rel"])[: N + 1]
 
@@ -773,17 +815,32 @@ class SpireNet(nn.Module):
         edge = self.type_emb(edges[:, 2] + int(Ent.EDGE_OUT)) + l_edge
 
         # 3. pooling: vars -> tokens / kids / actions, then kids + edges -> tokens
-        P = torch.cat([tok, kid, H[v0:]])
-        P = P.index_add(0, R[v0:a0, 0], self.phi_var(H[v0:a0]).to(P.dtype))
+        # Spread-sink avoids atomic contention on padding/unused rows (sink row N) on CUDA.
+        dev_p = tok.device
+        p_sink = 256 if dev_p.type == "cuda" else 1
+        var_idx = R[v0:a0, 0]
+        var_sink = N + (torch.arange(Nv, device=dev_p) & (p_sink - 1))
+        var_dst = torch.where(var_idx < N, var_idx, var_sink)
+        var_delta = tok.new_zeros(N + p_sink, d).index_add(0, var_dst, self.phi_var(H[v0:a0]).to(tok.dtype))
+        P_v0 = torch.cat([tok, kid], dim=0) + var_delta[:v0]
+        P_act = H[a0:N] + var_delta[a0:N]
         so = self.structured_obs
+        pv2 = self.public_inputs_v2
+        tok_types: Tensor | None = None
+        tok_raw: Tensor | None = None
         kid_type_only: Tensor | None = None
         kid_raw: Tensor | None = None
-        if so is not None:
-            kid_type_only = types.new_zeros(N + 2).index_copy(0, dest, types)[k0:v0]
-            kid_raw = batch["raw"].new_zeros(N + 2, batch["raw"].shape[1]).index_copy(0, dest, batch["raw"])[k0:v0]
-            P = so.apply_struct_refs(P, kid_type_only, kid_raw, R[k0:v0, 0], R[:, 0], table, T, BT, v0, N)
-        pooled = self.phi_kid(torch.cat([P[k0:v0], edge.to(P.dtype)]))
-        if self.forecast_gate is not None or self.calc_gate is not None or so is not None:
+        if so is not None or pv2 is not None:
+            full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+            full_raw = batch["raw"].new_zeros(N + 2, batch["raw"].shape[1]).index_copy(0, dest, batch["raw"])
+            tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+            tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
+            if so is not None:
+                P_v0 = so.apply_struct_refs_v0(P_v0, kid_type_only, kid_raw, R[k0:v0, 0], R[:, 0], table, T, BT, v0, N)
+            if pv2 is not None:
+                P_v0 = pv2.apply_pre_kid_v0(P_v0, kid_type_only, kid_raw, R[k0:v0, 0], R[:, 0], table, T, BT, v0, N)
+        pooled = self.phi_kid(torch.cat([P_v0[k0:v0], edge.to(P_v0.dtype)]))
+        if self.forecast_gate is not None or self.calc_gate is not None or so is not None or pv2 is not None:
             # kid types of the padded layout come from the unpadded types and their destination rows; edges: 0
             if kid_type_only is None:
                 kid_type_only = types.new_zeros(N + 2).index_copy(0, dest, types)[k0:v0]
@@ -801,14 +858,23 @@ class SpireNet(nn.Module):
             # the AHEAD kid's pooled contribution to its GLOBAL token (exactly +-0 while the gate is 0: contract 2.4)
             pooled = torch.where((kid_type == int(Ent.AHEAD)).unsqueeze(-1), self.ahead_gate.to(pooled.dtype) * pooled,
                                  pooled)
-        if so is not None:
-            # Ent.STRUCT_REF kids are encoded solely by StructuredObsModule (never double-pooled through phi_kid).
-            pooled = torch.where((kid_type == int(Ent.STRUCT_REF)).unsqueeze(-1), pooled.new_zeros(()), pooled)
-        P = P.index_add(0, torch.cat([R[k0:v0, 0], edges[:, 0]]), pooled.to(P.dtype))
+        if so is not None or pv2 is not None:
+            # Ent.STRUCT_REF / PUB_* kids are encoded solely by their zero-init modules (never double-pooled through phi_kid).
+            pooled = torch.where((kid_type >= int(Ent.STRUCT_REF)).unsqueeze(-1), pooled.new_zeros(()), pooled)
+        ke_idx = torch.cat([R[k0:v0, 0], edges[:, 0]])
+        ke_sink = BT + (torch.arange(Nk + Ne, device=dev_p) & (p_sink - 1))
+        ke_dst = torch.where(ke_idx < BT, ke_idx, ke_sink)
+        P_tok = P_v0[:BT] + P_v0.new_zeros(BT + p_sink, d).index_add(0, ke_dst, pooled.to(P_v0.dtype))[:BT]
         if so is not None:
             assert kid_type_only is not None and kid_raw is not None
-            P = so.apply_forecast_grouping(P, kid_type_only, kid_raw, R[k0:v0, 0], table, BT, N)
-            P = so.apply_aoe_var_binding(P, H[v0:a0], R[v0:a0, 0], R[v0:a0, 1], BT, N)
+            P_tok = so.apply_forecast_grouping_tok(P_tok, kid_type_only, kid_raw, R[k0:v0, 0], table, BT, N)
+            P_tok = so.apply_aoe_var_binding_tok(P_tok, H[v0:a0], R[v0:a0, 0], R[v0:a0, 1], BT, N)
+        if pv2 is not None:
+            assert kid_type_only is not None and kid_raw is not None
+            P_tok = pv2.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0], table, T, BT, B, N,
+                tok_types=tok_types, tok_raw=tok_raw,
+            )
 
         # 4. transformer over tokens
         cond = batch["cond"]
@@ -843,7 +909,7 @@ class SpireNet(nn.Module):
             ban_feat = torch.cat([ban_mean.to(c.dtype), ban_active, ban_frac], dim=1)
             ban_delta = self.ban_cond_proj(ban_feat).to(c.dtype)
             c = torch.where(has_ban, c + ban_delta, c)
-        h = self.in_norm(P[:BT]).view(B, T, d)
+        h = self.in_norm(P_tok).view(B, T, d)
         pre_global_delta: Tensor | None = None
         if self.history_proj is not None:
             # A separate residual preserves every original matrix shape and operation at migration.
@@ -921,7 +987,7 @@ class SpireNet(nn.Module):
             source_ref, target_ref, seat_ref = refs.chunk(3, dim=1)
             scale = torch.where(is_mend, self.mend_target_gate, 1).unsqueeze(1)
             refs = torch.cat([source_ref, target_ref * scale, seat_ref], dim=1)
-        a = P[a0:N].to(h.dtype) + self.act_refs(refs) + self.act_ctx(h[:, 0]).repeat_interleave(A, 0)
+        a = P_act.to(h.dtype) + self.act_refs(refs) + self.act_ctx(h[:, 0]).repeat_interleave(A, 0)
         if self.cycle_ban:
             # All collators and graph inputs already carry the stored history.
             # One mask keeps behavior/learner mixtures and entropy on the same legal set.
@@ -971,6 +1037,19 @@ class SpireNet(nn.Module):
 
 def _pow2(n: int, lo: int) -> int:
     return max(lo, 1 << max(0, n - 1).bit_length())
+
+
+def _round_dim_graph(n: int, lo: int) -> int:
+    """Padded size for large CUDA-graph dimensions (kids / vars / edges / rows): power of two up to 1024,
+    then multiples of 1/8 of the power of two above (<= 12.5% padding instead of <= 100%, matching
+    :func:`spire.trainstep.round_dim`). Prevents small row increases (e.g. ``PublicInputsV2`` kids) from
+    doubling an entire bucket permanently under ``TorchPolicy._grow_shape``."""
+    n = max(n, lo)
+    p = 1 << max(0, n - 1).bit_length()
+    if p <= 1024:
+        return p
+    q = p // 8
+    return -(-n // q) * q
 
 
 @dataclass
@@ -1084,9 +1163,7 @@ class GraphRunner:
         self.captures = 0
 
     def shape_for(self, samples: Sequence[Sample]) -> BatchShape:
-        s = self.tok.shape_of(samples)
-        return BatchShape(_pow2(s.batch, 8), s.tokens, _pow2(s.actions, 8), _pow2(s.kids, 64),
-                          _pow2(s.vars, 64), _pow2(s.edges, 64), _pow2(s.rows, 256))
+        return self.pad_shape(self.tok.shape_of(samples))
 
     def shape_for_encoded(self, enc: EncodedBatch, lo: int = 0, hi: int | None = None) -> BatchShape:
         """:meth:`shape_for` of frames ``lo:hi`` of an :class:`~spire.tokenize.EncodedBatch`."""
@@ -1094,9 +1171,10 @@ class GraphRunner:
 
     @staticmethod
     def pad_shape(s: BatchShape) -> BatchShape:
-        """The graph shape of a batch of natural shape ``s`` (powers of two, see class docstring)."""
-        return BatchShape(_pow2(s.batch, 8), s.tokens, _pow2(s.actions, 8), _pow2(s.kids, 64),
-                          _pow2(s.vars, 64), _pow2(s.edges, 64), _pow2(s.rows, 256))
+        """The graph shape of a batch of natural shape ``s`` (batch/actions: powers of two >= 8;
+        kids/vars/edges/rows: powers of two up to 1024, then 1/8-octave steps <= 12.5% padding)."""
+        return BatchShape(_pow2(s.batch, 8), s.tokens, _pow2(s.actions, 8), _round_dim_graph(s.kids, 64),
+                          _round_dim_graph(s.vars, 64), _round_dim_graph(s.edges, 64), _round_dim_graph(s.rows, 256))
 
     def clear(self) -> None:
         self.graphs.clear()

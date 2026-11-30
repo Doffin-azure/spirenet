@@ -76,29 +76,37 @@ def _optimizer_param_names(
     n_groups = len(groups)
     has_critic_groups = any(bool(g.get("critic")) for g in groups)
     has_plan_group = any(bool(g.get("plan")) for g in groups)
+    has_pv2_groups = any(bool(g.get("public_inputs_v2")) for g in groups)
 
     if n_groups == 1:
         ordered_groups = [list(state_dict.keys())]
     elif has_critic_groups:
-        trunk_items = [(k, v) for k, v in state_dict.items() if not k.startswith("critic.")]
+        trunk_items = [
+            (k, v) for k, v in state_dict.items()
+            if not k.startswith("critic.") and not (has_pv2_groups and k.startswith("public_inputs_v2."))
+        ]
         crit_items = [(k, v) for k, v in state_dict.items() if k.startswith("critic.")]
+        pv2_items = [(k, v) for k, v in state_dict.items() if has_pv2_groups and k.startswith("public_inputs_v2.")]
         trunk_decay = [k for k, v in trunk_items if not _is_no_decay_param(k, v, include_expert_biases=False)]
         trunk_other = [k for k, v in trunk_items if _is_no_decay_param(k, v, include_expert_biases=False)]
         crit_decay = [k for k, v in crit_items if not _is_no_decay_param(k, v, include_expert_biases=False)]
         crit_other = [k for k, v in crit_items if _is_no_decay_param(k, v, include_expert_biases=False)]
-        ordered_groups = [g for g in (trunk_decay, trunk_other, crit_decay, crit_other) if g]
-    elif has_plan_group:
-        plan_set = set(PLAN_PARAM_KEYS)
-        decay = [k for k, v in state_dict.items()
-                 if k not in plan_set and not _is_no_decay_param(k, v, include_expert_biases=True)]
-        other = [k for k, v in state_dict.items()
-                 if k not in plan_set and _is_no_decay_param(k, v, include_expert_biases=True)]
-        plan = [k for k in state_dict if k in plan_set]
-        ordered_groups = [g for g in (decay, other, plan) if g]
+        pv2_decay = [k for k, v in pv2_items if not _is_no_decay_param(k, v, include_expert_biases=False)]
+        pv2_other = [k for k, v in pv2_items if _is_no_decay_param(k, v, include_expert_biases=False)]
+        ordered_groups = [g for g in (trunk_decay, trunk_other, crit_decay, crit_other, pv2_decay, pv2_other) if g]
     else:
-        decay = [k for k, v in state_dict.items() if not _is_no_decay_param(k, v, include_expert_biases=True)]
-        other = [k for k, v in state_dict.items() if _is_no_decay_param(k, v, include_expert_biases=True)]
-        ordered_groups = [g for g in (decay, other) if g]
+        plan_set = set(PLAN_PARAM_KEYS) if has_plan_group else ()
+        base_items = [
+            (k, v) for k, v in state_dict.items()
+            if k not in plan_set and not (has_pv2_groups and k.startswith("public_inputs_v2."))
+        ]
+        decay = [k for k, v in base_items if not _is_no_decay_param(k, v, include_expert_biases=True)]
+        other = [k for k, v in base_items if _is_no_decay_param(k, v, include_expert_biases=True)]
+        plan = [k for k in state_dict if k in plan_set]
+        pv2_items = [(k, v) for k, v in state_dict.items() if has_pv2_groups and k.startswith("public_inputs_v2.")]
+        pv2_decay = [k for k, v in pv2_items if not _is_no_decay_param(k, v, include_expert_biases=True)]
+        pv2_other = [k for k, v in pv2_items if _is_no_decay_param(k, v, include_expert_biases=True)]
+        ordered_groups = [g for g in (decay, other, plan, pv2_decay, pv2_other) if g]
 
     if len(ordered_groups) != n_groups:
         raise ValueError(f"optimizer param_groups count mismatch: derived {len(ordered_groups)}, saved {n_groups}")
@@ -202,8 +210,23 @@ def migrate_plan_weights(
             out[k] = v.detach().clone()
 
     if not present:
-        for k in PLAN_PARAM_KEYS:
-            out[k] = torch.zeros(target_shapes[k], dtype=dtype, device=device)
+        # Insert PLAN_PARAM_KEYS in exact SpireNet.__init__ instantiation order (lines 535-563: after
+        # coop_screen / forecast_in / calc_in / ahead_in / relic_mech / class_mech / tactical_mech / critic,
+        # and immediately before structured_obs / public_inputs_v2 / ban_cond_proj) so offline optimizer
+        # param IDs match SpireNet(plan_slots=K).named_parameters() 1-to-1!
+        keys = list(out.keys())
+        post_plan_prefixes = ("structured_obs.", "public_inputs_v2.", "ban_cond_proj.")
+        insert_before = next((i for i, k in enumerate(keys) if k.startswith(post_plan_prefixes)), len(keys))
+        ordered: dict[str, Tensor] = {}
+        for i, k in enumerate(keys):
+            if i == insert_before:
+                for pk in PLAN_PARAM_KEYS:
+                    ordered[pk] = torch.zeros(target_shapes[pk], dtype=dtype, device=device)
+            ordered[k] = out[k]
+        if insert_before == len(keys):
+            for pk in PLAN_PARAM_KEYS:
+                ordered[pk] = torch.zeros(target_shapes[pk], dtype=dtype, device=device)
+        out = ordered
 
     return out
 
@@ -540,32 +563,44 @@ def _expected_migrated_groups(
     if n_groups == 1:
         return [{"params": list(range(len(new_model)))}]
     has_critic = any(bool(g.get("critic")) for g in old_groups)
+    has_plan = any(bool(g.get("plan")) for g in old_groups)
+    has_pv2 = any(bool(g.get("public_inputs_v2")) for g in old_groups)
     if has_critic:
-        trunk_items = [(k, v) for k, v in new_model.items() if not k.startswith("critic.")]
-        crit_items = [(k, v) for k, v in new_model.items() if k.startswith("critic.")]
-        counts = [
-            (sum(1 for k, v in trunk_items if not _is_no_decay_param(k, v, include_expert_biases=False)), False),
-            (sum(1 for k, v in trunk_items if _is_no_decay_param(k, v, include_expert_biases=False)), False),
-            (sum(1 for k, v in crit_items if not _is_no_decay_param(k, v, include_expert_biases=False)), True),
-            (sum(1 for k, v in crit_items if _is_no_decay_param(k, v, include_expert_biases=False)), True),
+        trunk_items = [
+            (k, v) for k, v in new_model.items()
+            if not k.startswith("critic.") and not (has_pv2 and k.startswith("public_inputs_v2."))
         ]
-        out: list[dict[str, Any]] = []
-        off = 0
-        for cnt, is_c in counts:
-            if cnt > 0:
-                g: dict[str, Any] = {"params": list(range(off, off + cnt))}
-                if is_c:
-                    g["critic"] = True
-                out.append(g)
-                off += cnt
-        return out
-    n_decay = sum(1 for k, v in new_model.items() if not _is_no_decay_param(k, v, include_expert_biases=True))
-    n_other = len(new_model) - n_decay
-    out = []
-    if n_decay > 0:
-        out.append({"params": list(range(n_decay))})
-    if n_other > 0:
-        out.append({"params": list(range(n_decay, n_decay + n_other))})
+        crit_items = [(k, v) for k, v in new_model.items() if k.startswith("critic.")]
+        pv2_items = [(k, v) for k, v in new_model.items() if has_pv2 and k.startswith("public_inputs_v2.")]
+        specs = [
+            (sum(1 for k, v in trunk_items if not _is_no_decay_param(k, v, include_expert_biases=False)), {}),
+            (sum(1 for k, v in trunk_items if _is_no_decay_param(k, v, include_expert_biases=False)), {}),
+            (sum(1 for k, v in crit_items if not _is_no_decay_param(k, v, include_expert_biases=False)), {"critic": True}),
+            (sum(1 for k, v in crit_items if _is_no_decay_param(k, v, include_expert_biases=False)), {"critic": True}),
+            (sum(1 for k, v in pv2_items if not _is_no_decay_param(k, v, include_expert_biases=False)), {"public_inputs_v2": True}),
+            (sum(1 for k, v in pv2_items if _is_no_decay_param(k, v, include_expert_biases=False)), {"public_inputs_v2": True}),
+        ]
+    else:
+        plan_set = set(PLAN_PARAM_KEYS) if has_plan else ()
+        base_items = [
+            (k, v) for k, v in new_model.items()
+            if k not in plan_set and not (has_pv2 and k.startswith("public_inputs_v2."))
+        ]
+        pv2_items = [(k, v) for k, v in new_model.items() if has_pv2 and k.startswith("public_inputs_v2.")]
+        n_plan = sum(1 for k in new_model if k in plan_set)
+        specs = [
+            (sum(1 for k, v in base_items if not _is_no_decay_param(k, v, include_expert_biases=True)), {}),
+            (sum(1 for k, v in base_items if _is_no_decay_param(k, v, include_expert_biases=True)), {}),
+            (n_plan, {"plan": True}),
+            (sum(1 for k, v in pv2_items if not _is_no_decay_param(k, v, include_expert_biases=True)), {"public_inputs_v2": True}),
+            (sum(1 for k, v in pv2_items if _is_no_decay_param(k, v, include_expert_biases=True)), {"public_inputs_v2": True}),
+        ]
+    out: list[dict[str, Any]] = []
+    off = 0
+    for cnt, tags in specs:
+        if cnt > 0:
+            out.append({"params": list(range(off, off + cnt)), **tags})
+            off += cnt
     return out
 
 

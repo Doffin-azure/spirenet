@@ -403,6 +403,8 @@ class ResetFlag(IntFlag):
     KNOWN_DRAW_POSITIONS = 1 << 11
     # STRUCTURED_OBS_CONTRACT.md: STRUCT_REF trailer table (table 20, 7 cols) on OBS / TERMINAL frames
     STRUCTURED_REFS = 1 << 12
+    # CONTRACT_INPUT_1129.md: Public Inputs v2 (Disintegration calc fix + TriggerArmed + ReturnsNextTurn + Tables 21-23)
+    PUBLIC_INPUTS_V2 = 1 << 13
 
 
 # Flags the Python side sends by default. DECISIONS-H1 F.2 overrides schema 7.1 here:
@@ -414,11 +416,12 @@ RESET_FLAGS_SCHEMA_DEFAULT: Final = RESET_FLAGS_DEFAULT | ResetFlag.MAP_IN_COMBA
 
 def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bool = False,
                     map_in_combat: bool = False, known_draw_positions: bool = False,
-                    structured_obs: bool = False) -> int:
+                    structured_obs: bool = False, public_inputs_v2: bool = False) -> int:
     """RESET flags for a tokenizer config: ``base`` with the FORECAST bit iff ``forecast``, the CALC bit iff
     ``calc`` (CALC needs TARGET_PREVIEWS: notes/calc/contract.md 2.1), the MAP_IN_COMBAT bit iff
     ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1), the
-    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``, and the STRUCTURED_REFS bit iff ``structured_obs``."""
+    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``, the STRUCTURED_REFS bit iff ``structured_obs``, and
+    the PUBLIC_INPUTS_V2 bit iff ``public_inputs_v2``."""
     out = (int(base) & ~int(ResetFlag.FORECAST)) | (int(ResetFlag.FORECAST) if forecast else 0)
     out = (out & ~int(ResetFlag.CALC)) | (int(ResetFlag.CALC) if calc else 0)
     out = (out & ~int(ResetFlag.MAP_IN_COMBAT)) | (int(ResetFlag.MAP_IN_COMBAT) if map_in_combat else 0)
@@ -426,6 +429,7 @@ def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bo
         int(ResetFlag.KNOWN_DRAW_POSITIONS) if known_draw_positions else 0
     )
     out = (out & ~int(ResetFlag.STRUCTURED_REFS)) | (int(ResetFlag.STRUCTURED_REFS) if structured_obs else 0)
+    out = (out & ~int(ResetFlag.PUBLIC_INPUTS_V2)) | (int(ResetFlag.PUBLIC_INPUTS_V2) if public_inputs_v2 else 0)
     assert not calc or out & int(ResetFlag.TARGET_PREVIEWS), "ResetFlag.CALC needs TARGET_PREVIEWS (bit 16)"
     # the hidden trailer cannot come from here (notes/critic/contract.md 1.2): no parameter, and not via ``base``
     assert not out & int(ResetFlag.HIDDEN), "reset_flags_for: ResetFlag.HIDDEN (bit 1024) is training-only"
@@ -503,6 +507,7 @@ class RelicFlag(IntFlag):
     USED_UP = 1 << 0
     WAX = 1 << 1
     MELTED = 1 << 2
+    TRIGGER_ARMED = 1 << 3  # CONTRACT_INPUT_1129.md Item #3: 7 untracked owned relics trigger-armed bit
 
 
 class PotionFlag(IntFlag):
@@ -946,10 +951,12 @@ CALC_MAX_BYTES: Final = len(CALC_TABLES) * DIR_STRIDE * WORD + WORD * sum(
 MAX_FRAME_BYTES_CALC: Final = MAX_FRAME_BYTES_FORECAST + CALC_MAX_BYTES  # the read limit with both trailers
 
 
-def n_tables_for(forecast: bool, calc: bool, hidden: bool = False, structured_obs: bool = False) -> int:
-    """Header N_TABLES of a frame carrying the FORECAST / calc / STRUCT_REF / HDRAW trailers (notes/calc/contract.md 2.2,
-    notes/critic/contract.md 1.3, STRUCTURED_OBS_CONTRACT.md)."""
-    return N_TABLES + int(forecast) + N_TABLES_CALC_EXTRA * int(calc) + int(structured_obs) + int(hidden)
+def n_tables_for(forecast: bool, calc: bool, hidden: bool = False, structured_obs: bool = False,
+                 public_inputs_v2: bool = False) -> int:
+    """Header N_TABLES of a frame carrying the FORECAST / calc / STRUCT_REF / PUB_V2 / HDRAW trailers
+    (notes/calc/contract.md 2.2, notes/critic/contract.md 1.3, STRUCTURED_OBS_CONTRACT.md, CONTRACT_INPUT_1129.md)."""
+    return (N_TABLES + int(forecast) + N_TABLES_CALC_EXTRA * int(calc) + int(structured_obs)
+            + N_TABLES_PUB_V2_EXTRA * int(public_inputs_v2) + int(hidden))
 
 
 # --------------------------------------------------------------------------- extension table HDRAW (hidden)
@@ -998,6 +1005,204 @@ STRUCT_REF_N_COLS: Final = len(StructRefCol)
 STRUCT_REF_MAX_ROWS: Final = 128
 STRUCT_REF_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * STRUCT_REF_MAX_ROWS * STRUCT_REF_N_COLS
 MAX_FRAME_BYTES_STRUCT_REF: Final = MAX_FRAME_BYTES_HIDDEN + STRUCT_REF_MAX_BYTES
+
+# --------------------------------------------------------------------------- extension tables PUB_RUN / PUB_CARD_META / PUB_FOE_PASSIVE / PUB_CARD_ROW_EXTRA (Tables 21-24)
+# CONTRACT_INPUT_1129.md (Amended 16:12 JST): with ResetFlag.PUBLIC_INPUTS_V2 (1 << 13), appended after STRUCT_REF
+# (if present) and before training-only HDRAW (if present).
+
+
+class PubRunCol(IntEnum):
+    REMOVALS_USED = 0
+    NEXT_REMOVAL_PRICE = 1
+    ACT_NORMAL_VISITED = 2
+    ACT_ELITE_VISITED = 3
+    ACT_WEAK_POOL_LEN = 4
+    LAST_NORMAL_ENCOUNTER = 5
+    LAST_ELITE_ENCOUNTER = 6
+    UNK_PROB_MONSTER = 7
+    UNK_PROB_ELITE = 8
+    UNK_PROB_TREASURE = 9
+    UNK_PROB_SHOP = 10
+    UNK_PROB_EVENT = 11
+
+
+class PubCardMetaCol(IntEnum):
+    OWNER_TABLE = 0
+    OWNER_ROW = 1
+    ROLE = 2
+    CARD_ID = 3
+    UPGRADE_LEVEL = 4
+    ENCHANT_ID = 5
+    ENCHANT_AMOUNT = 6
+    ENERGY_COST = 7
+    BASE_DAMAGE = 8
+    BASE_BLOCK = 9
+    REPLAY_COUNT = 10
+    FLAGS = 11
+    COUNT = 12
+
+
+class PubCardMetaRole(IntEnum):
+    HISTORY_COURSE_ATTACK = 1
+    POWER_STOLEN_CARD = 2
+    POWER_NIGHTMARE_CARD = 3
+    RELIC_STORED_CARD = 4
+
+
+class PubCardMetaFlag(IntFlag):
+    COSTS_X = 1 << 0
+    STAR_X = 1 << 1
+    ENCHANT_SHOW_AMOUNT = 1 << 2
+    IS_AUTO_PLAY = 1 << 3
+    HAS_EXHAUST = 1 << 4
+
+
+class PubFoePassiveCol(IntEnum):
+    OWNER_ROW = 0
+    END_TURN_PASSIVE_DMG = 1
+    NEXT_TURN_START_DMG = 2
+    STUCK_ARROWS = 3
+    FLAGS = 4
+
+
+class PubFoePassiveFlag(IntFlag):
+    END_TURN_CAN_KILL = 1 << 0
+    NEXT_TURN_CAN_KILL = 1 << 1
+    HAS_RANDOM_END_TURN_PASSIVE = 1 << 2
+    DIES_BEFORE_ENEMY_ACTS_NOW = 1 << 3
+    DIES_AFTER_ENEMY_ACTS_NOW = 1 << 4
+    KILL_BEFORE_ENEMY_ACTS_REACHABLE = 1 << 5
+    KILL_AFTER_ENEMY_ACTS_ONLY_REACHABLE = 1 << 6
+
+
+class PubCardRowExtraCol(IntEnum):
+    OWNER_CARD_ROW = 0
+    RETURNS_NEXT_TURN_COUNT = 1
+    MAD_SCIENCE_CARD_TYPE = 2
+    MAD_SCIENCE_RIDER = 3
+    VARIANT_COUNT = 4
+    FLAGS = 5
+
+
+class PubCardRowExtraFlag(IntFlag):
+    IS_MAD_SCIENCE = 1 << 0
+    HAS_RETURNS_NEXT_TURN = 1 << 1
+
+
+class PubMapNodeOddsCol(IntEnum):
+    OWNER_MAP_NODE_ROW = 0
+    PROB_MONSTER = 1
+    PROB_ELITE = 2
+    PROB_TREASURE = 3
+    PROB_SHOP = 4
+    PROB_EVENT = 5
+    FLAGS = 6
+
+
+class PubMapNodeOddsFlag(IntFlag):
+    BLACKLIST_SHOP = 1 << 0
+    BLACKLIST_MONSTER = 1 << 1
+    BLACKLIST_ELITE = 1 << 2
+    BLACKLIST_TREASURE = 1 << 3
+    WINGED_REACHABLE = 1 << 4
+
+
+class PubParentMenuCol(IntEnum):
+    PARENT_KIND = 0
+    ITEM_KIND = 1
+    VOCAB_CAT = 2
+    VOCAB_ID = 3
+    PRICE = 4
+    AMOUNT = 5
+    FLAGS = 6
+    SLOT_POS = 7
+
+
+class PubParentMenuItemKind(IntEnum):
+    REWARD_RELIC = 1
+    REWARD_CARD_PACK = 2
+    REWARD_POTION = 3
+    REWARD_GOLD = 4
+    SHOP_CARD = 5
+    SHOP_RELIC = 6
+    SHOP_POTION = 7
+    SHOP_REMOVAL = 8
+    REST_OPTION = 9
+
+
+class PubParentMenuVocabCat(IntEnum):
+    NONE = 0
+    CARD = 1
+    RELIC = 2
+    POTION = 3
+    REST_OPTION = 4
+
+
+class PubParentMenuFlag(IntFlag):
+    AFFORDABLE = 1 << 0
+    ON_SALE = 1 << 1
+    ENABLED = 1 << 2
+    PENDING = 1 << 3
+
+
+PUB_RUN_TABLE: Final = 21
+PUB_CARD_META_TABLE: Final = 22
+PUB_FOE_PASSIVE_TABLE: Final = 23
+PUB_CARD_ROW_EXTRA_TABLE: Final = 24
+PUB_MAP_NODE_ODDS_TABLE: Final = 25
+PUB_PARENT_MENU_TABLE: Final = 26
+PUB_V2_TABLES: Final = (
+    PUB_RUN_TABLE,
+    PUB_CARD_META_TABLE,
+    PUB_FOE_PASSIVE_TABLE,
+    PUB_CARD_ROW_EXTRA_TABLE,
+    PUB_MAP_NODE_ODDS_TABLE,
+    PUB_PARENT_MENU_TABLE,
+)
+PUB_RUN_N_COLS: Final = len(PubRunCol)
+PUB_CARD_META_N_COLS: Final = len(PubCardMetaCol)
+PUB_FOE_PASSIVE_N_COLS: Final = len(PubFoePassiveCol)
+PUB_CARD_ROW_EXTRA_N_COLS: Final = len(PubCardRowExtraCol)
+PUB_MAP_NODE_ODDS_N_COLS: Final = len(PubMapNodeOddsCol)
+PUB_PARENT_MENU_N_COLS: Final = len(PubParentMenuCol)
+PUB_V2_N_COLS: Final = (
+    PUB_RUN_N_COLS,
+    PUB_CARD_META_N_COLS,
+    PUB_FOE_PASSIVE_N_COLS,
+    PUB_CARD_ROW_EXTRA_N_COLS,
+    PUB_MAP_NODE_ODDS_N_COLS,
+    PUB_PARENT_MENU_N_COLS,
+)
+PUB_RUN_MAX_ROWS: Final = 1
+PUB_CARD_META_MAX_ROWS: Final = 128
+PUB_FOE_PASSIVE_MAX_ROWS: Final = 32
+PUB_CARD_ROW_EXTRA_MAX_ROWS: Final = 128
+PUB_MAP_NODE_ODDS_MAX_ROWS: Final = 96
+PUB_PARENT_MENU_MAX_ROWS: Final = 64
+PUB_V2_MAX_ROWS: Final = (
+    PUB_RUN_MAX_ROWS,
+    PUB_CARD_META_MAX_ROWS,
+    PUB_FOE_PASSIVE_MAX_ROWS,
+    PUB_CARD_ROW_EXTRA_MAX_ROWS,
+    PUB_MAP_NODE_ODDS_MAX_ROWS,
+    PUB_PARENT_MENU_MAX_ROWS,
+)
+N_TABLES_PUB_V2_EXTRA: Final = 6
+PUB_RUN_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * PUB_RUN_MAX_ROWS * PUB_RUN_N_COLS
+PUB_CARD_META_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * PUB_CARD_META_MAX_ROWS * PUB_CARD_META_N_COLS
+PUB_FOE_PASSIVE_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * PUB_FOE_PASSIVE_MAX_ROWS * PUB_FOE_PASSIVE_N_COLS
+PUB_CARD_ROW_EXTRA_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * PUB_CARD_ROW_EXTRA_MAX_ROWS * PUB_CARD_ROW_EXTRA_N_COLS
+PUB_MAP_NODE_ODDS_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * PUB_MAP_NODE_ODDS_MAX_ROWS * PUB_MAP_NODE_ODDS_N_COLS
+PUB_PARENT_MENU_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * PUB_PARENT_MENU_MAX_ROWS * PUB_PARENT_MENU_N_COLS
+PUB_V2_MAX_BYTES: Final = (
+    PUB_RUN_MAX_BYTES
+    + PUB_CARD_META_MAX_BYTES
+    + PUB_FOE_PASSIVE_MAX_BYTES
+    + PUB_CARD_ROW_EXTRA_MAX_BYTES
+    + PUB_MAP_NODE_ODDS_MAX_BYTES
+    + PUB_PARENT_MENU_MAX_BYTES
+)
+MAX_FRAME_BYTES_PUBLIC_V2: Final = MAX_FRAME_BYTES_STRUCT_REF + PUB_V2_MAX_BYTES
 
 # Actions canonical order key columns (schema 5.13).
 ACTION_SORT_COLS: Final = (
@@ -1200,6 +1405,22 @@ def _check_constants() -> None:
     assert HDRAW_N_COLS == 3 and HDRAW_MAX_BYTES == 12308 and HDRAW_TABLE == ROUTE_TABLE + 1
     assert [int(m) for m in StructRefCol] == list(range(7)) and STRUCT_REF_N_COLS == 7
     assert STRUCT_REF_TABLE == 20 and STRUCT_REF_MAX_ROWS == 128
+    assert [int(m) for m in PubRunCol] == list(range(12)) and PUB_RUN_N_COLS == 12
+    assert [int(m) for m in PubCardMetaCol] == list(range(13)) and PUB_CARD_META_N_COLS == 13
+    assert [int(m) for m in PubFoePassiveCol] == list(range(5)) and PUB_FOE_PASSIVE_N_COLS == 5
+    assert [int(m) for m in PubCardRowExtraCol] == list(range(6)) and PUB_CARD_ROW_EXTRA_N_COLS == 6
+    assert [int(m) for m in PubMapNodeOddsCol] == list(range(7)) and PUB_MAP_NODE_ODDS_N_COLS == 7
+    assert [int(m) for m in PubParentMenuCol] == list(range(8)) and PUB_PARENT_MENU_N_COLS == 8
+    assert PUB_V2_TABLES == (21, 22, 23, 24, 25, 26) and PUB_V2_MAX_ROWS == (1, 128, 32, 128, 96, 64)
+    assert (
+        PUB_RUN_MAX_BYTES,
+        PUB_CARD_META_MAX_BYTES,
+        PUB_FOE_PASSIVE_MAX_BYTES,
+        PUB_CARD_ROW_EXTRA_MAX_BYTES,
+        PUB_MAP_NODE_ODDS_MAX_BYTES,
+        PUB_PARENT_MENU_MAX_BYTES,
+    ) == (68, 6676, 660, 3092, 2708, 2068)
+    assert PUB_V2_MAX_BYTES == 15272
     assert all(int(ForecastCol[c.name]) == int(c) for c in IntentCol)  # cols 0-9 mirror INTENTS
     assert len(set(VOCAB_CATEGORIES)) == len(VOCAB_CATEGORIES)
     for cat in (*VOCAB_COLUMNS.values(), *GLOBAL_VOCAB.values(), *CREATURE_MODEL_VOCAB.values(),

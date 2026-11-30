@@ -3401,6 +3401,7 @@ def main(argv: list[str] | None = None) -> int:
         map_in_combat=tok.config.route_summary,
         known_draw_positions=tok.config.known_draw_positions,
         structured_obs=tok.config.structured_obs,
+        public_inputs_v2=tok.config.public_inputs_v2,
     )
     ctx = TeacherCtx(
         tok=tok,

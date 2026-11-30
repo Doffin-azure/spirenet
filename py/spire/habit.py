@@ -1867,7 +1867,10 @@ class HabitRecorder:
         verb = int(acts[action, ActionCol.VERB])
         kind, room = g[G.KIND], g[G.ROOM_TYPE]
         potions = f.table(Table.POTIONS)
-        e.potions_held = int((potions[:, PotionCol.ZONE] == ItemZone.OWNED).sum())
+        owned_pots = int((potions[:, PotionCol.ZONE] == ItemZone.OWNED).sum())
+        if verb in (Verb.USE_POTION, Verb.DISCARD_POTION):
+            owned_pots = max(0, owned_pots - 1)
+        e.potions_held = owned_pots
         e.deck_count = seats[:, SeatCol.DECK_COUNT].tolist()
         bought = e.removal_seat == g[G.ACTING_SEAT] and removal_prompt(n, g)
         e.removal_seat = int(g[G.ACTING_SEAT]) if bought or bought_removal(n, f, g, action) else -1
@@ -1982,6 +1985,17 @@ class HabitRecorder:
                 if cnt[s] < e.deck_n[s]:
                     e.c[f"deck_cards_lost:{rname}"] += e.deck_n[s] - cnt[s]
         e.deck_up, e.deck_n = up, cnt
+
+    def observe_terminal(self, env_id: int, f: Frame) -> None:
+        """Update post-final-action end-of-episode inventory from a full TERMINAL frame (EncodeTerminal)."""
+        e = self._open.get(env_id)
+        if e is None or e.episode_id != f.episode_id:
+            return
+        seats = f.table(Table.SEATS)
+        if len(seats) > 0:
+            potions = f.table(Table.POTIONS)
+            e.potions_held = int((potions[:, PotionCol.ZONE] == ItemZone.OWNED).sum()) if len(potions) else 0
+            e.deck_count = seats[:, SeatCol.DECK_COUNT].tolist()
 
     def rows(self, episodes: Sequence[Mapping[str, Any]], keep_forced: int) -> list[dict[str, Any]]:
         """One row per finished game, joined in order per host to the evaluation's episode records (like

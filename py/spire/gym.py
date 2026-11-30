@@ -47,7 +47,7 @@ from .practice_config import ExplorerConfig
 from .host import EpisodeStats, Host, HostCrashed, HostStateError, HostTimeout, Pending
 from .pipes import EOF
 from .proto import Frame, parse_frame
-from .schema import CMD_MAGIC, FRAME_MAGIC, MAX_FRAME_BYTES_HIDDEN, SCHEMA_VERSION, H, MsgType
+from .schema import CMD_MAGIC, FRAME_MAGIC, MAX_FRAME_BYTES_PUBLIC_V2, SCHEMA_VERSION, H, MsgType
 
 # =========================================================================== configuration
 
@@ -737,7 +737,7 @@ class GymPool:
         pos = 0
         while len(buf) - pos >= 4:
             (n,) = _LEN.unpack_from(buf, pos)
-            assert n <= MAX_FRAME_BYTES_HIDDEN, f"child message of {n} bytes"
+            assert n <= MAX_FRAME_BYTES_PUBLIC_V2, f"child message of {n} bytes"
             if len(buf) - pos - 4 < n:
                 break
             self._message(conn, bytes(buf[pos + 4:pos + 4 + n]))
