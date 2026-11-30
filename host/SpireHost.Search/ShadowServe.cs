@@ -21,18 +21,20 @@ using SpireHost.Obs.Schema;
 namespace SpireHost.Search;
 
 /// <summary>
-/// Cross-platform (Windows / macOS / Linux) shadow-search worker server:
+/// Cross-platform (Windows / macOS / Linux) combat-only shadow-search worker server:
 ///     SpireHost --shadow-serve [--verbose]
 ///
 /// Restores a live game's room-boundary <c>SerializableRun</c> JSON snapshot (never touching disk; SpireHost uses
-/// <see cref="HostSaveStore"/>), replays the public room actions to the target decision, verifies bit-exact public
-/// state alignment via <see cref="ContentHash"/>, applies 100% fair-play <see cref="Resampler.Rerandomise"/> (always
-/// MODE_RESAMPLE; strictly refuses Crystal and Reward), plays a candidate action, and streams rollout OBS frames over
-/// stdin/stdout so Python can batch GPU inference across a pool of shadow workers.
+/// <see cref="HostSaveStore"/>), replays the public room actions to the target combat decision, verifies bit-exact
+/// public state alignment via <see cref="ContentHash"/>, applies 100% fair-play <see cref="Resampler.Rerandomise"/>
+/// (always MODE_RESAMPLE; strictly combat-only — refuses all non-combat modes and decisions, as well as
+/// reserved hidden flag bit 10), plays a candidate action, and streams rollout OBS frames within the same combat
+/// over stdin/stdout so Python can batch GPU inference across a pool of shadow workers.
 /// </summary>
 public static class ShadowServe
 {
     public const int MaxMessageBytes = 16 * 1024 * 1024;
+    private const int ForbiddenHiddenFlagBit = 1 << 10;
     private const byte TagObs = 1;
     private const byte TagDone = 2;
 
@@ -190,13 +192,32 @@ public static class ShadowServe
         int expectedKind = ReadInt(req, "expected_kind", -1);
         int expectedNActions = ReadInt(req, "expected_n_actions", -1);
         ulong resampleSeed = ReadUlong(req, "resample_seed", 1UL);
-        bool resampleMacro = ReadBool(req, "resample_macro", false);
         int forcedAction = ReadInt(req, "forced_action", -1);
         string mode = req["mode"]?.GetValue<string>() ?? "fight";
-        int horizonFloors = Math.Max(1, ReadInt(req, "horizon_floors", 4));
         int maxSteps = Math.Max(1, ReadInt(req, "max_steps", 180));
         int resetFlags = ReadInt(req, "reset_flags", 795);
         bool allowHashMismatch = ReadBool(req, "allow_hash_mismatch", false);
+
+        if (mode is not ("fight" or "verify_only"))
+        {
+            SendDone(output, new JsonObject
+            {
+                ["ok"] = false,
+                ["status"] = "fork_refused",
+                ["detail"] = $"shadow-serve is combat-only; unsupported mode '{mode}' (allowed: 'fight', 'verify_only')",
+            }, null);
+            return;
+        }
+        if ((resetFlags & ForbiddenHiddenFlagBit) != 0)
+        {
+            SendDone(output, new JsonObject
+            {
+                ["ok"] = false,
+                ["status"] = "fork_refused",
+                ["detail"] = "shadow-serve strictly refuses hidden reset flag bit 10",
+            }, null);
+            return;
+        }
 
         enc.Options = EncoderOptions.FromResetFlags(resetFlags, 0, -1);
 
@@ -210,10 +231,8 @@ public static class ShadowServe
             expectedKind,
             expectedNActions,
             resampleSeed,
-            resampleMacro,
             forcedAction,
             mode,
-            horizonFloors,
             maxSteps,
             allowHashMismatch,
             verbose);
@@ -274,7 +293,7 @@ public static class ShadowServe
             }
         }
 
-        bool ok = status is "won" or "wiped" or "run_won" or "horizon" or "truncated" or "verified" or "cancelled";
+        bool ok = status is "won" or "wiped" or "run_won" or "truncated" or "verified" or "cancelled";
         JsonObject summary = new JsonObject
         {
             ["ok"] = ok,
@@ -310,10 +329,8 @@ public static class ShadowServe
         private readonly int _expectedKind;
         private readonly int _expectedNActions;
         private readonly ulong _resampleSeed;
-        private readonly bool _resampleMacro;
         private readonly int _forcedAction;
         private readonly string _mode;
-        private readonly int _horizonFloors;
         private readonly int _maxSteps;
         private readonly bool _allowHashMismatch;
         private readonly bool _verbose;
@@ -325,8 +342,6 @@ public static class ShadowServe
         private long _lastAuto;
         private CombatRoom? _forkRoom;
         private int _roundAtStart;
-        private int _floorAtStart;
-        private int _actAtStart;
 
         public string Status { get; private set; } = "";
         public string Detail { get; private set; } = "";
@@ -355,10 +370,8 @@ public static class ShadowServe
             int expectedKind,
             int expectedNActions,
             ulong resampleSeed,
-            bool resampleMacro,
             int forcedAction,
             string mode,
-            int horizonFloors,
             int maxSteps,
             bool allowHashMismatch,
             bool verbose)
@@ -372,10 +385,8 @@ public static class ShadowServe
             _expectedKind = expectedKind;
             _expectedNActions = expectedNActions;
             _resampleSeed = resampleSeed;
-            _resampleMacro = resampleMacro;
             _forcedAction = forcedAction;
             _mode = mode;
-            _horizonFloors = horizonFloors;
             _maxSteps = maxSteps;
             _allowHashMismatch = allowHashMismatch;
             _verbose = verbose;
@@ -460,23 +471,22 @@ public static class ShadowServe
                     throw new PolicyStopException("verified");
                 }
 
-                bool inFight = ctx.Run.CurrentRoom is CombatRoom cr && ctx.CombatManager.IsInProgress;
-                if (!inFight && (decision.Kind == DecisionKind.Crystal || decision.Kind == DecisionKind.Reward))
+                if (_mode != "fight")
                 {
                     Status = "fork_refused";
-                    Detail = $"fair-play exclusion on non-combat {decision.Kind}";
-                    throw new PolicyStopException("fork_refused");
-                }
-                if (_mode == "fight" && !inFight)
-                {
-                    Status = "fork_refused";
-                    Detail = $"fight mode requested outside combat ({decision.Kind})";
+                    Detail = $"shadow-serve is combat-only; unsupported mode '{_mode}'";
                     throw new PolicyStopException("fork_refused");
                 }
 
-                // 100% Fair-Play MODE_RESAMPLE: canonical draw-pile re-shuffle + RNG re-seeding (+ macro state if macro)
-                bool doMacroResample = _resampleMacro || _mode == "macro";
-                Resampler.Rerandomise(ctx, _enc, _resampleSeed, PileOrder.Canonical, resampleMacroState: doMacroResample);
+                if (ctx.Run.CurrentRoom is not CombatRoom cr || !ctx.CombatManager.IsInProgress)
+                {
+                    Status = "fork_refused";
+                    Detail = $"shadow-serve is combat-only; refused non-combat decision ({decision.Kind})";
+                    throw new PolicyStopException("fork_refused");
+                }
+
+                // 100% Fair-Play MODE_RESAMPLE (combat-only): canonical draw-pile re-shuffle + RNG re-seeding.
+                Resampler.Rerandomise(ctx, _enc, _resampleSeed, PileOrder.Canonical, resampleMacroState: false);
                 _enc.EncodeDecision(decision, _episodeId, stepId, autoSteps);
                 if (!SearchExtension.SameFrame(_enc.Payload, beforeObs))
                 {
@@ -492,42 +502,26 @@ public static class ShadowServe
                     throw new PolicyStopException("bad_forced_action");
                 }
 
-                _forkRoom = ctx.Run.CurrentRoom as CombatRoom;
-                _roundAtStart = _forkRoom?.CombatState?.RoundNumber ?? 0;
-                _floorAtStart = ctx.Run.TotalFloor;
-                _actAtStart = ctx.Run.CurrentActIndex;
+                _forkRoom = cr;
+                _roundAtStart = cr.CombatState?.RoundNumber ?? 0;
                 _rolloutStartTs = Stopwatch.GetTimestamp();
                 RolloutSteps = 0;
                 return _forcedAction;
             }
 
-            // Phase C: rollout after forcedAction.
+            // Phase C: rollout after forcedAction (strictly scoped to the forked combat room).
             SnapshotPlayerMetrics(ctx);
 
-            if (_mode == "fight")
+            bool stillSameFight = ctx.Run.CurrentRoom is CombatRoom cr2
+                && ctx.CombatManager.IsInProgress
+                && ReferenceEquals(cr2, _forkRoom);
+            if (!stillSameFight)
             {
-                bool stillSameFight = ctx.Run.CurrentRoom is CombatRoom cr2
-                    && ctx.CombatManager.IsInProgress
-                    && ReferenceEquals(cr2, _forkRoom);
-                if (!stillSameFight)
-                {
-                    _enc.EncodeDecision(decision, _episodeId, stepId, autoSteps);
-                    TrailingObs = _enc.Payload.ToArray();
-                    Status = "won";
-                    FinishRolloutTiming();
-                    throw new PolicyStopException("fight_won");
-                }
-            }
-            else if (_mode == "macro")
-            {
-                if (ctx.Run.TotalFloor >= _floorAtStart + _horizonFloors || ctx.Run.CurrentActIndex > _actAtStart)
-                {
-                    _enc.EncodeDecision(decision, _episodeId, stepId, autoSteps);
-                    TrailingObs = _enc.Payload.ToArray();
-                    Status = "horizon";
-                    FinishRolloutTiming();
-                    throw new PolicyStopException("macro_horizon");
-                }
+                _enc.EncodeDecision(decision, _episodeId, stepId, autoSteps);
+                TrailingObs = _enc.Payload.ToArray();
+                Status = "won";
+                FinishRolloutTiming();
+                throw new PolicyStopException("fight_won");
             }
 
             if (RolloutSteps >= _maxSteps)
@@ -594,7 +588,7 @@ public static class ShadowServe
 
     /// <summary>
     /// Built-in self-test verifying SavedRun restore + room action replay + bit-exact ContentHash match +
-    /// fair MODE_RESAMPLE invariant across a real STS2 run (Combat + Post-Combat + Macro).
+    /// combat-only fair-play enforcement (refusing non-combat fight/macro modes and reserved hidden flag bit 10).
     /// </summary>
     public static int SelfTest(HostSession session, Args a)
     {
@@ -701,6 +695,8 @@ public static class ShadowServe
         session.RunEpisode(liveSpec, livePolicy, liveOpt, obs);
 
         int passed = 0;
+        int refusalPassed = 0;
+        int refusalTotal = 0;
         foreach (var s in samples)
         {
             ObsEncoder shadowEnc = ObsRuntime.NewEncoder(loaded);
@@ -709,16 +705,69 @@ public static class ShadowServe
             using MemoryStream dummyOut = new MemoryStream();
             ShadowRolloutDriver verifyDriver = new ShadowRolloutDriver(
                 shadowEnc, dummyIn, dummyOut, 99, s.actions, s.obsHash, s.kind, s.nActions,
-                resampleSeed: 1234567UL, resampleMacro: false, forcedAction: 0, mode: "verify_only",
-                horizonFloors: 4, maxSteps: 10, allowHashMismatch: false, verbose: false);
+                resampleSeed: 1234567UL, forcedAction: 0, mode: "verify_only",
+                maxSteps: 10, allowHashMismatch: false, verbose: false);
             EpisodeSpec ss = new EpisodeSpec { Characters = Array.Empty<string>(), SavedRunJson = s.saveJson };
             EpisodeOptions so = new EpisodeOptions { AutoSingle = true, AutoGold = true, AllowAbandon = false, MaxPolicyDecisions = s.actions.Length + 8 };
             session.RunEpisode(ss, verifyDriver, so, verifyDriver);
             bool ok = verifyDriver.Status == "verified" && verifyDriver.HashMatch;
             Console.Error.WriteLine($"[shadow-selftest] {s.label}: status={verifyDriver.Status} hash_match={verifyDriver.HashMatch} replay={s.actions.Length} restore={verifyDriver.RestoreMs:0.1}ms detail={verifyDriver.Detail}");
             if (ok) passed++;
+
+            // Verify combat-only fair-play gates:
+            // (1) "macro" mode MUST be refused via ExecuteShadowRun wire gate.
+            refusalTotal++;
+            using MemoryStream macroIn = new MemoryStream();
+            using MemoryStream macroOut = new MemoryStream();
+            JsonObject macroReq = new JsonObject
+            {
+                ["mode"] = "macro",
+                ["forced_action"] = 0,
+                ["expected_obs_hash"] = s.obsHash.ToString(),
+                ["expected_kind"] = s.kind,
+                ["expected_n_actions"] = s.nActions,
+            };
+            ExecuteShadowRun(session, shadowEnc, macroIn, macroOut, macroReq, s.saveJson, 100, false);
+            if (Encoding.UTF8.GetString(macroOut.ToArray()).Contains("\"fork_refused\"", StringComparison.Ordinal))
+            {
+                refusalPassed++;
+            }
+
+            // (2) Reserved hidden flag bit 10 MUST be refused via ExecuteShadowRun wire gate.
+            refusalTotal++;
+            using MemoryStream hidIn = new MemoryStream();
+            using MemoryStream hidOut = new MemoryStream();
+            JsonObject hidReq = new JsonObject
+            {
+                ["mode"] = "fight",
+                ["reset_flags"] = 795 | ForbiddenHiddenFlagBit,
+                ["forced_action"] = 0,
+            };
+            ExecuteShadowRun(session, shadowEnc, hidIn, hidOut, hidReq, s.saveJson, 101, false);
+            if (Encoding.UTF8.GetString(hidOut.ToArray()).Contains("\"fork_refused\"", StringComparison.Ordinal))
+            {
+                refusalPassed++;
+            }
+
+            // (3) Non-combat snapshot with mode="fight" MUST be refused at decision time.
+            if (s.label.StartsWith("post_combat_", StringComparison.Ordinal))
+            {
+                refusalTotal++;
+                using MemoryStream ncIn = new MemoryStream();
+                using MemoryStream ncOut = new MemoryStream();
+                ShadowRolloutDriver ncDriver = new ShadowRolloutDriver(
+                    shadowEnc, ncIn, ncOut, 102, s.actions, s.obsHash, s.kind, s.nActions,
+                    resampleSeed: 1234567UL, forcedAction: 0, mode: "fight",
+                    maxSteps: 10, allowHashMismatch: false, verbose: false);
+                session.RunEpisode(ss, ncDriver, so, ncDriver);
+                Console.Error.WriteLine($"[shadow-selftest] {s.label} non-combat fight gate: status={ncDriver.Status} detail={ncDriver.Detail}");
+                if (ncDriver.Status == "fork_refused")
+                {
+                    refusalPassed++;
+                }
+            }
         }
-        bool allOk = samples.Count >= 2 && passed == samples.Count;
+        bool allOk = samples.Count >= 2 && passed == samples.Count && refusalTotal >= 4 && refusalPassed == refusalTotal;
         string? dumpPath = a.Get("dump-samples");
         if (!string.IsNullOrEmpty(dumpPath))
         {
@@ -741,7 +790,7 @@ public static class ShadowServe
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(dumpPath))!);
             File.WriteAllText(dumpPath, arr.ToJsonString());
         }
-        HostJson.Emit(new { kind = "shadow-selftest", ok = allOk, samples = samples.Count, passed }, a.Get("out"));
+        HostJson.Emit(new { kind = "shadow-selftest", ok = allOk, samples = samples.Count, passed, refusal_passed = refusalPassed, refusal_total = refusalTotal }, a.Get("out"));
         return allOk ? 0 : 4;
     }
 
