@@ -15,14 +15,17 @@ step-0 parity on migrated checkpoints (4M without Mechs and 19M with RelicMech/C
    Exact invariance to pure candidate relabeling (``cand 0 <-> cand 1``) and intra-candidate row shuffling.
 3. **``STRUCT_REF`` Table 20 Encoder** (``STRUCTURED_OBS_CONTRACT.md``):
    Encodes ``Ent.STRUCT_REF`` kid rows (``OptionRewardCardType``, ``OptionCharacter``, ``RelicCharacter``,
-   ``PowerCard``, ``RelicStoredCard``) using existing vocab/static/enchantment embeddings + role/upgrade/count
-   features, pooling via zero-init projections onto the owning entity (``OPTION`` / ``RELIC`` token, or
-   ``POWER`` kid BEFORE ``phi_kid`` pools the power onto its creature!) and onto the sample's ``GLOBAL`` token.
+   ``PowerCard``, ``RelicStoredCard``, plus Calc4 ``EventLoseRelic`` and ``EventGainRelic``) using existing
+   vocab/static/enchantment embeddings + role/upgrade/count features, pooling via zero-init projections onto
+   the owning entity (``OPTION`` / ``RELIC`` token, or ``POWER`` kid BEFORE ``phi_kid`` pools the power onto
+   its creature!) and onto the sample's ``GLOBAL`` token.
 
 All operations use static padded tensor shapes (NO Python loops, NO ``.item()``, NO dynamic ``torch.unique``)
 so forward/backward work identically under eager CPU/CUDA, ``torch.compile``, and CUDA graphs.
 """
 from __future__ import annotations
+
+from typing import Any, Mapping
 
 import torch
 import torch.nn.functional as F
@@ -32,7 +35,8 @@ from .schema import ForecastCol, StructRefCol, StructRefRole
 from .tokenize import SYMLOG_CLIP, Ent, TokenLayout
 
 STRUCTURED_OBS_INIT_SEED = 0x5354524F  # "STRO"
-N_SR_ROLES = 8  # 0 pad, 1..5 StructRefRole, 6..7 slack
+N_SR_ROLES = 8  # 0 pad, 1..5 base StructRefRole, 6..7 Calc4 EventLoseRelic/EventGainRelic
+SR_ROLE_EMB_KEY = "structured_obs.sr_role_emb.weight"
 N_SR_CARD_TYPES = 32  # enum:CardType vocab ids (9 in v0.114.0, 8 in synthetic)
 N_FC_ORD_BUCKETS = 33  # 0 = missing (-1), 1..32 = ordinal 0..31
 D_ORD_EMB = 16
@@ -73,8 +77,11 @@ class StructuredObsModule(nn.Module):
         # --- Vocab / static layout offsets (non-persistent integer attributes) ---
         self._char_off, self._char_rows = layout.regions["character"]
         self._card_off, self._card_rows = layout.regions["card"]
+        self._relic_off, self._relic_rows = layout.regions["relic"]
         self._ench_off, self._ench_rows = layout.regions["enchantment"]
         self._card_st_off, self._card_st_rows, self._card_levels = layout.static["card"]
+        self._relic_st_off, self._relic_st_rows, self._relic_levels = layout.static["relic"]
+        assert self._relic_levels == 1, f"unexpected relic static levels: {self._relic_levels}"
         self._it_off, self._it_rows = layout.regions["enum:IntentType"]
 
         # --- Raw slot indices for Ent.STRUCT_REF ---
@@ -201,17 +208,21 @@ class StructuredObsModule(nn.Module):
         is_ct = is_sr & (role == int(StructRefRole.OPTION_CARD_TYPE))
         is_ch = is_sr & ((role == int(StructRefRole.OPTION_CHARACTER)) | (role == int(StructRefRole.RELIC_CHARACTER)))
         is_cd = is_sr & ((role == int(StructRefRole.POWER_CARD)) | (role == int(StructRefRole.RELIC_STORED_CARD)))
+        is_rl = is_sr & ((role == int(StructRefRole.EVENT_LOSE_RELIC)) | (role == int(StructRefRole.EVENT_GAIN_RELIC)))
 
         e_ct = self.sr_card_type_emb(torch.where(is_ct, vid.clamp(0, N_SR_CARD_TYPES - 1), 0)).to(dtype)
         ch_ok = is_ch & (vid > 0) & (vid < self._char_rows)
         cd_ok = is_cd & (vid > 0) & (vid < self._card_rows)
-        idx_tbl = torch.where(ch_ok, self._char_off + vid, self._card_off + vid)
-        e_tbl = _take_tbl_or_zero_row(ids_table, idx_tbl, ch_ok | cd_ok, is_sr & ~is_ct)
+        rl_ok = is_rl & (vid > 0) & (vid < self._relic_rows)
+        idx_tbl = torch.where(ch_ok, self._char_off + vid, torch.where(rl_ok, self._relic_off + vid, self._card_off + vid))
+        e_tbl = _take_tbl_or_zero_row(ids_table, idx_tbl, ch_ok | cd_ok | rl_ok, is_sr & ~is_ct)
         e_ref = torch.where(is_ct.unsqueeze(-1), e_ct, e_tbl)
 
         up_cl = up.clamp(0, self._card_levels - 1)
-        st_ok = is_cd & (vid > 0) & (vid < self._card_st_rows)
-        e_static = _take_tbl_or_zero_row(ids_table, self._card_st_off + vid * self._card_levels + up_cl, st_ok, is_sr)
+        st_cd_ok = is_cd & (vid > 0) & (vid < self._card_st_rows)
+        st_rl_ok = is_rl & (vid > 0) & (vid < self._relic_st_rows)
+        idx_st = torch.where(st_rl_ok, self._relic_st_off + vid, self._card_st_off + vid * self._card_levels + up_cl)
+        e_static = _take_tbl_or_zero_row(ids_table, idx_st, st_cd_ok | st_rl_ok, is_sr)
 
         en_ok = is_cd & (ench > 0) & (ench < self._ench_rows)
         e_ench = _take_tbl_or_zero_row(ids_table, self._ench_off + ench, en_ok, is_sr)
@@ -481,3 +492,47 @@ class StructuredObsModule(nn.Module):
             return P
         P_tok = self.apply_aoe_var_binding_tok(P[:BT], var_h, var_src, var_tgt, BT, N)
         return torch.cat([P_tok, P[BT:]], dim=0)
+
+
+def pad_sr_role_emb_state_dict(
+    state: Mapping[str, Tensor], target_rows: int = N_SR_ROLES
+) -> dict[str, Tensor]:
+    """Ensure ``structured_obs.sr_role_emb.weight`` has at least ``target_rows`` rows.
+
+    Existing ``1130all`` checkpoints already allocate ``N_SR_ROLES = 8`` rows (0 pad, 1..5 base,
+    6..7 Calc4) and pass through bit-for-bit unchanged. If a legacy checkpoint had fewer rows
+    (e.g. 6 -> 8), new trailing rows are zero-initialized so Step-0 forward diff on all Calc3
+    (``16775963``) frames is exact ``0.0`` (``torch.equal``).
+    """
+    out = {k: v.detach().clone() for k, v in state.items()}
+    w = out.get(SR_ROLE_EMB_KEY)
+    if w is not None and w.ndim == 2 and w.shape[0] < target_rows:
+        padded = torch.zeros((target_rows, w.shape[1]), dtype=w.dtype, device=w.device)
+        padded[: w.shape[0]].copy_(w)
+        out[SR_ROLE_EMB_KEY] = padded
+    return out
+
+
+def pad_sr_role_emb_optimizer(
+    saved: dict[str, Any], net: nn.Module, optimizer: torch.optim.Optimizer, target_rows: int = N_SR_ROLES
+) -> dict[str, Any]:
+    """Zero-pad AdamW moment rows for ``structured_obs.sr_role_emb.weight`` if expanding from < ``target_rows``."""
+    names = {id(p): name for name, p in net.named_parameters()}
+    sr_param_ids: set[int] = set()
+    current = optimizer.state_dict()
+    for cur_grp, live_grp in zip(current["param_groups"], optimizer.param_groups):
+        for pid, param in zip(cur_grp["params"], live_grp["params"]):
+            if names.get(id(param)) == SR_ROLE_EMB_KEY:
+                sr_param_ids.add(int(pid))
+    out_state: dict[int, dict[str, Tensor]] = {}
+    for pid, entry in saved["state"].items():
+        new_entry: dict[str, Tensor] = {}
+        for k, v in entry.items():
+            t = v.detach().clone()
+            if int(pid) in sr_param_ids and k != "step" and t.ndim == 2 and t.shape[0] < target_rows:
+                padded = torch.zeros((target_rows, t.shape[1]), dtype=t.dtype, device=t.device)
+                padded[: t.shape[0]].copy_(t)
+                t = padded
+            new_entry[k] = t
+        out_state[pid] = new_entry
+    return {"state": out_state, "param_groups": [dict(g) for g in saved["param_groups"]]}

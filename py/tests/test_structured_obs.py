@@ -118,7 +118,7 @@ def test_schema_constants_and_reset_flags() -> None:
     assert STRUCT_REF_TABLE == 20
     assert STRUCT_REF_N_COLS == len(StructRefCol) == 7
     assert STRUCT_REF_MAX_ROWS == 128
-    assert [int(r) for r in StructRefRole] == [1, 2, 3, 4, 5]
+    assert [int(r) for r in StructRefRole] == [1, 2, 3, 4, 5, 6, 7]
 
     base = int(ResetFlag.AUTO_SINGLE | ResetFlag.UPGRADE_PREVIEWS | ResetFlag.TARGET_PREVIEWS)
     assert reset_flags_for(False, base) == base
@@ -468,14 +468,19 @@ def test_feature_c_all_five_struct_ref_roles(vocab: Vocab, catalog: Catalog) -> 
     f_ev_empty = parse_frame(event_frame(np.zeros((0, 7), np.int64)))
     f_ev_a = parse_frame(event_frame(sr_pot_a))
     f_ev_b = parse_frame(event_frame(sr_pot_b))
-    with torch.inference_mode():
-        o_old = old_net(tok_old.collate([tok_old.encode(f_ev_none)]))
-        o_empty = new_net(tok_new.collate([tok_new.encode(f_ev_empty)]))
-        o_a = new_net(tok_new.collate([tok_new.encode(f_ev_a)]))
-        o_b = new_net(tok_new.collate([tok_new.encode(f_ev_b)]))
-    _assert_bit_exact(o_old, o_empty)
-    _assert_bit_exact(o_old, o_a)
-    _assert_bit_exact(o_old, o_b)
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with torch.inference_mode():
+            o_old = old_net(tok_old.collate([tok_old.encode(f_ev_none)]))
+            o_empty = new_net(tok_new.collate([tok_new.encode(f_ev_empty)]))
+            o_a = new_net(tok_new.collate([tok_new.encode(f_ev_a)]))
+            o_b = new_net(tok_new.collate([tok_new.encode(f_ev_b)]))
+        _assert_bit_exact(o_old, o_empty)
+        _assert_bit_exact(o_old, o_a)
+        _assert_bit_exact(o_old, o_b)
+    finally:
+        torch.set_num_threads(prev_threads)
 
     # Activate zero-init projections and test EVERY role!
     _activate_zero_init(new_net)

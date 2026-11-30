@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import os
 from struct import Struct
 from typing import Sequence
 
@@ -11,8 +12,8 @@ import numpy as np
 from .proto import Frame
 from .removal import RemovalRule, is_removal_prompt
 from .rules import RULES_MODES
-from .schema import (ActionCol, CardSelectSub, G, ItemZone, Kind, OptionCol, OptionFlag, OptionKind, PotionCol,
-                     RelicCol, SeatCol, Table, Verb)
+from .schema import (ActionCol, CardCol, CardSelectSub, G, ItemZone, Kind, OptionCol, OptionFlag, OptionKind,
+                     PotionCol, RelicCol, SeatCol, Table, Verb, Zone)
 from .tokenize import CYCLE_BAN_SLOTS, Sample
 from .vocab import Vocab
 
@@ -34,6 +35,39 @@ REWARD_RELIC_BEFORE_CARD_NAMES: tuple[str, ...] = (
 )
 _REWARD_CARD_TYPE_NAMES: tuple[str, ...] = ("Card", "SpecialCard")
 _REWARD_RELIC_TYPE_NAME: str = "Relic"
+# Relics whose gold-gain hooks trigger on Gold rewards (must be claimed before claiming Gold):
+#   BOWLER_HAT:   "Gain 25% more Gold."
+#   DRAGON_FRUIT: "Whenever you gain Gold, gain 1 Max HP."
+REWARD_RELIC_BEFORE_GOLD_NAMES: tuple[str, ...] = ("BOWLER_HAT", "DRAGON_FRUIT")
+_REWARD_GOLD_TYPE_NAME: str = "Gold"
+_GOLD_BLOCKING_RELIC_NAME: str = "ECTOPLASM"
+# Strictly beneficial multi-select DECK_ENCHANT enchantments (GnarledHammer -> SHARP 3, Kifuda -> ADROIT 3):
+# confirming early with SEL_COUNT < SEL_MAX strictly throws away free permanent enchantments.
+_BENEFICIAL_DECK_ENCHANT_NAMES: tuple[str, ...] = ("SHARP", "ADROIT")
+
+
+def reward_relic_before_gold_ids(vocab: Vocab | None) -> tuple[frozenset[int], int, int]:
+    """Return ``(gold_relic_ids, gold_reward_key_id, ectoplasm_relic_id)`` from ``vocab``."""
+    if vocab is None:
+        return frozenset(), -1, -1
+    gold_relics: frozenset[int] = frozenset()
+    ecto_id = -1
+    if "relic" in vocab.categories:
+        ridx = vocab["relic"].index
+        gold_relics = frozenset(ridx[n] for n in REWARD_RELIC_BEFORE_GOLD_NAMES if n in ridx)
+        ecto_id = ridx.get(_GOLD_BLOCKING_RELIC_NAME, -1)
+    gold_key = -1
+    if "enum:RewardType" in vocab.categories:
+        gold_key = vocab["enum:RewardType"].index.get(_REWARD_GOLD_TYPE_NAME, -1)
+    return gold_relics, gold_key, ecto_id
+
+
+def beneficial_deck_enchant_ids(vocab: Vocab | None) -> frozenset[int]:
+    """Return enchantment vocab ids where early confirm with SEL_COUNT < SEL_MAX is strictly dominated."""
+    if vocab is None or "enchantment" not in vocab.categories:
+        return frozenset()
+    eidx = vocab["enchantment"].index
+    return frozenset(eidx[n] for n in _BENEFICIAL_DECK_ENCHANT_NAMES if n in eidx)
 
 
 def reward_relic_before_card_ids(vocab: Vocab | None) -> tuple[frozenset[int], frozenset[int], int]:
@@ -59,16 +93,21 @@ def reward_relic_before_card_rows(
     card_reward_keys: frozenset[int],
     relic_reward_key: int = -1,
     excluded: Sequence[int] = (),
+    *,
+    gold_relic_ids: frozenset[int] = frozenset(),
+    gold_reward_key: int = -1,
+    ectoplasm_id: int = -1,
 ) -> list[int]:
-    """Legal ``Kind.REWARD`` card-reward action rows to mask while a target relic is unclaimed.
+    """Legal ``Kind.REWARD`` card-reward / gold-reward action rows to mask while a target relic is unclaimed.
 
     Returns ``[]`` unless ``frame`` is a ``Kind.REWARD`` screen with at least one legal (not in
     ``excluded``) ``CHOOSE_OPTION`` action claiming an unclaimed ``REWARD_ITEM`` relic in
-    ``target_relic_ids`` (``ItemZone.OFFER``, neither locked nor chosen) AND masking all remaining
-    legal card-reward actions (``RewardType.Card`` / ``RewardType.SpecialCard``) leaves at least
-    one legal action unmasked.
+    ``target_relic_ids`` (masking ``Card``/``SpecialCard``) or in ``gold_relic_ids`` (masking
+    ``Gold``, unless player owns ``ECTOPLASM``) AND masking leaves at least one legal action unmasked.
     """
-    if not target_relic_ids or not card_reward_keys:
+    can_card = bool(target_relic_ids and card_reward_keys)
+    can_gold = bool(gold_relic_ids and gold_reward_key >= 0)
+    if not can_card and not can_gold:
         return []
     if int(frame.gvals[G.KIND]) != int(Kind.REWARD):
         return []
@@ -93,10 +132,25 @@ def reward_relic_before_card_rows(
     t_relics = int(Table.RELICS)
     v_choose = int(Verb.CHOOSE_OPTION)
     z_offer = int(ItemZone.OFFER)
+    z_owned = int(ItemZone.OWNED)
+    seat_idx = int(frame.gvals[int(G.ACTING_SEAT)])
     blocked_flags = int(OptionFlag.LOCKED | OptionFlag.WAS_CHOSEN)
 
-    has_target_relic = False
+    has_ectoplasm = False
+    if can_gold and ectoplasm_id > 0:
+        for ri in range(n_relics):
+            if (
+                int(relics[ri, RelicCol.ZONE]) == z_owned
+                and int(relics[ri, RelicCol.SEAT]) == seat_idx
+                and int(relics[ri, RelicCol.RELIC_ID]) == ectoplasm_id
+            ):
+                has_ectoplasm = True
+                break
+
+    has_target_card_relic = False
+    has_target_gold_relic = False
     card_rows: list[int] = []
+    gold_rows: list[int] = []
     for a in range(n_act):
         if a in excluded_set:
             continue
@@ -110,35 +164,50 @@ def reward_relic_before_card_rows(
         if int(opts[oi, OptionCol.FLAGS]) & blocked_flags:
             continue
         key = int(opts[oi, OptionCol.KEY_ID])
-        if key in card_reward_keys:
+        if can_card and key in card_reward_keys:
             card_rows.append(a)
+        elif can_gold and not has_ectoplasm and key == gold_reward_key:
+            gold_rows.append(a)
         elif (relic_reward_key < 0 or key == relic_reward_key) and int(opts[oi, OptionCol.REF_TABLE]) == t_relics:
             ri = int(opts[oi, OptionCol.REF_ROW])
-            if (
-                0 <= ri < n_relics
-                and int(relics[ri, RelicCol.ZONE]) == z_offer
-                and int(relics[ri, RelicCol.RELIC_ID]) in target_relic_ids
-            ):
-                has_target_relic = True
+            if 0 <= ri < n_relics and int(relics[ri, RelicCol.ZONE]) == z_offer:
+                rid = int(relics[ri, RelicCol.RELIC_ID])
+                if can_card and rid in target_relic_ids:
+                    has_target_card_relic = True
+                if can_gold and not has_ectoplasm and rid in gold_relic_ids:
+                    has_target_gold_relic = True
 
-    if not has_target_relic or not card_rows or len(card_rows) >= remaining_before:
+    out: list[int] = []
+    if has_target_card_relic and card_rows:
+        out.extend(card_rows)
+    if has_target_gold_relic and gold_rows:
+        out.extend(gold_rows)
+    if not out or len(out) >= remaining_before:
         return []
-    return card_rows
+    return out
 
 
 _POTION_GAIN_ALWAYS_KINDS = frozenset((int(Kind.COMBAT), int(Kind.EVENT)))
 _POTION_GAIN_IF_OFFER_KINDS = frozenset((int(Kind.REWARD), int(Kind.SHOP)))
-# Relics that can legitimately reward discarding a potion even outside potion-offer screens:
-#   BELT_BUCKLE:    "+Dexterity while you have no Potions"
-#   DELICATE_FROND: "At the start of each combat, fill all empty potion slots with random Potions"
-#   PETRIFIED_TOAD: "At the start of each combat, procure a Potion-Shaped Rock"
-#   TINY_MAILBOX:   "Whenever you Rest, procure 2 random Potions" (exempt at REST)
-_POTION_DISCARD_EXEMPT_ALL = ("BELT_BUCKLE", "DELICATE_FROND", "PETRIFIED_TOAD")
-_POTION_DISCARD_EXEMPT_REST = ("TINY_MAILBOX",)
+# Relics that can legitimately reward discarding a potion outside potion-offer screens (verified vs v0.114.0 C#):
+#   BELT_BUCKLE:    "+Dexterity while you have no Potions" — strictly dominated to discard outside COMBAT
+#                   since discarding mid-combat immediately grants Dexterity (BeltBuckle.cs:47-89).
+#   DELICATE_FROND: "At the start of each combat, fill all empty potion slots with random Potions" —
+#                   valid outside COMBAT (swapping weak potion for a fresh random one next fight), never in COMBAT.
+#   PETRIFIED_TOAD: "At the start of each combat, procure a Potion-Shaped Rock" (1 rock only, PetrifiedToad.cs:16-20) —
+#                   only valid outside COMBAT when belt is FULL (owned >= slots); zero value when owned < slots.
+#   TINY_MAILBOX:   REMOVED from REST exemption — TinyMailbox.cs:14-24 opens a post-Heal Kind.REWARD screen
+#                   with the 2 potions offered (where Kind.REWARD offer check already allows discarding if full);
+#                   discarding before Rest/Smith/Leave is 100% strictly dominated!
+_POTION_DISCARD_EXEMPT_COMBAT = ("BELT_BUCKLE",)
+_POTION_DISCARD_EXEMPT_NON_COMBAT = ("DELICATE_FROND",)
+_POTION_DISCARD_EXEMPT_NON_COMBAT_FULL = ("PETRIFIED_TOAD",)
+_POTION_DISCARD_EXEMPT_ALL = ()
+_POTION_DISCARD_EXEMPT_REST = ()
 
 
 def potion_discard_exempt_relic_ids(vocab: Vocab | None) -> tuple[frozenset[int], frozenset[int]]:
-    """Return ``(always_exempt_relic_ids, rest_exempt_relic_ids)`` from ``vocab``."""
+    """Legacy 2-tuple helper retained for API compatibility; prefer ``potion_discard_exempt_relic_groups``."""
     if vocab is None or "relic" not in vocab.categories:
         return frozenset(), frozenset()
     idx = vocab["relic"].index
@@ -147,32 +216,109 @@ def potion_discard_exempt_relic_ids(vocab: Vocab | None) -> tuple[frozenset[int]
     return always, rest
 
 
-def is_dominated_potion_discard(
+def potion_discard_exempt_relic_groups(
+    vocab: Vocab | None,
+) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
+    """Return ``(combat_exempt_ids, non_combat_exempt_ids, non_combat_full_exempt_ids)`` from ``vocab``."""
+    if vocab is None or "relic" not in vocab.categories:
+        return frozenset(), frozenset(), frozenset()
+    idx = vocab["relic"].index
+    combat = frozenset(idx[n] for n in _POTION_DISCARD_EXEMPT_COMBAT if n in idx)
+    non_combat = frozenset(idx[n] for n in _POTION_DISCARD_EXEMPT_NON_COMBAT if n in idx)
+    non_combat_full = frozenset(idx[n] for n in _POTION_DISCARD_EXEMPT_NON_COMBAT_FULL if n in idx)
+    return combat, non_combat, non_combat_full
+
+
+def _env_disabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def entropic_brew_potion_id(vocab: Vocab | None) -> int:
+    """Return ``vocab['potion']['ENTROPIC_BREW']`` if present, else ``-1``."""
+    if vocab is None or "potion" not in vocab.categories:
+        return -1
+    return int(vocab["potion"].index.get("ENTROPIC_BREW", -1))
+
+
+def _owned_seat_relic_ids(frame: Frame, seat_idx: int) -> set[int]:
+    relics = frame.table(Table.RELICS)
+    if len(relics) == 0:
+        return set()
+    z_owned = int(ItemZone.OWNED)
+    return {
+        int(relics[r, int(RelicCol.RELIC_ID)])
+        for r in range(len(relics))
+        if int(relics[r, int(RelicCol.ZONE)]) == z_owned and int(relics[r, int(RelicCol.SEAT)]) == seat_idx
+    }
+
+
+def _drinkable_entropic_potion_rows(frame: Frame, entropic_brew_id: int) -> set[int]:
+    if entropic_brew_id <= 0 or _env_disabled("SPIRE_DISABLE_ENTROPIC_BREW_FIX"):
+        return set()
+    pots = frame.table(Table.POTIONS)
+    acts = frame.actions
+    if len(pots) == 0 or len(acts) == 0:
+        return set()
+    verbs = acts[:, int(ActionCol.VERB)]
+    src_t = acts[:, int(ActionCol.SRC_TABLE)]
+    src_r = acts[:, int(ActionCol.SRC_ROW)]
+    use_pot_rows = src_r[
+        (verbs == int(Verb.USE_POTION))
+        & (src_t == int(Table.POTIONS))
+        & (src_r >= 0)
+        & (src_r < len(pots))
+    ]
+    return {
+        int(r) for r in use_pot_rows if int(pots[int(r), int(PotionCol.POTION_ID)]) == entropic_brew_id
+    }
+
+
+def dominated_potion_discard_rows(
     frame: Frame,
     exempt_always: frozenset[int] = frozenset(),
     exempt_rest: frozenset[int] = frozenset(),
-) -> bool:
-    """True iff ``Verb.DISCARD_POTION`` is strictly dominated on ``frame``.
+    entropic_brew_id: int = -1,
+    *,
+    exempt_combat: frozenset[int] = frozenset(),
+    exempt_non_combat: frozenset[int] = frozenset(),
+    exempt_non_combat_full: frozenset[int] = frozenset(),
+) -> list[int]:
+    """Return legal ``Verb.DISCARD_POTION`` action rows that are strictly dominated on ``frame``.
 
-    Note: throwing FOUL_POTION at the Merchant for Gold uses ``Verb.USE_POTION``, never
-    ``Verb.DISCARD_POTION``. Relics that genuinely reward empty potion slots or trigger
-    potion grants on Rest/Combat start (BELT_BUCKLE, DELICATE_FROND, PETRIFIED_TOAD,
-    TINY_MAILBOX at REST) are explicitly exempted when their vocab ids are supplied.
+    When a single drinkable ``ENTROPIC_BREW`` is the sole reason potion discarding is exempted,
+    only discarding that lone ``ENTROPIC_BREW`` itself is returned as dominated, leaving discards
+    of other potions legal so the player can clear a slot before drinking ``ENTROPIC_BREW``.
     """
+    acts = frame.actions
+    if len(acts) == 0:
+        return []
+    disc_action_rows = [int(row) for row in np.flatnonzero(acts[:, ActionCol.VERB] == Verb.DISCARD_POTION)]
+    if not disc_action_rows or len(disc_action_rows) >= frame.n_actions:
+        return []
+
     g = frame.gvals
     kind = int(g[int(G.KIND)])
     seat_idx = int(g[int(G.ACTING_SEAT)])
     seats = frame.table(Table.SEATS)
     if len(seats) == 0:
-        return False
-    if exempt_always or (exempt_rest and kind == int(Kind.REST)):
-        relics = frame.table(Table.RELICS)
-        if len(relics) > 0:
-            for r in range(len(relics)):
-                if int(relics[r, int(RelicCol.ZONE)]) == int(ItemZone.OWNED) and int(relics[r, int(RelicCol.SEAT)]) == seat_idx:
-                    rid = int(relics[r, int(RelicCol.RELIC_ID)])
-                    if rid in exempt_always or (kind == int(Kind.REST) and rid in exempt_rest):
-                        return False
+        return []
+
+    in_combat = kind == int(Kind.COMBAT)
+    owned_relics = (
+        _owned_seat_relic_ids(frame, seat_idx)
+        if (exempt_always or exempt_rest or exempt_combat or exempt_non_combat or exempt_non_combat_full)
+        else set()
+    )
+    if owned_relics:
+        if owned_relics & exempt_always:
+            return []
+        if kind == int(Kind.REST) and (owned_relics & exempt_rest):
+            return []
+        if in_combat and (owned_relics & exempt_combat):
+            return []
+        if not in_combat and (owned_relics & exempt_non_combat):
+            return []
+
     srow = seats[min(seat_idx, len(seats) - 1)]
     slots = int(srow[int(SeatCol.POTION_SLOTS)])
     pots = frame.table(Table.POTIONS)
@@ -183,18 +329,101 @@ def is_dominated_potion_discard(
         p_seats = pots[:, int(PotionCol.SEAT)]
         owned = int(((zones == int(ItemZone.OWNED)) & (p_seats == seat_idx)).sum())
         has_offer_potion = bool((zones == int(ItemZone.OFFER)).any())
-    if owned < slots:
+
+    if owned >= slots:
+        if not in_combat and (owned_relics & exempt_non_combat_full):
+            return []
+        if kind in _POTION_GAIN_ALWAYS_KINDS:
+            return []
+        if kind in _POTION_GAIN_IF_OFFER_KINDS:
+            if has_offer_potion:
+                return []
+            opts = frame.table(Table.OPTIONS)
+            if len(opts) > 0 and bool((opts[:, int(OptionCol.REF_TABLE)] == int(Table.POTIONS)).any()):
+                return []
+
+    # Otherwise discarding is dominated UNLESS a drinkable ENTROPIC_BREW can fill a freed slot.
+    entropic_rows = _drinkable_entropic_potion_rows(frame, entropic_brew_id)
+    if entropic_rows:
+        src_t = acts[:, int(ActionCol.SRC_TABLE)]
+        src_r = acts[:, int(ActionCol.SRC_ROW)]
+        other_disc = [
+            a for a in disc_action_rows
+            if not (int(src_t[a]) == int(Table.POTIONS) and int(src_r[a]) in entropic_rows)
+        ]
+        if len(entropic_rows) >= 2:
+            return []
+        if other_disc:
+            # Keep discarding other potions legal, but still mask discarding the lone ENTROPIC_BREW itself!
+            lone_ent_disc = [
+                a for a in disc_action_rows
+                if int(src_t[a]) == int(Table.POTIONS) and int(src_r[a]) in entropic_rows
+            ]
+            return lone_ent_disc if len(lone_ent_disc) < frame.n_actions else []
+
+    return disc_action_rows
+
+
+def is_dominated_potion_discard(
+    frame: Frame,
+    exempt_always: frozenset[int] = frozenset(),
+    exempt_rest: frozenset[int] = frozenset(),
+    entropic_brew_id: int = -1,
+    *,
+    exempt_combat: frozenset[int] = frozenset(),
+    exempt_non_combat: frozenset[int] = frozenset(),
+    exempt_non_combat_full: frozenset[int] = frozenset(),
+) -> bool:
+    """True iff EVERY legal ``Verb.DISCARD_POTION`` action on ``frame`` is strictly dominated.
+
+    Note: throwing FOUL_POTION at the Merchant for Gold uses ``Verb.USE_POTION``, never
+    ``Verb.DISCARD_POTION``.
+    """
+    acts = frame.actions
+    if len(acts) == 0:
         return True
-    if kind in _POTION_GAIN_ALWAYS_KINDS:
-        return False
-    if kind in _POTION_GAIN_IF_OFFER_KINDS:
-        if has_offer_potion:
+    disc_rows = [int(row) for row in np.flatnonzero(acts[:, ActionCol.VERB] == Verb.DISCARD_POTION)]
+    if not disc_rows:
+        # Preserve legacy boolean semantics when called directly on frames without DISCARD_POTION rows
+        g = frame.gvals
+        kind = int(g[int(G.KIND)])
+        seat_idx = int(g[int(G.ACTING_SEAT)])
+        seats = frame.table(Table.SEATS)
+        if len(seats) == 0:
             return False
-        opts = frame.table(Table.OPTIONS)
-        if len(opts) > 0 and bool((opts[:, int(OptionCol.REF_TABLE)] == int(Table.POTIONS)).any()):
+        in_combat = kind == int(Kind.COMBAT)
+        owned_relics = _owned_seat_relic_ids(frame, seat_idx)
+        if (owned_relics & exempt_always) or (kind == int(Kind.REST) and (owned_relics & exempt_rest)):
             return False
+        if (in_combat and (owned_relics & exempt_combat)) or (not in_combat and (owned_relics & exempt_non_combat)):
+            return False
+        srow = seats[min(seat_idx, len(seats) - 1)]
+        slots = int(srow[int(SeatCol.POTION_SLOTS)])
+        pots = frame.table(Table.POTIONS)
+        owned = int(((pots[:, int(PotionCol.ZONE)] == int(ItemZone.OWNED)) & (pots[:, int(PotionCol.SEAT)] == seat_idx)).sum()) if len(pots) > 0 else 0
+        if owned < slots:
+            return True
+        if not in_combat and (owned_relics & exempt_non_combat_full):
+            return False
+        if kind in _POTION_GAIN_ALWAYS_KINDS:
+            return False
+        if kind in _POTION_GAIN_IF_OFFER_KINDS:
+            if len(pots) > 0 and bool((pots[:, int(PotionCol.ZONE)] == int(ItemZone.OFFER)).any()):
+                return False
+            opts = frame.table(Table.OPTIONS)
+            if len(opts) > 0 and bool((opts[:, int(OptionCol.REF_TABLE)] == int(Table.POTIONS)).any()):
+                return False
         return True
-    return True
+    dom = dominated_potion_discard_rows(
+        frame,
+        exempt_always,
+        exempt_rest,
+        entropic_brew_id,
+        exempt_combat=exempt_combat,
+        exempt_non_combat=exempt_non_combat,
+        exempt_non_combat_full=exempt_non_combat_full,
+    )
+    return len(dom) == len(disc_rows)
 
 
 # EVENT joined the scope on 2026-11-15: Trial's DOUBLE_DOWN opens the abandon-run popup, the host offers only
@@ -270,7 +499,15 @@ class CycleBan:
         self.mask_dominated_potion_discard = mask_dominated_potion_discard
         self.mask_reward_relic_before_card = mask_reward_relic_before_card
         self._pot_exempt_always, self._pot_exempt_rest = potion_discard_exempt_relic_ids(vocab)
+        (
+            self._pot_exempt_combat,
+            self._pot_exempt_non_combat,
+            self._pot_exempt_non_combat_full,
+        ) = potion_discard_exempt_relic_groups(vocab)
+        self._entropic_brew_id = entropic_brew_potion_id(vocab)
         self._rew_target_relics, self._rew_card_keys, self._rew_relic_key = reward_relic_before_card_ids(vocab)
+        self._rew_gold_relics, self._rew_gold_key, self._ectoplasm_id = reward_relic_before_gold_ids(vocab)
+        self._beneficial_enchants = beneficial_deck_enchant_ids(vocab)
         self.clear()
 
     def clear(self) -> None:
@@ -279,6 +516,8 @@ class CycleBan:
         self.path: list[tuple[bytes, int]] = []
         self.positions: dict[bytes, int] = {}
         self.bans: dict[bytes, list[int]] = {}
+        self._seen_card_rewards: set[bytes] = set()
+        self._card_reward_openers: set[tuple[bytes, int]] = set()
         self.key: bytes | None = None
         self.active_bans: tuple[int, ...] = ()
         self.status = _CLEAR
@@ -299,6 +538,8 @@ class CycleBan:
         other.path = list(self.path)
         other.positions = dict(self.positions)
         other.bans = {key: list(banned) for key, banned in self.bans.items()}
+        other._seen_card_rewards = set(self._seen_card_rewards)
+        other._card_reward_openers = set(self._card_reward_openers)
         other.key = self.key
         other.active_bans = self.active_bans
         other.status = self.status
@@ -342,6 +583,20 @@ class CycleBan:
             return self.status
 
         self.key = key = state_key(sample)
+        # Multi-card-reward peek-reopen: first time observing a distinct
+        # CARD_REWARD screen after already seeing another pack is genuine epistemic progress (allowing
+        # Look A -> Skip -> Look B -> Skip -> return to A), while skipping B still bans B immediately
+        # and skipping A again with no newly seen pack re-bans A so exact loops stay strictly bounded.
+        if g[G.KIND] == Kind.CARD_REWARD and not _env_disabled("SPIRE_DISABLE_CYCLEBAN_REOPEN_FIX"):
+            if self.path:
+                self._card_reward_openers.add(self.path[-1])
+            if key not in self._seen_card_rewards:
+                self._seen_card_rewards.add(key)
+                if len(self._seen_card_rewards) >= 2:
+                    for pk, pact in self._card_reward_openers:
+                        pb = self.bans.get(pk)
+                        if pb is not None and pact in pb:
+                            pb.remove(pact)
         index = self.positions.get(key)
         capacity_hits = 0
         if index is not None:
@@ -449,31 +704,63 @@ class CycleBan:
             self.path.append((self.key, action))
         self.observed = None
 
-    @staticmethod
-    def _cancel_rows(frame: Frame) -> list[int]:
-        """CANCEL rows of an upgrade / enchant prompt that offers anything else (observe() excludes combat)."""
+    def _cancel_rows(self, frame: Frame) -> list[int]:
+        """CANCEL rows of an upgrade / enchant prompt (plus early CONFIRM on beneficial multi-select enchants)."""
         g = frame.gvals
         if g[G.KIND] != Kind.CARD_SELECT or g[G.KIND_SUB] not in COMMIT_SUBS:
             return []
-        rows = [int(row) for row in np.flatnonzero(frame.actions[:, ActionCol.VERB] == Verb.CANCEL)]
+        verbs = frame.actions[:, ActionCol.VERB]
+        rows = [int(row) for row in np.flatnonzero(verbs == Verb.CANCEL)]
         assert len(rows) <= 1, "a card prompt has one CANCEL"
+        # GnarledHammer (SHARP 3) / Kifuda (ADROIT 3): confirming early with SEL_COUNT < SEL_MAX
+        # throws away free permanent enchantments.
+        if (
+            g[G.KIND_SUB] == CardSelectSub.DECK_ENCHANT
+            and self._beneficial_enchants
+            and int(g[G.SEL_MAX]) > 1
+            and int(g[G.SEL_COUNT]) < int(g[G.SEL_MAX])
+        ):
+            is_beneficial = False
+            if len(g) > 60 and int(g[60]) in self._beneficial_enchants:
+                is_beneficial = True
+            else:
+                cards = frame.table(Table.CARDS)
+                if len(cards) > 0:
+                    prev_mask = cards[:, CardCol.ZONE] == int(Zone.PREVIEW)
+                    if bool(prev_mask.any()):
+                        for eid in cards[prev_mask, CardCol.ENCHANT_ID]:
+                            if int(eid) in self._beneficial_enchants:
+                                is_beneficial = True
+                                break
+            if is_beneficial:
+                confirm_rows = [int(row) for row in np.flatnonzero(verbs == Verb.CONFIRM_SELECTION)]
+                if confirm_rows and len(rows) + len(confirm_rows) < frame.n_actions:
+                    rows.extend(confirm_rows)
         return rows if len(rows) < frame.n_actions else []
 
     def _dominated_potion_discard_rows(self, frame: Frame) -> list[int]:
         """Strictly-dominated DISCARD_POTION rows when at least one non-discard action exists."""
-        if not is_dominated_potion_discard(frame, self._pot_exempt_always, self._pot_exempt_rest):
-            return []
-        rows = [int(row) for row in np.flatnonzero(frame.actions[:, ActionCol.VERB] == Verb.DISCARD_POTION)]
-        return rows if rows and len(rows) < frame.n_actions else []
+        return dominated_potion_discard_rows(
+            frame,
+            self._pot_exempt_always,
+            self._pot_exempt_rest,
+            self._entropic_brew_id,
+            exempt_combat=self._pot_exempt_combat,
+            exempt_non_combat=self._pot_exempt_non_combat,
+            exempt_non_combat_full=self._pot_exempt_non_combat_full,
+        )
 
     def _reward_relic_before_card_rows(self, frame: Frame, *, excluded: Sequence[int] = ()) -> list[int]:
-        """Card-reward rows on Kind.REWARD when an unclaimed target relic can be claimed first."""
+        """Card-reward / gold-reward rows on Kind.REWARD when an unclaimed target relic can be claimed first."""
         return reward_relic_before_card_rows(
             frame,
             self._rew_target_relics,
             self._rew_card_keys,
             self._rew_relic_key,
             excluded=excluded,
+            gold_relic_ids=self._rew_gold_relics,
+            gold_reward_key=self._rew_gold_key,
+            ectoplasm_id=self._ectoplasm_id,
         )
 
     def _advances_architect_dialogue(self, frame: Frame, action: int) -> bool:

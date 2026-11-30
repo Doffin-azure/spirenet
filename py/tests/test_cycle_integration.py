@@ -174,9 +174,9 @@ def test_actor_stored_probability_and_learner_accounting(vocab: Vocab, public_hi
     tok = Tokenizer(vocab, TokenizerConfig(public_history=public_history, cycle_ban=True, action_align=1))
     policy = _policy(tok, encoded=encoded, mode="sample", epsilon=epsilon)
     actor, segments, _, _ = _run(tok, policy)
-    assert 3 <= actor.counters.decisions <= 5
+    assert 3 <= actor.counters.decisions <= 7
     assert actor.counters.cycle_ban_decisions >= 1
-    assert actor.counters.card_offer_reopens == 0
+    assert actor.counters.card_offer_reopens <= (1 if public_history else 0)
     restored = [decode_segment(pack_segment(s)) for s in segments]
     samples = [s for segment in restored for s in segment.samples]
     actions = np.concatenate([segment.actions for segment in restored])
@@ -223,7 +223,7 @@ def test_every_collate_path_preserves_cycle_legality(vocab: Vocab, native: bool,
         assert tok._native_collate, "native collation must really run in the native test arm"
     policy = _policy(tok, encoded=True)
     actor, segments, payloads, _ = _run(tok, policy)
-    assert actor.counters.decisions == 5
+    assert actor.counters.decisions == 7
     samples = [s for segment in segments for s in decode_segment(pack_segment(segment)).samples]
     enc = tok.encode_batch([parse_frame(payload) for payload in payloads[:-1]])
     enc.history[:] = np.stack([sample.history for sample in samples])
@@ -356,7 +356,7 @@ def test_pre_history_checkpoint_loads_with_cycle_ban_without_migration(vocab: Vo
 def test_cycle_metrics_reach_train_record_and_keep_reopens(vocab: Vocab, tmp_path: Path) -> None:
     tok = Tokenizer(vocab, TokenizerConfig(cycle_ban=True))
     actor, _, _, reports = _run(tok, _policy(tok, encoded=True))
-    assert actor.counters.cycle_ban_decisions == 2
+    assert actor.counters.cycle_ban_decisions == 3
     # Tracker tests exercise these bounds; here verify nonzero counters survive
     # the actual actor reporting and supervisor aggregation boundaries.
     actor.counters.cycle_ban_all_banned += 3
@@ -373,7 +373,7 @@ def test_cycle_metrics_reach_train_record_and_keep_reopens(vocab: Vocab, tmp_pat
     episodes.close()
     errors.close()
     row = list(read_jsonl(tmp_path / "metrics.jsonl"))[-1]
-    assert row["cycle_ban_decisions"] == 2 and row["cycle_ban_share"] == .4
+    assert row["cycle_ban_decisions"] == 3 and row["cycle_ban_share"] == pytest.approx(3 / 7)
     assert row["cycle_ban_all_banned"] == 3 and row["cycle_ban_capacity_hits"] == 4
     assert row["card_offer_reopens"] == 0 and row["card_offer_reopen_share"] == 0
 

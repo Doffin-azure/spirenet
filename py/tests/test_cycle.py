@@ -157,15 +157,31 @@ def test_nested_subscreens_close_innermost_then_parent(vocab: Vocab) -> None:
     assert len(cycle.bans) == 2
 
 
-def test_two_offers_ban_only_the_observed_cycle_actions(vocab: Vocab) -> None:
+def test_two_offers_ban_only_the_observed_cycle_actions(vocab: Vocab, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Default peek-reopen mode: seeing a second distinct CARD_REWARD pack unbans the first opener once
+    # so the policy can compare Pack A vs Pack B and return to Pack A; skipping Pack A again re-bans both.
     tok, cycle = Tokenizer(vocab), CycleBan(vocab)
     visit(cycle, tok, menu(), 0)
     visit(cycle, tok, menu(Kind.CARD_REWARD, step=1, marker=2), 0)
     first, _ = visit(cycle, tok, menu(step=2), 1)
     visit(cycle, tok, menu(Kind.CARD_REWARD, step=3, marker=3), 0)
-    both, _ = visit(cycle, tok, menu(step=4), 2)
-    assert banned(first) == [0] and banned(both) == [0, 1]
+    after_second, _ = visit(cycle, tok, menu(step=4), 0)
+    assert banned(first) == [0] and banned(after_second) == [1]
+    visit(cycle, tok, menu(Kind.CARD_REWARD, step=5, marker=2), 0)
+    both, _ = visit(cycle, tok, menu(step=6), 2)
+    assert sorted(banned(both)) == [0, 1] and banned(both) == [1, 0]
     assert len(cycle.bans) == 1
+
+    # With SPIRE_DISABLE_CYCLEBAN_REOPEN_FIX=1: both offers stay banned immediately after one peek each.
+    monkeypatch.setenv("SPIRE_DISABLE_CYCLEBAN_REOPEN_FIX", "1")
+    cycle_strict = CycleBan(vocab)
+    visit(cycle_strict, tok, menu(), 0)
+    visit(cycle_strict, tok, menu(Kind.CARD_REWARD, step=1, marker=2), 0)
+    first_s, _ = visit(cycle_strict, tok, menu(step=2), 1)
+    visit(cycle_strict, tok, menu(Kind.CARD_REWARD, step=3, marker=3), 0)
+    both_s, _ = visit(cycle_strict, tok, menu(step=4), 2)
+    assert banned(first_s) == [0] and banned(both_s) == [0, 1]
+    assert len(cycle_strict.bans) == 1
 
 
 @pytest.mark.parametrize("kind", [Kind.COMBAT, Kind.CRYSTAL])

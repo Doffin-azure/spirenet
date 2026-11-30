@@ -231,11 +231,14 @@ def optimizer_groups(
     critic_lr: float,
     public_inputs_v2_lr_mult: float = 1.0,
     fool_mech_lr_mult: float = 1.0,
+    crystal_mech_lr_mult: float = 1.0,
+    class_deck_mech_lr_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
     """AdamW groups of a critic network (notes/critic/contract.md 4.3): the trunk's groups are exactly
     ``learner._param_groups`` of the network without the tower (same parameters, same order, same settings), then
     the tower's decay / no-decay groups by the same rule, tagged ``critic: True`` with ``lr = critic_lr``,
-    followed by dedicated ``public_inputs_v2`` and ``fool_mech`` decay / no-decay groups when present."""
+    followed by dedicated ``public_inputs_v2``, ``fool_mech``, ``crystal_mech``, and ``class_deck_mech``
+    decay / no-decay groups when present."""
     tower = getattr(net, "critic")
     assert isinstance(tower, CriticTower), "optimizer_groups needs a network with the critic tower"
     no_decay: set[int] = set()
@@ -246,6 +249,8 @@ def optimizer_groups(
     trunk: list[nn.Parameter] = []
     pv2: list[nn.Parameter] = []
     fm: list[nn.Parameter] = []
+    cm: list[nn.Parameter] = []
+    cdm: list[nn.Parameter] = []
     for name, p in net.named_parameters():
         if id(p) in mine:
             continue
@@ -253,6 +258,10 @@ def optimizer_groups(
             pv2.append(p)
         elif name.startswith("fool_mech."):
             fm.append(p)
+        elif name.startswith("crystal_mech."):
+            cm.append(p)
+        elif name.startswith("class_deck_mech."):
+            cdm.append(p)
         else:
             trunk.append(p)
     assert public_inputs_v2_lr_mult == 1.0 or bool(pv2), (
@@ -260,6 +269,12 @@ def optimizer_groups(
     )
     assert fool_mech_lr_mult == 1.0 or bool(fm), (
         f"ppo.fool_mech_lr_mult={fool_mech_lr_mult} requires model.fool_mech = True"
+    )
+    assert crystal_mech_lr_mult == 1.0 or bool(cm), (
+        f"ppo.crystal_mech_lr_mult={crystal_mech_lr_mult} requires model.crystal_mech = True"
+    )
+    assert class_deck_mech_lr_mult == 1.0 or bool(cdm), (
+        f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
     )
     crit = [{**g, "lr": critic_lr, "critic": True} for g in _groups(list(tower.parameters()), no_decay, weight_decay)]
     pv2_groups = [
@@ -270,7 +285,15 @@ def optimizer_groups(
         {**g, "lr_mult": float(fool_mech_lr_mult), "fool_mech": True}
         for g in _groups(fm, no_decay, weight_decay)
     ]
-    return _groups(trunk, no_decay, weight_decay) + crit + pv2_groups + fm_groups
+    cm_groups = [
+        {**g, "lr_mult": float(crystal_mech_lr_mult), "crystal_mech": True}
+        for g in _groups(cm, no_decay, weight_decay)
+    ]
+    cdm_groups = [
+        {**g, "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True}
+        for g in _groups(cdm, no_decay, weight_decay)
+    ]
+    return _groups(trunk, no_decay, weight_decay) + crit + pv2_groups + fm_groups + cm_groups + cdm_groups
 
 
 def tower_parameters(net: nn.Module) -> set[int]:

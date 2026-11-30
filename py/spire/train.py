@@ -157,6 +157,8 @@ class ModelSection:
     public_inputs_v2: bool = False  # zero-init Public Inputs v2 (TriggerArmed + Tables 21-26)
     random_ban_input: bool = False  # zero-init per-episode random-ban card-set conditioning (False = off)
     fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
+    crystal_mech: bool = False  # zero-init pure-Python Crystal Sphere geometric mechanism module (False = off)
+    class_deck_mech: bool = False  # zero-init pure-Python Class & Deck mechanism module (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -168,6 +170,8 @@ class ModelSection:
         config = dataclasses.replace(config, public_inputs_v2=True) if self.public_inputs_v2 else config
         config = dataclasses.replace(config, random_ban_input=True) if self.random_ban_input else config
         config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
+        config = dataclasses.replace(config, crystal_mech=True) if self.crystal_mech else config
+        config = dataclasses.replace(config, class_deck_mech=True) if self.class_deck_mech else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -370,6 +374,10 @@ class TrainConfig:
     migrate_random_ban_input: bool = False
     # one-time fool_mech migration: adds zero-init FoolMechModule weights; cleared in persisted resume config
     migrate_fool_mech: bool = False
+    # one-time crystal_mech migration: adds zero-init CrystalMechModule weights; cleared in persisted resume config
+    migrate_crystal_mech: bool = False
+    # one-time class_deck_mech migration: adds zero-init ClassDeckMechModule weights; cleared in persisted resume config
+    migrate_class_deck_mech: bool = False
 
     @property
     def run_dir(self) -> Path:
@@ -665,6 +673,10 @@ def check_forecast_flags(cfg: TrainConfig) -> None:
         "ppo.public_inputs_v2_lr_mult != 1.0 requires model.public_inputs_v2 = true"
     assert cfg.ppo.fool_mech_lr_mult == 1.0 or cfg.model.config().fool_mech, \
         "ppo.fool_mech_lr_mult != 1.0 requires model.fool_mech = true"
+    assert cfg.ppo.crystal_mech_lr_mult == 1.0 or cfg.model.config().crystal_mech, \
+        "ppo.crystal_mech_lr_mult != 1.0 requires model.crystal_mech = true"
+    assert cfg.ppo.class_deck_mech_lr_mult == 1.0 or cfg.model.config().class_deck_mech, \
+        "ppo.class_deck_mech_lr_mult != 1.0 requires model.class_deck_mech = true"
 
 
 def check_plans(cfg: TrainConfig, vocab: Vocab | None = None, catalog: Catalog | None = None) -> PlanLibrary | None:
@@ -829,6 +841,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["model"]["random_ban_input"]
     if not cfg.model.fool_mech:
         del d["model"]["fool_mech"]
+    if not cfg.model.crystal_mech:
+        del d["model"]["crystal_mech"]
+    if not cfg.model.class_deck_mech:
+        del d["model"]["class_deck_mech"]
     if cfg.model.override is not None:
         if cfg.model.override.critic is None:
             del d["model"]["override"]["critic"]
@@ -854,6 +870,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["model"]["override"]["random_ban_input"]
         if not getattr(cfg.model.override, "fool_mech", False) and "fool_mech" in d["model"]["override"]:
             del d["model"]["override"]["fool_mech"]
+        if not getattr(cfg.model.override, "crystal_mech", False) and "crystal_mech" in d["model"]["override"]:
+            del d["model"]["override"]["crystal_mech"]
+        if not getattr(cfg.model.override, "class_deck_mech", False) and "class_deck_mech" in d["model"]["override"]:
+            del d["model"]["override"]["class_deck_mech"]
     if not cfg.tokenizer.mask_dominated_potion_discard:
         del d["tokenizer"]["mask_dominated_potion_discard"]
     if not cfg.tokenizer.mask_reward_relic_before_card:
@@ -882,6 +902,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["migrate_random_ban_input"]
     if not cfg.migrate_fool_mech:
         del d["migrate_fool_mech"]
+    if not cfg.migrate_crystal_mech:
+        del d["migrate_crystal_mech"]
+    if not cfg.migrate_class_deck_mech:
+        del d["migrate_class_deck_mech"]
     if not cfg.ppo.plans.on:
         del d["ppo"]["plans"]
     if not cfg.learner.pipeline_prepare:  # a run without the pipelined prepare has the config.json of tree p5
@@ -914,6 +938,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["ppo"]["public_inputs_v2_lr_mult"]
     if cfg.ppo.fool_mech_lr_mult == 1.0:
         del d["ppo"]["fool_mech_lr_mult"]
+    if cfg.ppo.crystal_mech_lr_mult == 1.0:
+        del d["ppo"]["crystal_mech_lr_mult"]
+    if cfg.ppo.class_deck_mech_lr_mult == 1.0:
+        del d["ppo"]["class_deck_mech_lr_mult"]
     for k, v in _EXIT_CONFIG_DEFAULTS:
         if d["ppo"].get(k) == v:
             del d["ppo"][k]
@@ -1007,10 +1035,13 @@ def milestone_index(updates: int, every: int) -> int:
 def checkpoint_extra(cfg: TrainConfig, vocab: Vocab, catalog: Catalog | None) -> dict[str, Any]:
     """What :func:`spire.evalpanel.load_policy_net` needs to rebuild the network."""
     v, c = resolved_vocab_paths(cfg)
-    return {"model_config": model_config_dict(cfg.model.config()),
-            "tokenizer": json.loads(json.dumps(asdict(cfg.tokenizer))),
-            "vocab": v, "catalog": c, "vocab_hash": vocab.hash,
-            "catalog_hash": 0 if catalog is None else catalog.hash, "run": cfg.run_name}
+    out: dict[str, Any] = {"model_config": model_config_dict(cfg.model.config()),
+                           "tokenizer": json.loads(json.dumps(asdict(cfg.tokenizer))),
+                           "vocab": v, "catalog": c, "vocab_hash": vocab.hash,
+                           "catalog_hash": 0 if catalog is None else catalog.hash, "run": cfg.run_name}
+    if cfg.actor.reset_flags is not None:
+        out["actor_reset_flags"] = int(cfg.actor.reset_flags) & ~int(ResetFlag.HIDDEN)
+    return out
 
 
 def fake_host_command(fake: FakeHostConfig, seed: int, latency_ms: float = 0.0) -> tuple[str, ...]:
@@ -1337,7 +1368,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                            max_inflight=a.max_inflight,
                            reset_flags=reset_flags, report_interval=a.report_interval, env_id_base=slot * E,
                            max_episode_decisions=a.max_episode_decisions, yield_gil=cfg.topology == "threads",
-                           pile_cap=a.pile_cap, gym_env_id_base=GYM_ENV_ID_BASE + slot * lay.children,
+                           pile_cap=a.pile_cap, pile_cap_exclude_exhaust=a.pile_cap_exclude_exhaust,
+                           gym_env_id_base=GYM_ENV_ID_BASE + slot * lay.children,
                            hc_env_id_base=HC_ENV_ID_BASE + slot * hc_stride if hc_stride else 0)
         assert not critic or acfg.mode == "train", "RESET bit 10 is a training actor's only"
 
@@ -1487,6 +1519,10 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         assert resume and src.is_file(), "random-ban-input migration requires an existing resume checkpoint"
     if cfg.migrate_fool_mech:
         assert resume and src.is_file(), "fool_mech migration requires an existing resume checkpoint"
+    if cfg.migrate_crystal_mech:
+        assert resume and src.is_file(), "crystal_mech migration requires an existing resume checkpoint"
+    if cfg.migrate_class_deck_mech:
+        assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
     if resume and src.exists():
         ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
                                 migrate_public_history=cfg.migrate_public_history,
@@ -1500,7 +1536,9 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                                 migrate_structured_obs=cfg.migrate_structured_obs,
                                 migrate_public_inputs_v2=cfg.migrate_public_inputs_v2,
                                 migrate_random_ban_input=cfg.migrate_random_ban_input,
-                                migrate_fool_mech=cfg.migrate_fool_mech)
+                                migrate_fool_mech=cfg.migrate_fool_mech,
+                                migrate_crystal_mech=cfg.migrate_crystal_mech,
+                                migrate_class_deck_mech=cfg.migrate_class_deck_mech)
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -2332,7 +2370,8 @@ class Supervisor:
             migrate_coop_features=False, migrate_forecast=False, migrate_calc=False, migrate_inputs2=False,
             migrate_rules=False, rules_free=False, reset_seat_symmetry_optimizer=False, migrate_critic=False,
             migrate_plan=False, migrate_structured_obs=False, migrate_public_inputs_v2=False,
-            migrate_random_ban_input=False, migrate_fool_mech=False)),
+            migrate_random_ban_input=False, migrate_fool_mech=False, migrate_crystal_mech=False,
+            migrate_class_deck_mech=False)),
                                                              indent=1), encoding="utf-8")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl", elapsed_offset=float(state.get("elapsed", 0.0)))
         self.agg = Aggregator(cfg, self.metrics, JsonlWriter(self.run_dir / "episodes.jsonl"),
@@ -2378,7 +2417,7 @@ class Supervisor:
 
     def run(self) -> int:
         cfg = self.cfg
-        if cfg.hosts.real and cfg.model.config().tactical_mech:
+        if cfg.hosts.real and (cfg.model.config().tactical_mech or cfg.model.config().class_deck_mech):
             require_localization_tables()
         self.metrics.emit("event", what="start", resume=self.resume, topology=cfg.topology, pid=os.getpid(),
                           actors=cfg.actor.actors, envs_per_actor=cfg.hosts.envs_per_actor)
@@ -2729,6 +2768,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--migrate-fool-mech", action="store_true",
                     help="once, with --resume: add zero-init pure-Python FoolMechModule weights "
                          "(model.fool_mech = true) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-crystal-mech", action="store_true",
+                    help="once, with --resume: add zero-init pure-Python CrystalMechModule weights "
+                         "(model.crystal_mech = true) and preserve every old weight and Adam state")
+    ap.add_argument("--migrate-class-deck-mech", action="store_true",
+                    help="once, with --resume: add zero-init pure-Python ClassDeckMechModule weights "
+                         "(model.class_deck_mech = true) and preserve every old weight and Adam state")
     ap.add_argument("--reset-seat-symmetry-optimizer", action="store_true",
                     help="with --migrate-seat-symmetry: discard all Adam moments and steps")
     ap.add_argument("--duration", type=float, default=None, help="override duration_s")
@@ -2791,6 +2836,14 @@ def main(argv: list[str] | None = None) -> int:
         if not a.resume or not cfg.model.config().fool_mech:
             ap.error("--migrate-fool-mech needs --resume and model.fool_mech=true")
         cfg = dataclasses.replace(cfg, migrate_fool_mech=True)
+    if a.migrate_crystal_mech:
+        if not a.resume or not cfg.model.config().crystal_mech:
+            ap.error("--migrate-crystal-mech needs --resume and model.crystal_mech=true")
+        cfg = dataclasses.replace(cfg, migrate_crystal_mech=True)
+    if a.migrate_class_deck_mech:
+        if not a.resume or not cfg.model.config().class_deck_mech:
+            ap.error("--migrate-class-deck-mech needs --resume and model.class_deck_mech=true")
+        cfg = dataclasses.replace(cfg, migrate_class_deck_mech=True)
     if a.reset_seat_symmetry_optimizer:
         if not a.migrate_seat_symmetry:
             ap.error("--reset-seat-symmetry-optimizer needs --migrate-seat-symmetry")

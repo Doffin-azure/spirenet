@@ -405,7 +405,37 @@ class ResetFlag(IntFlag):
     STRUCTURED_REFS = 1 << 12
     # CONTRACT_INPUT_1129.md: Public Inputs v2 (Disintegration calc fix + TriggerArmed + ReturnsNextTurn + Tables 21-23)
     PUBLIC_INPUTS_V2 = 1 << 13
+    # Calc3 truth fixes (bits 14..23, Host EncoderOptions.cs)
+    CALC_TAINTED = 1 << 14
+    CALC_WITHERING_PRESENCE = 1 << 15
+    CALC_STEAM_ERUPTION = 1 << 16
+    CALC_FOOL_DOUBLE_BLOCK = 1 << 17
+    CALC_FOOL_STRETCH_ONCE = 1 << 18
+    CALC_REPLAY_POWERS = 1 << 19
+    CALC_ONCE_MODIFIERS = 1 << 20
+    CALC_BLOCK_AND_LETHAL_GUARDS = 1 << 21
+    CALC_NECRO_REGENT_TRUTH = 1 << 22
+    CALC_CLASS_TRUTH_MISC = 1 << 23
+    # Calc4 truth & macro event STRUCT_REF fixes (bit 24, Host SchemaV1.cs)
+    CALC4_TRUTH = 1 << 24
 
+
+# All 10 Calc3 truth-fix bits (bits 14..23 = 0x3FF << 14 = 16760832).
+RESET_FLAGS_CALC3_ALL: Final = (
+    ResetFlag.CALC_TAINTED
+    | ResetFlag.CALC_WITHERING_PRESENCE
+    | ResetFlag.CALC_STEAM_ERUPTION
+    | ResetFlag.CALC_FOOL_DOUBLE_BLOCK
+    | ResetFlag.CALC_FOOL_STRETCH_ONCE
+    | ResetFlag.CALC_REPLAY_POWERS
+    | ResetFlag.CALC_ONCE_MODIFIERS
+    | ResetFlag.CALC_BLOCK_AND_LETHAL_GUARDS
+    | ResetFlag.CALC_NECRO_REGENT_TRUTH
+    | ResetFlag.CALC_CLASS_TRUTH_MISC
+)
+
+# Calc4 truth-fix bit (bit 24 = 1 << 24 = 16777216).
+RESET_FLAGS_CALC4_ALL: Final = ResetFlag.CALC4_TRUTH
 
 # Flags the Python side sends by default. DECISIONS-H1 F.2 overrides schema 7.1 here:
 # combat frames carry neither the map nor the deck by default (schema 7.1 lists both bits as 1).
@@ -416,12 +446,14 @@ RESET_FLAGS_SCHEMA_DEFAULT: Final = RESET_FLAGS_DEFAULT | ResetFlag.MAP_IN_COMBA
 
 def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bool = False,
                     map_in_combat: bool = False, known_draw_positions: bool = False,
-                    structured_obs: bool = False, public_inputs_v2: bool = False) -> int:
+                    structured_obs: bool = False, public_inputs_v2: bool = False,
+                    calc3: bool = False, calc4: bool = False) -> int:
     """RESET flags for a tokenizer config: ``base`` with the FORECAST bit iff ``forecast``, the CALC bit iff
     ``calc`` (CALC needs TARGET_PREVIEWS: notes/calc/contract.md 2.1), the MAP_IN_COMBAT bit iff
     ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1), the
-    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``, the STRUCTURED_REFS bit iff ``structured_obs``, and
-    the PUBLIC_INPUTS_V2 bit iff ``public_inputs_v2``."""
+    KNOWN_DRAW_POSITIONS bit iff ``known_draw_positions``, the STRUCTURED_REFS bit iff ``structured_obs``,
+    the PUBLIC_INPUTS_V2 bit iff ``public_inputs_v2``, all 10 Calc3 truth-fix bits iff ``calc3``, and the
+    Calc4 truth-fix bit (bit 24) iff ``calc4`` (combine with ``calc3=True`` for ``33553179``)."""
     out = (int(base) & ~int(ResetFlag.FORECAST)) | (int(ResetFlag.FORECAST) if forecast else 0)
     out = (out & ~int(ResetFlag.CALC)) | (int(ResetFlag.CALC) if calc else 0)
     out = (out & ~int(ResetFlag.MAP_IN_COMBAT)) | (int(ResetFlag.MAP_IN_COMBAT) if map_in_combat else 0)
@@ -430,6 +462,10 @@ def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bo
     )
     out = (out & ~int(ResetFlag.STRUCTURED_REFS)) | (int(ResetFlag.STRUCTURED_REFS) if structured_obs else 0)
     out = (out & ~int(ResetFlag.PUBLIC_INPUTS_V2)) | (int(ResetFlag.PUBLIC_INPUTS_V2) if public_inputs_v2 else 0)
+    if calc3:
+        out |= int(RESET_FLAGS_CALC3_ALL)
+    if calc4:
+        out |= int(RESET_FLAGS_CALC4_ALL)
     assert not calc or out & int(ResetFlag.TARGET_PREVIEWS), "ResetFlag.CALC needs TARGET_PREVIEWS (bit 16)"
     # the hidden trailer cannot come from here (notes/critic/contract.md 1.2): no parameter, and not via ``base``
     assert not out & int(ResetFlag.HIDDEN), "reset_flags_for: ResetFlag.HIDDEN (bit 1024) is training-only"
@@ -998,6 +1034,8 @@ class StructRefRole(IntEnum):
     RELIC_CHARACTER = 3
     POWER_CARD = 4
     RELIC_STORED_CARD = 5
+    EVENT_LOSE_RELIC = 6
+    EVENT_GAIN_RELIC = 7
 
 
 STRUCT_REF_TABLE: Final = 20
@@ -1405,6 +1443,8 @@ def _check_constants() -> None:
     assert HDRAW_N_COLS == 3 and HDRAW_MAX_BYTES == 12308 and HDRAW_TABLE == ROUTE_TABLE + 1
     assert [int(m) for m in StructRefCol] == list(range(7)) and STRUCT_REF_N_COLS == 7
     assert STRUCT_REF_TABLE == 20 and STRUCT_REF_MAX_ROWS == 128
+    assert int(StructRefRole.EVENT_LOSE_RELIC) == 6 and int(StructRefRole.EVENT_GAIN_RELIC) == 7
+    assert int(ResetFlag.CALC4_TRUTH) == (1 << 24) == int(RESET_FLAGS_CALC4_ALL)
     assert [int(m) for m in PubRunCol] == list(range(12)) and PUB_RUN_N_COLS == 12
     assert [int(m) for m in PubCardMetaCol] == list(range(13)) and PUB_CARD_META_N_COLS == 13
     assert [int(m) for m in PubFoePassiveCol] == list(range(5)) and PUB_FOE_PASSIVE_N_COLS == 5

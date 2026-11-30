@@ -52,7 +52,7 @@ from .metrics import EpisodeRecord, JsonlWriter, canonical_lineup, lineup_key, r
 from .model import ModelConfig, SpireNet
 from .tactical_mech import require_localization_tables
 from .proto import Frame
-from .schema import reset_flags_for
+from .schema import ResetFlag, reset_flags_for
 from .synth import FakeHost, FakeHostConfig
 from .tokenize import Tokenizer, TokenizerConfig
 from .train import REPO, HostSection, TrainConfig, build, load_vocab, make_hosts, panel_seeds, select_device
@@ -311,7 +311,7 @@ def load_policy_net(checkpoint: str | Path, *, device: str = "cuda", weights: Li
             "catalog override differs from the checkpoint catalog"
     tok = Tokenizer(vocab, build(TokenizerConfig, extra["tokenizer"]))
     model_config = build(ModelConfig, extra["model_config"])
-    if model_config.tactical_mech and catalog is not None:
+    if (model_config.tactical_mech or model_config.class_deck_mech) and catalog is not None:
         require_localization_tables()
     net = SpireNet(tok.layout, model_config, catalog)
     net.load_state_dict(ck["ema" if weights == "ema" else "model"])
@@ -595,6 +595,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     panel = load_panel(a.panel)
+    eval_reset_flags: int | None = None
     if a.uniform:
         vocab = Vocab(make_synthetic_vocab())
         tok = Tokenizer(vocab)
@@ -607,11 +608,16 @@ def main(argv: list[str] | None = None) -> int:
         net, tok, version, extra = load_policy_net(a.checkpoint, device=a.device, weights=a.weights)
         if a.mask_reward_relic_before_card is not None:
             tok.config = replace(tok.config, mask_reward_relic_before_card=(a.mask_reward_relic_before_card == "on"))
+        ckpt_rf = extra.get("actor_reset_flags")
+        if ckpt_rf is not None:
+            eval_reset_flags = int(ckpt_rf) & ~int(ResetFlag.HIDDEN)
         mode: Literal["sample", "greedy"] = "greedy" if a.temperature <= 0 else "sample"
         policy = TorchPolicy(net, tok, mode=mode, temperature=a.temperature if a.temperature > 0 else 1.0,
                              version=version)
         info = {"kind": "checkpoint", "checkpoint": str(a.checkpoint), "version": version, "weights": a.weights,
                 "mode": mode, "temperature": a.temperature, "run": extra.get("run")}
+        if eval_reset_flags is not None:
+            info["reset_flags"] = eval_reset_flags
         if tok.config.mask_reward_relic_before_card or a.mask_reward_relic_before_card is not None:
             info["mask_reward_relic_before_card"] = tok.config.mask_reward_relic_before_card
         tag = a.tag or f"{extra.get('run')}-v{version}-{a.weights}-{mode}"
@@ -629,7 +635,8 @@ def main(argv: list[str] | None = None) -> int:
         hinfo = "FakeHost (in-process)"
     try:
         res, path = evaluate(panel, policy, tok, hosts, tag=tag, policy_info=info, hosts_info=hinfo,
-                             max_episode_decisions=a.max_episode_decisions, round_budget_s=a.round_budget_s)
+                             max_episode_decisions=a.max_episode_decisions, round_budget_s=a.round_budget_s,
+                             reset_flags=eval_reset_flags)
     finally:
         for h in hosts:
             h.close()

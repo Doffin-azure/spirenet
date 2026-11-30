@@ -1885,6 +1885,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="override tokenizer.mask_reward_relic_before_card for this evaluation "
                          "(mask Kind.REWARD card rewards while a card-add-hook relic is unclaimed; "
                          "default: the checkpoint's tokenizer setting)")
+    ap.add_argument("--mask-dominated-potion-discard", choices=("on", "off"), default=None,
+                    help="override tokenizer.mask_dominated_potion_discard for this evaluation "
+                         "(default: the checkpoint's tokenizer setting)")
+    ap.add_argument("--reset-flags", type=int, default=None,
+                    help="explicit host RESET flags bitmask (e.g. 16775963 for PubV2+Calc3, 33553179 for PubV2+Calc4; "
+                         "default: checkpoint extra['actor_reset_flags'] if recorded, else reset_flags_for(tok))")
     ap.add_argument("--envs", type=int, default=16)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--weights", choices=("ema", "online"), default="ema")
@@ -1956,9 +1962,16 @@ def main(argv: list[str] | None = None) -> int:
         if a.mask_reward_relic_before_card is None
         else (a.mask_reward_relic_before_card == "on")
     )
+    trained_potion_discard_mask = tok.config.mask_dominated_potion_discard
+    potion_discard_mask = (
+        trained_potion_discard_mask
+        if a.mask_dominated_potion_discard is None
+        else (a.mask_dominated_potion_discard == "on")
+    )
     rule = "" if a.removal_rule == "off" else a.removal_rule
     tok.config = dataclasses.replace(tok.config, commit_select=a.commit_select == "on", removal_rule=bool(rule),
-                                     removal_ratings=rule, mask_reward_relic_before_card=reward_relic_mask)
+                                     removal_ratings=rule, mask_reward_relic_before_card=reward_relic_mask,
+                                     mask_dominated_potion_discard=potion_discard_mask)
     trained_rules = tok.config.rules_mode
     if a.rules_mode == "free":
         assert trained_rules in ("teach", "free"), f"--rules-mode free needs a teach checkpoint, not {trained_rules}"
@@ -2131,6 +2144,35 @@ def main(argv: list[str] | None = None) -> int:
 
     eval_hosts = [_TerminalRecorderHostProxy(h, i, recorder) for i, h in enumerate(eval_hosts)]
 
+    # Resolve host RESET flags: explicit --reset-flags > checkpoint extra['actor_reset_flags'] > tokenizer defaults.
+    ckpt_reset_flags = extra.get("actor_reset_flags")
+    resolved_reset_flags: int | None
+    if a.reset_flags is not None:
+        resolved_reset_flags = int(a.reset_flags) & ~int(ResetFlag.HIDDEN)
+        if dual_ctl is not None:
+            resolved_reset_flags |= int(dual_ctl.reset_flags)
+    elif dual_ctl is not None:
+        resolved_reset_flags = int(dual_ctl.reset_flags)
+        if ckpt_reset_flags is not None:
+            resolved_reset_flags |= int(ckpt_reset_flags) & ~int(ResetFlag.HIDDEN)
+    elif ckpt_reset_flags is not None:
+        resolved_reset_flags = int(ckpt_reset_flags) & ~int(ResetFlag.HIDDEN)
+    else:
+        resolved_reset_flags = None
+
+    effective_reset_flags = (
+        resolved_reset_flags
+        if resolved_reset_flags is not None
+        else reset_flags_for(
+            tok.config.forecast,
+            calc=tok.config.calc,
+            map_in_combat=tok.config.route_summary,
+            known_draw_positions=tok.config.known_draw_positions,
+            structured_obs=tok.config.structured_obs,
+            public_inputs_v2=tok.config.public_inputs_v2,
+        )
+    )
+
     info: dict[str, Any] = {"checkpoint": str(a.checkpoint), "version": version, "mode": "greedy",
                             "weights": a.weights, "habit": a.habit, "commit_select": a.commit_select == "on",
                             "commit_select_trained": trained_commit, "removal_rule": rule or "off",
@@ -2138,6 +2180,9 @@ def main(argv: list[str] | None = None) -> int:
                             "rules_mode_trained": trained_rules,
                             "mask_reward_relic_before_card": tok.config.mask_reward_relic_before_card,
                             "mask_reward_relic_before_card_trained": trained_reward_relic_mask,
+                            "mask_dominated_potion_discard": tok.config.mask_dominated_potion_discard,
+                            "mask_dominated_potion_discard_trained": trained_potion_discard_mask,
+                            "reset_flags": int(effective_reset_flags),
                             "log_offers": log_offers,
                             "act3_door_telemetry": True}
     if dual_ctl is not None:
@@ -2178,7 +2223,7 @@ def main(argv: list[str] | None = None) -> int:
             policy_info=info, out_dir=a.out, hosts_info=a.host_config, max_batch=a.envs,
             max_episode_decisions=a.max_episode_decisions, round_budget_s=a.round_budget_s,
             on_decision=on_decision, override=eval_override, on_job=on_job,
-            reset_flags=(dual_ctl.reset_flags if dual_ctl is not None else None),
+            reset_flags=resolved_reset_flags,
             episode_extra=(dual_ctl.episode_telemetry if dual_ctl is not None else None),
         )
     finally:

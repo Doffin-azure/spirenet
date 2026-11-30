@@ -167,13 +167,17 @@ def repartition_public_inputs_v2_optimizer(
     has_plan = any(bool(g.get("plan")) for g in old_groups)
     has_pv2 = any(bool(g.get("public_inputs_v2")) for g in old_groups)
     has_fm = any(bool(g.get("fool_mech")) for g in old_groups)
+    has_cm = any(bool(g.get("crystal_mech")) for g in old_groups)
+    has_cdm = any(bool(g.get("class_deck_mech")) for g in old_groups)
     plan_set = set(PLAN_PARAM_KEYS)
     req_params = [(n, p) for n, p in net.named_parameters() if p.requires_grad]
 
     if len(old_groups) == 1:
         derived_groups = [[n for n, _ in req_params]]
     elif has_critic:
-        t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth = [], [], [], [], [], [], [], []
+        t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth = (
+            [], [], [], [], [], [], [], [], [], [], [], []
+        )
         for n, p in req_params:
             nd = p.ndim < 2 or id(p) in no_decay_critic
             if n.startswith("critic."):
@@ -182,22 +186,36 @@ def repartition_public_inputs_v2_optimizer(
                 (p_oth if nd else p_dec).append(n)
             elif has_fm and n.startswith("fool_mech."):
                 (f_oth if nd else f_dec).append(n)
+            elif has_cm and n.startswith("crystal_mech."):
+                (m_oth if nd else m_dec).append(n)
+            elif has_cdm and n.startswith("class_deck_mech."):
+                (d_oth if nd else d_dec).append(n)
             else:
                 (t_oth if nd else t_dec).append(n)
-        derived_groups = [g for g in (t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth) if g]
+        derived_groups = [
+            g for g in (t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth) if g
+        ]
     else:
-        dec, oth, pln, p_dec, p_oth, f_dec, f_oth = [], [], [], [], [], [], []
+        dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth = (
+            [], [], [], [], [], [], [], [], [], [], []
+        )
         for n, p in req_params:
             nd = p.ndim < 2 or id(p) in no_decay
             if has_pv2 and n.startswith(PREFIX):
                 (p_oth if nd else p_dec).append(n)
             elif has_fm and n.startswith("fool_mech."):
                 (f_oth if nd else f_dec).append(n)
+            elif has_cm and n.startswith("crystal_mech."):
+                (m_oth if nd else m_dec).append(n)
+            elif has_cdm and n.startswith("class_deck_mech."):
+                (d_oth if nd else d_dec).append(n)
             elif has_plan and n in plan_set:
                 pln.append(n)
             else:
                 (oth if nd else dec).append(n)
-        derived_groups = [g for g in (dec, oth, pln, p_dec, p_oth, f_dec, f_oth) if g]
+        derived_groups = [
+            g for g in (dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth) if g
+        ]
 
     assert len(derived_groups) == len(old_groups), (
         f"repartition_public_inputs_v2_optimizer group count mismatch: derived={len(derived_groups)} saved={len(old_groups)}"
@@ -295,12 +313,25 @@ def migrate_checkpoint(
             if saved_fm_g is not None
             else 1.0
         )
+        saved_cm_g = next((g for g in saved_pg if g.get("crystal_mech")), None)
+        cm_lr_mult = (
+            float(saved_cm_g.get("lr_mult", ck["config"].get("crystal_mech_lr_mult", 1.0)))
+            if saved_cm_g is not None
+            else 1.0
+        )
+        saved_cdm_g = next((g for g in saved_pg if g.get("class_deck_mech")), None)
+        cdm_lr_mult = (
+            float(saved_cdm_g.get("lr_mult", ck["config"].get("class_deck_mech_lr_mult", 1.0)))
+            if saved_cdm_g is not None
+            else 1.0
+        )
         if after_m.critic is not None:
             from .critic import optimizer_groups
             crit_lr = float(ck["config"].get("critic", {}).get("lr", 3e-4))
             pg = optimizer_groups(
                 net, float(ck["config"]["weight_decay"]), crit_lr,
                 public_inputs_v2_lr_mult=lr_mult, fool_mech_lr_mult=fm_lr_mult,
+                crystal_mech_lr_mult=cm_lr_mult, class_deck_mech_lr_mult=cdm_lr_mult,
             )
         else:
             saved_plan_g = next((g for g in saved_pg if g.get("plan")), None)
@@ -310,12 +341,14 @@ def migrate_checkpoint(
                 )
                 pg = _param_groups(
                     net, float(ck["config"]["weight_decay"]), plan_lr_mult=plan_lr_mult,
-                    public_inputs_v2_lr_mult=lr_mult, fool_mech_lr_mult=fm_lr_mult, split_plan=True,
+                    public_inputs_v2_lr_mult=lr_mult, fool_mech_lr_mult=fm_lr_mult,
+                    crystal_mech_lr_mult=cm_lr_mult, class_deck_mech_lr_mult=cdm_lr_mult, split_plan=True,
                 )
             else:
                 pg = _param_groups(
                     net, float(ck["config"]["weight_decay"]), plan_lr_mult=1.0,
-                    public_inputs_v2_lr_mult=lr_mult, fool_mech_lr_mult=fm_lr_mult, split_plan=False,
+                    public_inputs_v2_lr_mult=lr_mult, fool_mech_lr_mult=fm_lr_mult,
+                    crystal_mech_lr_mult=cm_lr_mult, class_deck_mech_lr_mult=cdm_lr_mult, split_plan=False,
                 )
         opt = torch.optim.AdamW(pg, lr=float(ck["config"]["lr"]))
         out["optimizer"] = migrate_public_inputs_v2_optimizer(ck["optimizer"], net, opt)

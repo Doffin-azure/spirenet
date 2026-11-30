@@ -45,7 +45,9 @@ from .tokenize import (CALC_ENTS, CYCLE_BAN_SLOTS, HISTORY_ROWS, HISTORY_STATS, 
                        SYMLOG_CLIP, Batch, BatchShape, EncodedBatch, Ent, FeatureDecoder, Mode, Sample, TokenLayout,
                        Tokenizer, history_width)
 from .critic import CriticConfig, CriticTower, crit_width
+from .class_deck_mech import ClassDeckMechModule
 from .class_mech import ClassMech
+from .crystal_mech import CrystalMechModule
 from .fool_mech import FoolMechModule
 from .public_inputs_v2 import PublicInputsV2Module
 from .relic_mech import MechSlots, RelicMech, build_mech_shared, build_orb_type_table
@@ -140,6 +142,10 @@ class ModelConfig:
     """Zero-init per-episode random-ban card-set conditioning (False = off, omitted from model_config_dict)."""
     fool_mech: bool = False
     """Zero-init pure-Python Fool mechanism completion module (False = off, omitted from model_config_dict)."""
+    crystal_mech: bool = False
+    """Zero-init pure-Python Crystal Sphere geometric mechanism module (False = off, omitted from model_config_dict)."""
+    class_deck_mech: bool = False
+    """Zero-init pure-Python Class & Deck mechanism module (False = off, omitted from model_config_dict)."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -161,6 +167,15 @@ class ModelConfig:
         assert isinstance(self.public_inputs_v2, bool), f"public_inputs_v2 {self.public_inputs_v2!r}: bool"
         assert isinstance(self.random_ban_input, bool), f"random_ban_input {self.random_ban_input!r}: bool"
         assert isinstance(self.fool_mech, bool), f"fool_mech {self.fool_mech!r}: bool"
+        assert isinstance(self.crystal_mech, bool), f"crystal_mech {self.crystal_mech!r}: bool"
+        assert isinstance(self.class_deck_mech, bool), f"class_deck_mech {self.class_deck_mech!r}: bool"
+
+    def to_dict(self) -> dict[str, Any]:
+        return model_config_dict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ModelConfig":
+        return cls(**data)
 
 
 def model_config_dict(config: ModelConfig) -> dict[str, Any]:
@@ -190,6 +205,10 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["random_ban_input"]
     if not config.fool_mech:
         del d["fool_mech"]
+    if not config.crystal_mech:
+        del d["crystal_mech"]
+    if not config.class_deck_mech:
+        del d["class_deck_mech"]
     return d
 
 
@@ -432,6 +451,8 @@ class SpireNet(nn.Module):
         self.public_inputs_v2: PublicInputsV2Module | None = None
         self.ban_cond_proj: nn.Linear | None = None
         self.fool_mech: FoolMechModule | None = None
+        self.crystal_mech: CrystalMechModule | None = None
+        self.class_deck_mech: ClassDeckMechModule | None = None
         self._ban_card_off, self._ban_card_rows = layout.regions["card"]
         if "card" in layout.static:
             self._ban_card_static_off, _, self._ban_card_levels = layout.static["card"]
@@ -520,7 +541,13 @@ class SpireNet(nn.Module):
         if config.tactical_mech:
             self.tactical_mech = TacticalMech(layout, catalog, d, config.init_std)
         self._mech_slots: MechSlots | None = None
-        if self.relic_mech is not None or self.class_mech is not None or self.tactical_mech is not None or config.fool_mech:
+        if (
+            self.relic_mech is not None
+            or self.class_mech is not None
+            or self.tactical_mech is not None
+            or config.fool_mech
+            or config.class_deck_mech
+        ):
             mslots = MechSlots.from_layout(layout)
             self._mech_slots = mslots
             self.register_buffer("_mech_seat_cols", torch.tensor(mslots.seat_cols_tuple, dtype=torch.long), persistent=False)
@@ -573,6 +600,16 @@ class SpireNet(nn.Module):
         if config.fool_mech:
             with torch.random.fork_rng(devices=[]):
                 self.fool_mech = FoolMechModule(layout, catalog, d, config.init_std)
+        # Zero-init pure-Python Crystal Sphere geometric mechanism module:
+        # 100% public-only 2x2 Curse inference + click geometry, exact 0.0 Step-0 diff, zero RNG impact.
+        if config.crystal_mech:
+            with torch.random.fork_rng(devices=[]):
+                self.crystal_mech = CrystalMechModule(layout, catalog, d, config.init_std)
+        # Zero-init pure-Python Class & Deck mechanism module:
+        # all-class card/deck/power/relic corrections + RELIC_TRADER (LOSE, GAIN) fix, exact 0.0 Step-0 diff, zero RNG impact.
+        if config.class_deck_mech:
+            with torch.random.fork_rng(devices=[]):
+                self.class_deck_mech = ClassDeckMechModule(layout, catalog, d, config.init_std)
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
@@ -627,6 +664,10 @@ class SpireNet(nn.Module):
             nn.init.zeros_(self.ban_cond_proj.bias)
         if self.fool_mech is not None:
             self.fool_mech.reset_deterministic(self.config.init_std)
+        if self.crystal_mech is not None:
+            self.crystal_mech.reset_deterministic(self.config.init_std)
+        if self.class_deck_mech is not None:
+            self.class_deck_mech.reset_deterministic(self.config.init_std)
 
     @property
     def n_params(self) -> int:
@@ -738,6 +779,7 @@ class SpireNet(nn.Module):
             has_c = self.class_mech is not None
             has_t = self.tactical_mech is not None
             has_f = self.fool_mech is not None
+            has_cd = self.class_deck_mech is not None
             shared = build_mech_shared(
                 self._mech_slots,
                 self._mech_seat_cols,
@@ -750,7 +792,7 @@ class SpireNet(nn.Module):
                 B,
                 T,
                 need_relic=has_r,
-                need_class=(has_c or has_f),
+                need_class=(has_c or has_f or has_cd),
                 need_tactical=has_t,
             )
             ent_feats: list[Tensor] = []
@@ -801,6 +843,20 @@ class SpireNet(nn.Module):
                 x = x + fm_ent
                 mech_global_delta = fm_pre if mech_global_delta is None else mech_global_delta + fm_pre
                 mech_post_delta = fm_post if mech_post_delta is None else mech_post_delta + fm_post
+            if self.class_deck_mech is not None:
+                cdm_ent, cdm_pre, cdm_post = self.class_deck_mech(
+                    types, batch["raw"], batch["rel"], dest, B, T, x.dtype, shared=shared
+                )
+                x = x + cdm_ent
+                mech_global_delta = cdm_pre if mech_global_delta is None else mech_global_delta + cdm_pre
+                mech_post_delta = cdm_post if mech_post_delta is None else mech_post_delta + cdm_post
+        cm_act_delta: Tensor | None = None
+        if self.crystal_mech is not None:
+            cm_cell, cm_act_delta, cm_post = self.crystal_mech(
+                types, batch["raw"], batch["rel"], dest, B, T, A, a0, N, x.dtype
+            )
+            x = x + cm_cell
+            mech_post_delta = cm_post if mech_post_delta is None else mech_post_delta + cm_post
         H = x.new_zeros(N + 2, d).index_copy(0, dest, x)[: N + 1]
         R = torch.full((N + 2, 3), N, dtype=torch.long, device=x.device).index_copy(0, dest, batch["rel"])[: N + 1]
 
@@ -988,6 +1044,8 @@ class SpireNet(nn.Module):
             scale = torch.where(is_mend, self.mend_target_gate, 1).unsqueeze(1)
             refs = torch.cat([source_ref, target_ref * scale, seat_ref], dim=1)
         a = P_act.to(h.dtype) + self.act_refs(refs) + self.act_ctx(h[:, 0]).repeat_interleave(A, 0)
+        if cm_act_delta is not None:
+            a = a + cm_act_delta.to(a.dtype)
         if self.cycle_ban:
             # All collators and graph inputs already carry the stored history.
             # One mask keeps behavior/learner mixtures and entropy on the same legal set.

@@ -188,6 +188,10 @@ class PPOConfig:
     public_inputs_v2_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init FoolMechModule parameters (1.0 = default, omitted from config dicts)
     fool_mech_lr_mult: float = 1.0
+    # Dedicated LR multiplier for zero-init CrystalMechModule parameters (1.0 = default, omitted from config dicts)
+    crystal_mech_lr_mult: float = 1.0
+    # Dedicated LR multiplier for zero-init ClassDeckMechModule parameters (1.0 = default, omitted from config dicts)
+    class_deck_mech_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
@@ -268,6 +272,10 @@ class PPOConfig:
             f"public_inputs_v2_lr_mult {self.public_inputs_v2_lr_mult}: must be finite > 0"
         assert math.isfinite(self.fool_mech_lr_mult) and self.fool_mech_lr_mult > 0.0, \
             f"fool_mech_lr_mult {self.fool_mech_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.crystal_mech_lr_mult) and self.crystal_mech_lr_mult > 0.0, \
+            f"crystal_mech_lr_mult {self.crystal_mech_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.class_deck_mech_lr_mult) and self.class_deck_mech_lr_mult > 0.0, \
+            f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -291,6 +299,10 @@ class PPOConfig:
             del d["public_inputs_v2_lr_mult"]
         if self.fool_mech_lr_mult == 1.0:
             del d["fool_mech_lr_mult"]
+        if self.crystal_mech_lr_mult == 1.0:
+            del d["crystal_mech_lr_mult"]
+        if self.class_deck_mech_lr_mult == 1.0:
+            del d["class_deck_mech_lr_mult"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -525,6 +537,8 @@ def _param_groups(
     plan_lr_mult: float = 1.0,
     public_inputs_v2_lr_mult: float = 1.0,
     fool_mech_lr_mult: float = 1.0,
+    crystal_mech_lr_mult: float = 1.0,
+    class_deck_mech_lr_mult: float = 1.0,
     *,
     split_plan: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -544,6 +558,10 @@ def _param_groups(
     pv2_other: list[nn.Parameter] = []
     fm_decay: list[nn.Parameter] = []
     fm_other: list[nn.Parameter] = []
+    cm_decay: list[nn.Parameter] = []
+    cm_other: list[nn.Parameter] = []
+    cdm_decay: list[nn.Parameter] = []
+    cdm_other: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -557,6 +575,16 @@ def _param_groups(
                 fm_other.append(p)
             else:
                 fm_decay.append(p)
+        elif name.startswith("crystal_mech."):
+            if p.ndim < 2 or id(p) in no_decay:
+                cm_other.append(p)
+            else:
+                cm_decay.append(p)
+        elif name.startswith("class_deck_mech."):
+            if p.ndim < 2 or id(p) in no_decay:
+                cdm_other.append(p)
+            else:
+                cdm_decay.append(p)
         elif do_split_plan and name in plan_set:
             plan_p.append(p)
         elif p.ndim < 2 or id(p) in no_decay:
@@ -569,6 +597,10 @@ def _param_groups(
         f"ppo.public_inputs_v2_lr_mult={public_inputs_v2_lr_mult} requires model.public_inputs_v2 = True"
     assert fool_mech_lr_mult == 1.0 or bool(fm_decay or fm_other), \
         f"ppo.fool_mech_lr_mult={fool_mech_lr_mult} requires model.fool_mech = True"
+    assert crystal_mech_lr_mult == 1.0 or bool(cm_decay or cm_other), \
+        f"ppo.crystal_mech_lr_mult={crystal_mech_lr_mult} requires model.crystal_mech = True"
+    assert class_deck_mech_lr_mult == 1.0 or bool(cdm_decay or cdm_other), \
+        f"ppo.class_deck_mech_lr_mult={class_deck_mech_lr_mult} requires model.class_deck_mech = True"
     groups: list[dict[str, Any]] = [
         {"params": decay, "weight_decay": weight_decay},
         {"params": other, "weight_decay": 0.0},
@@ -594,6 +626,26 @@ def _param_groups(
         groups.append({
             "params": fm_other, "weight_decay": 0.0,
             "lr_mult": float(fool_mech_lr_mult), "fool_mech": True,
+        })
+    if cm_decay:
+        groups.append({
+            "params": cm_decay, "weight_decay": weight_decay,
+            "lr_mult": float(crystal_mech_lr_mult), "crystal_mech": True,
+        })
+    if cm_other:
+        groups.append({
+            "params": cm_other, "weight_decay": 0.0,
+            "lr_mult": float(crystal_mech_lr_mult), "crystal_mech": True,
+        })
+    if cdm_decay:
+        groups.append({
+            "params": cdm_decay, "weight_decay": weight_decay,
+            "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True,
+        })
+    if cdm_other:
+        groups.append({
+            "params": cdm_other, "weight_decay": 0.0,
+            "lr_mult": float(class_deck_mech_lr_mult), "class_deck_mech": True,
         })
     return [g for g in groups if g["params"]]
 
@@ -812,6 +864,8 @@ class Learner:
                 self.model, cfg.weight_decay, cfg.critic.lr,
                 public_inputs_v2_lr_mult=cfg.public_inputs_v2_lr_mult,
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
+                crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
+                class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
             )
         else:
             assert getattr(model, "critic", None) is None, "model.critic needs ppo.critic"
@@ -820,6 +874,8 @@ class Learner:
                 self.model, cfg.weight_decay, plan_lr_mult=plan_lr_mult,
                 public_inputs_v2_lr_mult=cfg.public_inputs_v2_lr_mult,
                 fool_mech_lr_mult=cfg.fool_mech_lr_mult,
+                crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
+                class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         for g in self.opt.param_groups:
@@ -1289,6 +1345,10 @@ class Learner:
             metrics["public_inputs_v2_lr"] = float(lr * cfg.public_inputs_v2_lr_mult)
         if cfg.fool_mech_lr_mult != 1.0:
             metrics["fool_mech_lr"] = float(lr * cfg.fool_mech_lr_mult)
+        if cfg.crystal_mech_lr_mult != 1.0:
+            metrics["crystal_mech_lr"] = float(lr * cfg.crystal_mech_lr_mult)
+        if cfg.class_deck_mech_lr_mult != 1.0:
+            metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -2574,7 +2634,9 @@ class Learner:
              migrate_structured_obs: bool = False,
              migrate_public_inputs_v2: bool = False,
              migrate_random_ban_input: bool = False,
-             migrate_fool_mech: bool = False) -> dict[str, Any]:
+             migrate_fool_mech: bool = False,
+             migrate_crystal_mech: bool = False,
+             migrate_class_deck_mech: bool = False) -> dict[str, Any]:
         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
 
         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
@@ -2635,6 +2697,10 @@ class Learner:
             compared = replace(compared, public_inputs_v2_lr_mult=self.cfg.public_inputs_v2_lr_mult)
         if saved_cfg.fool_mech_lr_mult != self.cfg.fool_mech_lr_mult:
             compared = replace(compared, fool_mech_lr_mult=self.cfg.fool_mech_lr_mult)
+        if saved_cfg.crystal_mech_lr_mult != self.cfg.crystal_mech_lr_mult:
+            compared = replace(compared, crystal_mech_lr_mult=self.cfg.crystal_mech_lr_mult)
+        if saved_cfg.class_deck_mech_lr_mult != self.cfg.class_deck_mech_lr_mult:
+            compared = replace(compared, class_deck_mech_lr_mult=self.cfg.class_deck_mech_lr_mult)
         if not allow_config_change and _normalise(compared.to_dict()) != _normalise(self.cfg.to_dict()):
             raise ValueError(f"{path}: checkpoint config differs from the learner's (allow_config_change=True "
                              "to override)")
@@ -2642,7 +2708,8 @@ class Learner:
         assert sum((migrate_public_history, migrate_seat_symmetry, migrate_coop_features, migrate_forecast,
                     migrate_calc, migrate_inputs2, migrate_rules, rules_free, migrate_critic,
                     migrate_hlgauss, migrate_plan, migrate_structured_obs, migrate_public_inputs_v2,
-                    migrate_random_ban_input, migrate_fool_mech)) <= 1, \
+                    migrate_random_ban_input, migrate_fool_mech, migrate_crystal_mech,
+                    migrate_class_deck_mech)) <= 1, \
             "perform checkpoint migrations separately"
         saved_rules_c = ck["counters"].get("rules")  # spire.rules: none recorded = a "mask" checkpoint
         saved_mode = "mask" if saved_rules_c is None else saved_rules_c["mode"]
@@ -2750,6 +2817,18 @@ class Learner:
             model_state = migrate_fool_mech_weights(model_state, self.model)
             ema_state = migrate_fool_mech_weights(ema_state, self.ema)
             optimizer_state = migrate_fool_mech_optimizer(optimizer_state, self.model, self.opt)
+        elif migrate_crystal_mech:
+            from .migrate_crystal_mech import migrate_crystal_mech_optimizer, migrate_crystal_mech_weights
+            assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
+            model_state = migrate_crystal_mech_weights(model_state, self.model)
+            ema_state = migrate_crystal_mech_weights(ema_state, self.ema)
+            optimizer_state = migrate_crystal_mech_optimizer(optimizer_state, self.model, self.opt)
+        elif migrate_class_deck_mech:
+            from .migrate_class_deck_mech import migrate_class_deck_mech_optimizer, migrate_class_deck_mech_weights
+            assert isinstance(self.model, SpireNet) and isinstance(self.ema, SpireNet)
+            model_state = migrate_class_deck_mech_weights(model_state, self.model)
+            ema_state = migrate_class_deck_mech_weights(ema_state, self.ema)
+            optimizer_state = migrate_class_deck_mech_optimizer(optimizer_state, self.model, self.opt)
         elif (not migrate_public_inputs_v2) and any(k.startswith("public_inputs_v2.") for k in model_state) and (
             [bool(g.get("public_inputs_v2")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("public_inputs_v2")) for g in self.opt.param_groups]
@@ -2762,14 +2841,32 @@ class Learner:
         ):
             from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
             optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
+        elif (not migrate_crystal_mech) and any(k.startswith("crystal_mech.") for k in model_state) and (
+            [bool(g.get("crystal_mech")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("crystal_mech")) for g in self.opt.param_groups]
+        ):
+            from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
+            optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
+        elif (not migrate_class_deck_mech) and any(k.startswith("class_deck_mech.") for k in model_state) and (
+            [bool(g.get("class_deck_mech")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("class_deck_mech")) for g in self.opt.param_groups]
+        ):
+            from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
+            optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
         elif (not migrate_plan) and allow_config_change and (
             len(optimizer_state["param_groups"]) != len(self.opt.param_groups)
             or [bool(g.get("plan")) for g in optimizer_state["param_groups"]]
             != [bool(g.get("plan")) for g in self.opt.param_groups]
         ):
             if (
-                any(g.get("public_inputs_v2") or g.get("fool_mech") for g in self.opt.param_groups)
-                or any(g.get("public_inputs_v2") or g.get("fool_mech") for g in optimizer_state["param_groups"])
+                any(
+                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech")
+                    for g in self.opt.param_groups
+                )
+                or any(
+                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech")
+                    for g in optimizer_state["param_groups"]
+                )
             ):
                 from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
                 optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
@@ -2795,6 +2892,10 @@ class Learner:
                 g["lr_mult"] = float(self.cfg.public_inputs_v2_lr_mult)
             if g.get("fool_mech"):
                 g["lr_mult"] = float(self.cfg.fool_mech_lr_mult)
+            if g.get("crystal_mech"):
+                g["lr_mult"] = float(self.cfg.crystal_mech_lr_mult)
+            if g.get("class_deck_mech"):
+                g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
             if not g.get("critic"):
                 g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
         if self.cfg.plans.hold_on:

@@ -116,7 +116,7 @@ def migrate_fool_mech_optimizer(
     ref_template = {
         k: copy.deepcopy(v)
         for k, v in ref_old.items()
-        if k not in ("params", "plan", "public_inputs_v2", "critic", "fool_mech", "lr_mult")
+        if k not in ("params", "plan", "public_inputs_v2", "critic", "fool_mech", "crystal_mech", "class_deck_mech", "lr_mult")
     }
     for new, live in fm_pairs:
         for after_id, param in zip(new["params"], live["params"]):
@@ -260,6 +260,18 @@ def migrate_checkpoint(
             if saved_pv2_g is not None
             else 1.0
         )
+        saved_cm_g = next((g for g in saved_pg if g.get("crystal_mech")), None)
+        cm_lr_mult = (
+            float(saved_cm_g.get("lr_mult", ck["config"].get("crystal_mech_lr_mult", 1.0)))
+            if saved_cm_g is not None
+            else 1.0
+        )
+        saved_cdm_g = next((g for g in saved_pg if g.get("class_deck_mech")), None)
+        cdm_lr_mult = (
+            float(saved_cdm_g.get("lr_mult", ck["config"].get("class_deck_mech_lr_mult", 1.0)))
+            if saved_cdm_g is not None
+            else 1.0
+        )
         if after_m.critic is not None:
             from .critic import optimizer_groups
             crit_lr = float(ck["config"].get("critic", {}).get("lr", 3e-4))
@@ -269,6 +281,8 @@ def migrate_checkpoint(
                 crit_lr,
                 public_inputs_v2_lr_mult=pv2_lr_mult,
                 fool_mech_lr_mult=lr_mult,
+                crystal_mech_lr_mult=cm_lr_mult,
+                class_deck_mech_lr_mult=cdm_lr_mult,
             )
         else:
             saved_plan_g = next((g for g in saved_pg if g.get("plan")), None)
@@ -282,6 +296,8 @@ def migrate_checkpoint(
                     plan_lr_mult=plan_lr_mult,
                     public_inputs_v2_lr_mult=pv2_lr_mult,
                     fool_mech_lr_mult=lr_mult,
+                    crystal_mech_lr_mult=cm_lr_mult,
+                    class_deck_mech_lr_mult=cdm_lr_mult,
                     split_plan=True,
                 )
             else:
@@ -291,6 +307,8 @@ def migrate_checkpoint(
                     plan_lr_mult=1.0,
                     public_inputs_v2_lr_mult=pv2_lr_mult,
                     fool_mech_lr_mult=lr_mult,
+                    crystal_mech_lr_mult=cm_lr_mult,
+                    class_deck_mech_lr_mult=cdm_lr_mult,
                     split_plan=False,
                 )
         opt = torch.optim.AdamW(pg, lr=float(ck["config"]["lr"]))
