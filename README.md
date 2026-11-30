@@ -4,8 +4,8 @@
 
 SpireNet is a reinforcement-learning agent for *Slay the Spire 2*. It plays Ascension 10, including the
 act-3 double boss, from the information a human player can see. The policy is an entity transformer trained
-with asynchronous PPO on a headless host that runs the unmodified game code. The code supports all six
-characters; `v2.0` releases weights for four of them.
+with asynchronous PPO on a headless host that runs the unmodified game code. `v2.1` releases 19M-class EMA
+weights for all six characters.
 
 This repository contains the host, the complete training and evaluation code, the configurations of the
 training lines and the seed panels used to measure them. Weights are attached to the GitHub
@@ -14,57 +14,50 @@ release.
 > SpireNet is an independent project. It is not affiliated with or endorsed by Mega Crit. The repository
 > contains no game files, game code or game text. Running it requires your own copy of the game.
 
-## Results (`v2.0` on game `v0.114.0`)
+## Results (`v2.1` on game `v0.114.0`)
 
-Raw network, greedy, no search at play time. Ascension 10, 3,000 games per character: the 1,000 seeds of
-the dev panel played twice and the 1,000 seeds of the blind panel played once
-(`eval/panels/<CHARACTER>-a10-dev1000.json`, `<CHARACTER>-a10-blind1000.json`).
+Raw network, greedy, EMA weights, no search at play time, standard Ascension 10 (`free` card choice).
+All six checkpoints are 19M-class EMA models slimmed with `py/scripts/slim_checkpoint.py`; checksums are in
+`models/SHA256SUMS` and full metadata in `models/manifest.json`.
 
-| Character | Model | Parameters | Training samples | Dev panel (two runs) | Blind panel | Total | Win rate (95 % CI) |
-|---|---|---:|---:|---:|---:|---:|---|
-| Silent | `silent-19m` | 18.5 M | 9.83 B | 899 / 902 | 895 | 2,696 / 3,000 | **89.9 %** (88.7–90.9) |
-| Defect | `defect-19m` | 18.5 M | 0.70 B | 872 / 874 | 871 | 2,617 / 3,000 | **87.2 %** (86.0–88.4) |
-| Ironclad | `ironclad-4m` | 4.2 M | 21.39 B | 795 / 791 | 800 | 2,386 / 3,000 | **79.5 %** (78.1–80.9) |
-| Fool | `fool-19m` | 18.5 M | 10.36 B | 666 / 662 | 659 | 1,987 / 3,000 | **66.2 %** (64.5–67.9) |
+| Character | Checkpoint | Parameters | Version | Evaluation panel | Win rate |
+|---|---|---:|---:|---|---:|
+| Ironclad | `IRONCLAD-S49-v41954-ema.pt` | 19.4 M | `v41954` | Dev + Blind (1,752 / 2,000) | **87.60 %** |
+| Silent | `SILENT-S35v3-v133333-ema.pt` | 18.5 M | `v133333` | Independent retest (8,986 / 10,000) | **89.86 %** |
+| Defect | `DEFECT-S48-v31332-ema.pt` | 19.0 M | `v31332` | Dev + Blind (1,808 / 2,000) | **90.40 %** |
+| Regent | `REGENT-S58-v8515-ema.pt` | 19.4 M | `v8515` | Dev panel (868 / 1,000) | **86.80 %** |
+| Necrobinder | `NECROBINDER-S50-v43692-ema.pt` | 19.4 M | `v43692` | Dev + Blind (1,633 / 2,000) | **81.65 %** |
+| Fool | `FOOL-S44f-v186154-ema.pt` | 19.5 M | `v186154` | Dev + Blind (1,452 / 2,000) | **72.60 %** |
 
-- Measured on Linux with the code of commit `70ba588` of this repository (`spire.habit_eval`, RTX 5090) with
-  the files attached to the release; checksums are in `models/SHA256SUMS`, every single run in
-  `models/manifest.json`.
+- On the same dev + blind protocol, the released Necrobinder checkpoint is **1.75 percentage points** below
+  mainline (**83.40 %**, 1,668 / 2,000), and the released Fool checkpoint is **2.40 percentage points** below
+  mainline (**75.00 %**, 1,500 / 2,000).
+- Each checkpoint declares its observation flags (`795` for Silent, `6939` for Defect, `15131` for Ironclad /
+  Regent / Necrobinder / Fool) and architecture flags automatically; nothing has to be set by hand.
 - The dev panels were used to monitor training. The seeds of the blind panels are in no dev panel; those
   panels are newer and were read less often. No game from either panel was ever used as training data.
-- The interval is the Wilson interval over the 3,000 games; the dev seeds count twice, so it is slightly too
-  narrow. A 1,000-game reading has a binomial standard error of about 1.3 points. Greedy play is not
-  bit-for-bit repeatable on a GPU (near-ties in bf16, batch composition); the "Dev panel" column shows two
-  runs of the same weights on the same seeds. Compare models on paired seeds and over more than one run.
-- Training samples are decisions the learner consumed for this network (the 19M networks count from their
-  distillation start, the 4M network from the start shared by all six characters).
-- These weights are checkpoints taken part-way along their training lines, all of them before the lines
-  switched to the observation format of 2026-11-28; they use observation flags `795`. The code for the two new
-  inputs (known draw-pile positions and structured references, flags `6939`, see `host/README.md`) is in the
-  repository; these weights do not use them yet. The weights declare their flags themselves; nothing has to be
-  set by hand.
-- Fool had about 55 % of its card pool reworked in game v0.114.0; these weights were trained after the rework.
-- Regent and Necrobinder: supported by the code and the panels; no weights are released this time.
+- A 1,000-game reading has a binomial standard error of about 1.0–1.4 points. Greedy play is not bit-for-bit
+  repeatable on a GPU (near-ties in bf16, batch composition); compare models on paired seeds and over more
+  than one run.
 - Dread mode: the host supports `--dread` and the Dread panels of all characters are included; no Dread
   weights are released yet.
-- Results and weights of `v1.1` (game v0.113.1, four characters): tag
-  [`v1.1`](https://github.com/YuuLuo/spirenet/releases/tag/v1.1).
+- Previous releases: [`v2.0`](https://github.com/YuuLuo/spirenet/releases/tag/v2.0) (game v0.114.0, four
+  characters) and [`v1.1`](https://github.com/YuuLuo/spirenet/releases/tag/v1.1) (game v0.113.1, four
+  characters).
 
-## What changed in `v2.0`
+## What changed in `v2.1`
 
-- Game v0.114.0.
-- Known draw-pile positions ([#2](https://github.com/YuuLuo/spirenet/issues/2)): cards the player put on top or
-  at the bottom of the draw pile, and cards whose place after a shuffle is fixed by a rule, now carry their
-  position in the observation; the search resampler keeps them in place.
-- Structured references: the card type an event option rewards and the cards stored in relics and powers,
-  which were text only, are now a table.
-- Turn summaries corrected: Shiv cards, Fool's multi-hit attacks, the end-of-turn damage of the Insatiable
-  dominion in Dread mode.
-- Model: distributional value head (HL-Gauss), mechanism encoders parsed from the catalog (relics, classes,
-  powers).
-- Training: a fixed recipe that distils a 4M network into the 19M network once it stops improving, random card
-  bans and ban plans, hard-case replay.
-- Host: `--dread` runs the game's own Dread mode.
+- **All six characters released (19M-class EMA)**: adds Regent (`86.80 %`) and Necrobinder (`81.65 %`) and
+  upgrades Ironclad (`87.60 %`), Defect (`90.40 %`), Fool (`72.60 %`), and Silent (`89.86 %` on 10,000 games).
+- **PublicInputsV2 (`reset_flags` bit 13 / `15131`)**: adds six public observation trailer tables (Tables
+  21–26: card metadata, extra card rows, power metadata, foe extra state, map node info, parent menu context)
+  with strict read-only leak tests (`obs --selftest` 21/21 passing) and native C tokenizer v9.
+- **Calc2 / Calc3 (`16775963`) & Calc4 (`33553179`) host truth fixes**: refines turn/lethal/block summaries
+  (including `SandpitPower` / `TheInsatiable`, `StoneCalendar`, `TheBombPower`, `ScreamingFlagon`,
+  `WitheringPresence`, `SteamEruption`, Fool double-block/stretch, Necrobinder/Regent mechanics) and adds
+  event relic `STRUCT_REF` roles 6 & 7 (`EVENT_LOSE_RELIC` / `EVENT_GAIN_RELIC`).
+- **Model & rules modules**: adds `fool_mech`, `crystal_mech` (Crystal Sphere minigame), `class_deck_mech`,
+  conditional resampler v2, Batch 0/1/2 `CycleBan` rules, and checkpoint `actor_reset_flags` persistence.
 
 ## How it works
 

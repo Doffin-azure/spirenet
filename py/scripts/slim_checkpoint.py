@@ -42,8 +42,8 @@ def main(src, dst):
     if isinstance(tok.get("removal_ratings"), str):
         tok["removal_ratings"] = base(tok["removal_ratings"])
     extra["tokenizer"] = tok
-    slim = {"format": full["format"], "ema": full["ema"], "extra": extra,
-            "counters": full["counters"], "config": strip_paths(full["config"])}
+    slim = {"format": full.get("format", 1), "ema": full["ema"], "extra": extra,
+            "counters": full["counters"], "config": strip_paths(full.get("config", {}))}
     torch.save(slim, dst)
     back = torch.load(dst, map_location="cpu", weights_only=False)
     assert list(back["ema"]) == list(full["ema"])
