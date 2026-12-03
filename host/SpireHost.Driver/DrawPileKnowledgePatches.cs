@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
@@ -397,7 +398,7 @@ internal static class DrawPileKnowledgePatches
     // -----------------------------------------------------------------------------------------------------
 
     private static void CmdAddPrefix(
-        IEnumerable<CardModel> cards,
+        ref IEnumerable<CardModel> cards,
         CardPile newPile,
         CardPilePosition position,
         bool skipVisuals,
@@ -414,6 +415,12 @@ internal static class DrawPileKnowledgePatches
 
         if (newPile.Type == PileType.Draw)
         {
+            // Materialize deferred LINQ / iterator sequences once via ref before iterating so any
+            // side effects or RNG draws inside a lazy Select(...) are never executed twice.
+            if (cards is not ICollection<CardModel> and not IReadOnlyCollection<CardModel>)
+            {
+                cards = cards.ToArray();
+            }
             // Determine owning player from first card (if any) without mutating anything.
             Player? owner = null;
             int validCount = 0;
@@ -561,13 +568,22 @@ internal static class DrawPileKnowledgePatches
     //  4. Transform (CardCmd.Transform)
     // -----------------------------------------------------------------------------------------------------
 
-    private static void TransformPrefix(IEnumerable<CardTransformation> transformations, out DrawOpContext? __state)
+    private static void TransformPrefix(ref IEnumerable<CardTransformation> transformations, out DrawOpContext? __state)
     {
         __state = _op.Value;
         RunContext? ctx = CurrentCtx();
-        if (ctx == null || transformations == null)
+        // DrawPileKnowledge only tracks in-combat DrawPile slots. Skip out-of-combat deck transforms
+        // (e.g. Pandora's Box passes a lazy Select(...) calling PlayerRng.Transformations) and
+        // materialize deferred IEnumerables once via ref before iterating so RNG is never drawn twice.
+        if (ctx == null || transformations == null
+            || CombatManager.Instance?.IsInProgress != true
+            || CombatManager.Instance.IsEnding)
         {
             return;
+        }
+        if (transformations is not ICollection<CardTransformation> and not IReadOnlyCollection<CardTransformation>)
+        {
+            transformations = transformations.ToArray();
         }
         List<TransformEntry>? entries = null;
         foreach (CardTransformation t in transformations)
@@ -852,13 +868,19 @@ internal static class DrawPileKnowledgePatches
     //  6. In-place mutations in DrawPile (CardCmd.Upgrade & CardCmd.Preview)
     // -----------------------------------------------------------------------------------------------------
 
-    private static void UpgradePrefix(IEnumerable<CardModel> cards, out List<UpgradeSnapshot>? __state)
+    private static void UpgradePrefix(ref IEnumerable<CardModel> cards, out List<UpgradeSnapshot>? __state)
     {
         __state = null;
         RunContext? ctx = CurrentCtx();
-        if (ctx == null || cards == null || CombatManager.Instance.IsEnding)
+        if (ctx == null || cards == null
+            || CombatManager.Instance?.IsInProgress != true
+            || CombatManager.Instance.IsEnding)
         {
             return;
+        }
+        if (cards is not ICollection<CardModel> and not IReadOnlyCollection<CardModel>)
+        {
+            cards = cards.ToArray();
         }
         foreach (CardModel c in cards)
         {
