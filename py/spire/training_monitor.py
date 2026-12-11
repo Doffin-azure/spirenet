@@ -100,6 +100,7 @@ def snapshot(run=None):
             "win_interval": interval(wins, len(episodes)), "recent_count": len(recent),
             "recent_win_rate": sum(e.get("result") == "win" for e in recent) / len(recent) if recent else None,
             "losses": losses, "history": history, "eval": evaluation,
+            "routes": read_json(root / "route-monitor.json") or None,
             "errors": {k: state.get(k, 0) for k in ("crashes", "timeouts", "aborted", "lost")}}
 
 

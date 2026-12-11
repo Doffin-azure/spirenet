@@ -5,6 +5,21 @@ const num = value => value == null ? "—" : Number(value).toLocaleString("zh-CN
 const loss = value => value == null ? "—" : Number(value).toFixed(5);
 const duration = seconds => `${Math.floor(seconds / 60).toString().padStart(2,"0")}:${Math.floor(seconds % 60).toString().padStart(2,"0")}`;
 let current = null;
+const routePanel=document.createElement("section");
+routePanel.className="panel";
+routePanel.innerHTML='<h2>路线选择诊断</h2><p class="muted" id="route-source"></p><p class="muted">独立 CPU 对局每小时采样最新检查点，使用训练时的随机策略。问号指地图图标，实际进入后可能触发战斗。仅统计需要模型选择的节点；自动经过的节点不计入。</p><div class="table-wrap"><table><thead><tr><th>范围</th><th>地图选择数</th><th>问号 / 全部</th><th>有其他类型可选时选问号</th><th>均匀选节点参考</th><th>可选战斗时选问号</th><th>普通战斗 / 精英 / 其他</th></tr></thead><tbody id="route-rows"></tbody></table></div><p class="muted">比例高于均匀参考表示偏好问号，不直接代表策略不合理；各幕样本受存活率影响。统计为当前诊断批次，刷新批次后不与旧模型混合。</p>';
+document.querySelector("footer").before(routePanel);
+function routes(data){
+  const r=data.routes;
+  text("route-source",r ? `${r.source} · 模型 ${r.version} · ${r.policy} · ${r.episodes}/${r.expected_episodes} 局 · ${r.state === "finished" ? "本批完成" : "采样中"} · 更新 ${new Date(r.updated*1000).toLocaleString("zh-CN")}` : "等待路线诊断数据；训练历史没有候选路线记录，无法补算。");
+  $("route-rows").replaceChildren();
+  for(const g of r?.groups || []){
+    const tr=document.createElement("tr"), s=g.selected;
+    const ratio=(n,d)=>d ? `${pct(n/d)} (${n}/${d})` : "暂无样本";
+    [g.act == null ? "全部" : `第 ${g.act+1} 幕`,num(g.count),ratio(s.Unknown || 0,g.count),ratio(g.mixed_unknown,g.mixed_count),g.mixed_count ? pct(g.uniform_expected/g.mixed_count) : "暂无样本",ratio(g.combat_unknown,g.combat_count),`${s.Monster || 0} / ${s.Elite || 0} / ${g.count-(s.Unknown || 0)-(s.Monster || 0)-(s.Elite || 0)}`].forEach(v=>{const td=document.createElement("td");td.textContent=v;tr.appendChild(td);});
+    $("route-rows").appendChild(tr);
+  }
+}
 function text(id,value){$(id).textContent=value;}
 function chart(){
   const key=$("metric").value;
@@ -22,6 +37,7 @@ function chart(){
 }
 function render(data){
   current=data;
+  routes(data);
   const labels={pending:"等待启动",running:"训练中",completed:"训练时段完成",stopped:"已停止",failed:"异常退出",stale:"日志未更新"};
   text("status",labels[data.status] || data.status);$("status").dataset.status=data.status;
   text("source",data.source);text("percent",pct(data.progress));$("progress").value=data.progress;
