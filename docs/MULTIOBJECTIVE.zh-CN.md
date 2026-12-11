@@ -1,78 +1,68 @@
-# 动作级多目标联合训练
+# 战斗指标联合训练
 
-SpireNet 可以在 PPO 训练的同时，为每个候选动作预测通关结果、剩余楼层和当前战斗结束血量。三个动作预测目标与策略共享 Transformer 及动作表示，梯度共同更新共享参数。解释接口输出结构化对比，不需要调用语言模型。
+PPO 与三个动作级预测目标共同更新共享 Transformer。解释接口直接输出候选动作的预测指标和差值，不依赖语言模型。
 
-## 目标定义
+| 指标 | 真实标签 |
+|---|---|
+| 每回合伤害 | 从当前动作执行前到本场战斗结束，敌人实际损失的血量总和 / 剩余回合数 |
+| 每回合格挡 | 同一期间玩家获得的格挡总量 / 剩余回合数 |
+| 每回合抽牌 | 同一期间玩家实际抽牌次数 / 剩余回合数 |
 
-| 目标 | 标签 | 损失 | 输出单位 |
-|---|---|---|---|
-| 通关 | 该动作所在完整对局的胜负 | BCE with logits | 预测概率，0–1 |
-| 剩余楼层 | 对局终止楼层减当前楼层 | MSE，除以 `ppo.floors_scale` 计算 | 楼层数 |
-| 战斗结束血量 | 当前战斗结束时队伍平均血量比例 | MSE | 0–1 |
+剩余回合数包含当前回合，当前回合只计决策之后的增量。伤害不含敌人格挡吸收与过量伤害；格挡统计获得量，不代表有效抵挡量；抽牌包含后续自然抽牌，生成卡牌不算抽牌。多人模式为团队总量。战斗外动作和未完成的战斗不提供这些标签。
 
-标签使用现有 `RolloutStore` / `episode_targets` 中的真实游戏结果。只监督实际执行过的动作，其他动作依靠网络泛化。截断对局或提前释放的片段没有完整胜负与楼层标签时，沿用 `win_mask`；尚未结束的战斗没有血量标签时，沿用 `hp_mask`。非战斗决策不训练或展示战斗结束血量。被动作规则屏蔽的选择不参与动作预测损失。
+`CombatOutcomes` 只读订阅游戏 `CombatHistory.Changed`，逐条累计记录，覆盖自动行动、跨回合以及最后击杀。统计在每局初始化时归零，在战斗结束后保留。协议 GLOBAL 的 23、62、63 分别携带累计伤害、格挡和抽牌数；HEADER[15] 的高字节为统计协议版本 1，低 24 位为当前或刚结束战斗的回合数。这些槽位没有进入 tokenizer 的策略特征。
 
-训练目标为原有 PPO、状态价值和辅助损失，加上：
+`episode_targets` 用战斗末尾累计值减去当前值，再除以剩余回合数。缺失统计协议、截断、未完成战斗不提供监督。标签通过 Segment、IPC、RolloutBatch 传入普通和 CUDA 学习路径；只监督实际执行的合法动作。
 
-`0.25 × 动作通关损失 + 0.1 × 动作楼层损失 + 0.1 × 动作血量损失`
+三个输出均为 softplus 非负实数，单位直接对应伤害点、格挡点、张。MSE 分别用 30、20、5 缩放，权重由 `ppo.action_outcome_coef` 控制，当前为 `[0.25, 0.1, 0.1]`。损失按 minibatch 总样本权重归一化，填充、缺失标签和被屏蔽动作不贡献梯度。日志为 `loss_action_damage`、`loss_action_block`、`loss_action_draw`。
 
-三项系数可以配置，但启用时必须全部为正。它们控制联合训练的梯度强度；策略的奖励偏好由 `[rewards]` 控制。这是共享表示的多任务联合训练。动作预测没有被硬性加权成策略分数，不能将预测差值称为原策略的因果贡献，也不能宣称得到了一条 Pareto 前沿。
+当前配置关闭楼层奖励和楼层辅助损失，保留通关、死亡、精英、Boss 奖励以及原有状态级通关与战后血量预测。多目标预测帮助学习共享表示；策略仍由 PPO 优化。预测差值不能被解释成策略内部的因果贡献，也没有独立验证的准确率或校准保证。
 
-## 代码位置
+## 本机环境与启动
 
-- `py/spire/model.py`：`ModelConfig.action_outcomes` 和 `action_outcome_head`，从候选动作表示生成三个输出。
-- `py/spire/action_outcomes.py`：目标损失、单位转换、无语言模型的解释接口。
-- `py/spire/learner.py`：普通 PPO 路径的联合反向传播及三项损失日志。
-- `py/spire/trainstep.py`：CUDA 加速路径的相同目标，支持图捕获和微批次累积。
-- `py/configs/runs/multiobjective-local.toml`：单 GPU、4 个真实游戏环境的训练配置。
+宿主固定为游戏 v0.115.0，commit `5b7e59a8`，程序集 SHA256 为 `395dc11003ea6abed934d9ce13cec62c151715b30399a0d7805978a4e3bdbbf0`。需自行拥有游戏；程序集、生成的 catalog、训练检查点均不入 Git。
 
-## 本地运行
+使用 .NET SDK 9.0.321、Python 3.13、PyTorch 2.11.0+cu128。仓库 `.venv` 复用本机已有的 CUDA PyTorch，pytest 安装在虚拟环境中。完整 Python 依赖见 `py/requirements.txt`。
 
-依照 `host/README.md`，使用自己拥有的匹配版本游戏准备程序集、生成 catalog，并编译 SpireHost。需要 .NET 9 SDK。Python 环境需要 `py/requirements.txt` 中的运行依赖。Windows 示例配置引用 `configs/real_host.toml`；Linux 需设置相应的宿主配置路径。
-
-在 `py/` 下运行：
+从仓库根目录准备宿主：
 
 ```powershell
-python -B -m spire.train --config configs/runs/multiobjective-local.toml
+python -B host/tools/prepare_game_dir.py "你的 v0.115.0 游戏目录"
+./host/make-publicized.ps1
+dotnet build host/SpireHost/SpireHost.csproj -c Release -nodeReuse:false -p:UseSharedCompilation=false
+./host/out/bin/SpireHost/release/SpireHost.exe --export-vocab host/out/vocab-export --merge host/vocab/vocab.json
+Copy-Item host/out/vocab-export/catalog.json host/vocab/catalog.json
+./host/make-dist.ps1 -Label combat-rates-v0115
 ```
 
-这个配置从随机初始化开始，使用一张 CUDA 显卡、一个采样进程和四个真实宿主，默认训练静默 A0。资源设置是可调整的起点，尚未经过真实游戏吞吐和峰值内存测量。普通学习路径用于减少对本地编译工具的要求。若切换到 CUDA 加速学习器，需要按原项目要求准备原生模块。
+词表版本 5，vocab hash `0xD47C2735`，catalog hash `0x19EDFBF9`。训练使用不可变 dist 目录。将下面的路径替换为构建命令实际打印的 dist 目录：
 
-训练期间，`metrics.jsonl` 记录 `loss_action_win`、`loss_action_floors` 和 `loss_action_hp`。它们是按微批次累加、按学习 minibatch 平均的目标损失。未出现对应标签时损失可为零，这不表示模型已经学会该目标。
+```powershell
+./.venv/Scripts/python.exe -B py/scripts/train_multiobjective.py --dist host/dist/<stamp>-combat-rates-v0115 --duration 3600
+```
 
-同一配置的训练存档可用 `--resume` 恢复。开启新增输出会改变参数集合；现有发布权重不能直接作为这种模型的完整训练存档加载，当前没有提供旧存档迁移。关闭开关和损失系数时保留原模型参数及初始化。
+默认从随机权重开始，单 GPU、4 个真实环境，静默 A0。默认启动器运行 300 秒；用 `--duration` 指定训练时长，`--max-updates` 限制更新数，`--resume` 恢复同一运行。训练文件位于 `runs/<run-name>/`；启动器只在被忽略的 runs 目录生成本机配置。旧版模型和旧指标检查点不适用于这组目标。
 
-## 输出解释
-
-拿到真实局面经 tokenizer 编码的 `batch` 后，用新模型计算输出，将它交给接口：
+## 解释接口
 
 ```python
 from spire.action_outcomes import explain_actions
 
-out = model(batch)
-report = explain_actions(
-    out,
-    action_labels,
-    in_combat=in_combat,
-    selected_action=chosen_action,
-    top_k=5,
-)
+report = explain_actions(model(batch), action_labels, in_combat=True,
+                         selected_action=chosen_action, top_k=5)
 ```
 
-`batch` 必须只有一个局面，`action_labels` 的顺序与原动作行号一致。保留实际采样所需的历史和掩码。接口输出策略概率、各目标的预测、相对所选动作的预测差值，过滤非法动作；它不重排或改变策略。未传入 `selected_action` 时，展示基础策略概率最高的合法动作。策略概率按原始 logits 计算，不包含探索混合或温度调整。
+输入 batch 仅包含一个真实决策，动作标签必须与动作行一致。返回策略概率、三个战斗指标、相对选中动作的差值；战斗外指标为 null。概率为原始策略 softmax，未包含采样温度或探索混合。候选动作按策略概率排序，不用预测指标重新排序。
 
-输出中的概率只是一项待校准的预测。没有训练的新模型也能产生数字，不能将其用于游戏建议。正式使用前，应在未参与训练的真实对局中按决策类型统计胜负 Brier 分数、概率校准误差、楼层 MAE 和血量 MAE，并与原有状态级预测进行比较。候选动作间的差异还需要配对模拟验证；训练只观测了实际动作的后续结果，稀少动作存在覆盖不足。
+## 验证范围
 
-这些目标的意义是“执行动作后，继续采用训练时行为策略的预期结果”，并非最优续局保证。对新的策略或游戏版本应重新评估。接口明确保留 `calibration` 和 `causal_explanation` 字段，避免将未经验证的预测包装为确切理由。
-
-## 验证
-
-在 `py/` 下运行：
+7 项数学、梯度、模型存档和 CUDA 图捕获检查通过。v0.115.0 宿主编译、启动、词表导出、补丁清单和部署校验通过；5 局真实随机合法动作对局得到 271 个战斗标签。短训练及检查点恢复累计完成 3 次 PPO 更新、6,269 个样本、112 个完整对局，宿主无崩溃、超时或异常中断。三个目标损失均有有限非零记录。这些结果验证运行链路，不证明模型的对局能力和指标预测准确率。
 
 ```powershell
-python -B -m unittest discover -s checks -p test_action_outcomes.py -v
+# 在 py 目录运行
+../.venv/Scripts/python.exe -B -m unittest discover -s checks -p test_action_outcomes.py -v
+# 在仓库根目录运行真实对局检查
+./.venv/Scripts/python.exe -B py/checks/check_real_combat_rates.py --dist host/dist/<stamp>-combat-rates-v0115
 ```
 
-检查目标损失的解析值、实际动作梯度、缺失标签、加权标签、微批次累积、共享表示梯度、优化器更新、真实词表下的模型存档往返、默认配置兼容、解释动作掩码，以及可用 CUDA 设备上的损失与梯度一致性、图捕获重放。测试使用张量数学输入，不模拟游戏、不报告虚构胜率。
-
-实际游戏联合训练、模型准确率和整条异步采样流程需要游戏环境进行验证；这些检查不由上述数学和模型测试代替。
+正式评估应使用未参与训练的对局，报告三个指标的 MAE，并按决策类型和动作覆盖情况分组。当前验证覆盖静默 A0；其他角色、新版规则的所有边界情况及完整上游回放验证尚未覆盖。

@@ -26,7 +26,7 @@ clip = 0.2
 target_kl = 0.03
 floors_scale = 50.0
 aux_win = 0.1
-aux_floors = 0.1
+aux_floors = 0.0
 aux_hp = 0.1
 bf16 = true
 
@@ -39,7 +39,7 @@ lam_micro = 0.99
 stitch_segments = true
 
 [rewards]
-floor = 0.01
+floor = 0.0
 elite = 0.02
 boss = 0.1
 win = 1.0

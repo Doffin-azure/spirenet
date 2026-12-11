@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 
-OBJECTIVES = ("win", "floors", "combat_hp")
+OBJECTIVES = ("damage_per_turn", "block_per_turn", "draw_per_turn")
 
 
 def validate_coefficients(coef: Sequence[float]) -> None:
@@ -19,21 +19,17 @@ def validate_coefficients(coef: Sequence[float]) -> None:
 
 
 def predictions(raw: Tensor) -> Tensor:
-    return torch.stack((raw[..., 0].sigmoid(), F.softplus(raw[..., 1]), raw[..., 2].sigmoid()), -1)
+    return F.softplus(raw)
 
 
 def outcome_losses(
-    raw: Tensor, actions: Tensor, win: Tensor, floors: Tensor, hp: Tensor,
-    masks: Sequence[Tensor], denominators: Sequence[float | Tensor], floors_scale: float,
+    raw: Tensor, actions: Tensor, damage: Tensor, block: Tensor, draw: Tensor,
+    masks: Sequence[Tensor], denominators: Sequence[float | Tensor], scales: Sequence[float] = (30., 20., 5.),
 ) -> tuple[Tensor, Tensor, Tensor]:
     # 只监督实际执行的动作；未知结局、未结束战斗和填充行不产生监督。
     chosen = raw.gather(1, actions[:, None, None].expand(-1, 1, 3)).squeeze(1).float()
-    safe = tuple(torch.where(m > 0, t, torch.zeros_like(t)) for m, t in zip(masks, (win, floors, hp)))
-    errors = (
-        F.binary_cross_entropy_with_logits(chosen[:, 0], safe[0], reduction="none"),
-        (F.softplus(chosen[:, 1]) / floors_scale - safe[1]).square(),
-        (chosen[:, 2].sigmoid() - safe[2]).square(),
-    )
+    safe = tuple(torch.where(m > 0, t, torch.zeros_like(t)) for m, t in zip(masks, (damage, block, draw)))
+    errors = tuple(((F.softplus(chosen[:, j]) - safe[j]) / scales[j]).square() for j in range(3))
     return tuple((e * m).sum() / d for e, m, d in zip(errors, masks, denominators))
 
 
@@ -71,18 +67,13 @@ def explain_actions(
         rows.append({
             "action": i, "label": labels[i], "selected": i == selected,
             "policy_probability": float(probs[i]),
-            "estimated_win_probability": values[i][0],
-            "estimated_remaining_floors": values[i][1],
-            "estimated_post_combat_hp_fraction": values[i][2] if in_combat else None,
-            "difference_from_selected": {
-                "win_probability": values[i][0] - values[selected][0],
-                "remaining_floors": values[i][1] - values[selected][1],
-                "post_combat_hp_fraction": values[i][2] - values[selected][2] if in_combat else None,
-            },
+            "predicted_combat_rates": {key: values[i][j] if in_combat else None for j, key in enumerate(OBJECTIVES)},
+            "difference_from_selected": {key: values[i][j] - values[selected][j] if in_combat else None
+                                         for j, key in enumerate(OBJECTIVES)},
         })
     return {
-        "schema_version": 1, "selected_action": selected, "actions": rows,
-        "semantics": "predicted outcomes after this action and continuation of the training behavior policy",
+        "schema_version": 2, "selected_action": selected, "actions": rows,
+        "semantics": "remaining combat totals per remaining round, including current round; team totals",
         "calibration": "not independently validated", "causal_explanation": False,
         "notice_zh": "各项为模型预测；候选动作可能缺少训练覆盖，差值不等于已验证的收益或内部决策原因。",
     }

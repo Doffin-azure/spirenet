@@ -109,6 +109,11 @@ class Facts(NamedTuple):
     elites_won: int = 0  # GLOBAL[ELITES_WON]
     bosses_won: int = 0  # GLOBAL[BOSSES_WON]
     terminal_reason: int = 0  # GLOBAL[TERMINAL_REASON] of a TERMINAL frame (0 for OBS frames)
+    damage_total: int = 0
+    block_total: int = 0
+    draw_total: int = 0
+    combat_round: int = 0
+    outcomes_version: int = 0
 
     @property
     def terminal(self) -> bool:
@@ -123,7 +128,7 @@ class Facts(NamedTuple):
 _TRUNC = frozenset(int(r) for r in TRUNCATION_REASONS)
 _CAPS = frozenset((int(TerminalReason.DECISION_CAP), int(TerminalReason.COMBAT_TURN_CAP)))
 _LOSS = int(Result.LOSS)
-(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON) = range(len(Facts._fields))
+(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON) = range(12)
 _HP_COLS = [int(SeatCol.HP), int(SeatCol.MAX_HP)]
 
 
@@ -184,7 +189,9 @@ def frame_facts(frame: Frame) -> Facts:
     else:
         hp = team_hp_fraction(frame.table(Table.SEATS))
     return Facts(msg, frame.result, kind, floor, room, bool(ic), hp, frame.n_actions, bool(frame.flags & _F_OVF),
-                 elites, bosses, reason if msg == _TERMINAL else 0)
+                 elites, bosses, reason if msg == _TERMINAL else 0,
+                 int(frame.glob[23]), int(frame.glob[62]), int(frame.glob[63]),
+                 int(frame.header[15]) & 0xFFFFFF, int(frame.header[15]) >> 24)
 
 
 @dataclass(frozen=True)
@@ -262,6 +269,8 @@ class EpisodeTargets:
     n_combats: int = field(default=0)
     # the five components in float64 (the critic's component rewards are summed from these: notes/critic/contract.md 4.1)
     components64: dict[str, NDArray[np.float64]] = field(default_factory=dict)
+    combat_rates: F32 = field(default_factory=lambda: np.zeros((0, 3), np.float32))
+    combat_rates_mask: NDArray[np.bool_] = field(default_factory=lambda: np.zeros(0, bool))
 
 
 def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = RewardConfig()) -> EpisodeTargets:
@@ -349,6 +358,24 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
     if finished:
         out.win = float(outcome == Outcome.WIN)
         out.floors_left = np.maximum(floor[-1] - floor[:m], 0.0).astype(np.float32)
+    out.combat_rates = np.zeros((m, 3), np.float32)
+    out.combat_rates_mask = np.zeros(m, bool)
+    # 每个动作之后到本场战斗结束的增量，除以包含当前回合的剩余回合数。
+    for end in end_t:
+        rows = np.flatnonzero(combat_id == combat_id[end])
+        final = facts[end + 1]
+        if final.outcomes_version != 1 or final.truncated or final.combat_round < 1:
+            continue
+        totals = np.array((final.damage_total, final.block_total, final.draw_total))
+        for row in rows:
+            current = facts[row]
+            if current.outcomes_version != 1 or not 1 <= current.combat_round <= final.combat_round:
+                continue
+            delta = totals - (current.damage_total, current.block_total, current.draw_total)
+            if (delta < 0).any():
+                raise ValueError("combat outcome counters decreased inside an episode")
+            out.combat_rates[row] = delta / (final.combat_round - current.combat_round + 1)
+            out.combat_rates_mask[row] = True
     return out
 
 

@@ -112,6 +112,8 @@ class Segment:
     floors_left: F32 = field(default_factory=lambda: np.zeros(0, np.float32))
     hp_post: F32 = field(default_factory=lambda: np.zeros(0, np.float32))
     hp_mask: NDArray[np.bool_] = field(default_factory=lambda: np.zeros(0, bool))
+    combat_rates: F32 = field(default_factory=lambda: np.zeros((0, 3), np.float32))
+    combat_rates_mask: NDArray[np.bool_] = field(default_factory=lambda: np.zeros(0, bool))
     t_first: float = 0.0  # wall-clock time (time.time()) of the first / last decision: policy lag in seconds
     t_last: float = 0.0
     # advice record (spire.advice; None when the store records none): candidate ACTIONS row per step (-1 = none)
@@ -167,6 +169,8 @@ class Segment:
         self.combat_id = t.combat_id[sl].copy()
         self.hp_post = np.nan_to_num(t.hp_post[sl], nan=0.0)
         self.hp_mask = t.hp_mask[sl].copy()
+        self.combat_rates = t.combat_rates[sl].copy()
+        self.combat_rates_mask = t.combat_rates_mask[sl].copy()
         n = len(self)
         if t.win is not None and t.floors_left is not None:
             self.win = np.full(n, t.win, np.float32)
@@ -1041,6 +1045,8 @@ class RolloutBatch:
     hp_post: F32
     hp_mask: NDArray[np.bool_]
     staleness: NDArray[np.int64]  # learner version - acting version, per step
+    combat_rates: F32
+    combat_rates_mask: NDArray[np.bool_]
     characters: NDArray[np.int32]  # (steps, 4), canonical lineup's character ids; absent seats = 0
     ascension: NDArray[np.int16]
     n_seats: NDArray[np.int8]
@@ -1148,6 +1154,7 @@ def build_batch(segments: Sequence[Segment], gae_cfg: GAEConfig, current_version
         win=_cat(segments, "win"), win_mask=_cat(segments, "win_mask"),
         floors_left=_cat(segments, "floors_left"),
         hp_post=_cat(segments, "hp_post"), hp_mask=_cat(segments, "hp_mask"),
+        combat_rates=_cat(segments, "combat_rates"), combat_rates_mask=_cat(segments, "combat_rates_mask"),
         staleness=current_version - versions,
         characters=np.repeat(np.asarray([(*s.meta.characters, *((0,) * (4 - len(s.meta.characters))))
                                          for s in segments], np.int32), lens, axis=0),

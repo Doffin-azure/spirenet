@@ -151,6 +151,8 @@ public sealed partial class ObsEncoder
         _w.Header[Hd.StepId] = stepId;
         _w.Header[Hd.Result] = result;
         _w.Header[Hd.AutoSteps] = autoSteps;
+        // 高字节标识统计协议；低 24 位为当前或刚结束战斗的回合数。
+        _w.Header[Hd.Reserved] = (1 << 24) | CombatOutcomes.Round;
     }
 
     private void Begin(RunContext ctx, Decision? d)
@@ -372,6 +374,9 @@ public sealed partial class ObsEncoder
         g[Gl.ViewMode] = Options.ViewMode;
         g[Gl.ViewSeat] = Options.ViewSeat;
         g[Gl.ActingSeat] = actingSeat;
+        g[23] = CombatOutcomes.Damage;
+        g[62] = CombatOutcomes.Block;
+        g[63] = CombatOutcomes.Draw;
         g[Gl.Ascension] = run.AscensionLevel;
         g[Gl.GameMode] = Enum(Ev.GameMode, (int)run.GameMode);
         g[Gl.ActIndex] = run.CurrentActIndex;

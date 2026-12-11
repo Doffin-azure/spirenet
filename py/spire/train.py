@@ -2308,6 +2308,7 @@ def _latest_per_slot(reps: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
     keep = ("loss_pi", "loss_v", "loss_win", "loss_floors", "loss_hp", "loss_ent_bonus", "loss_uniform_ce",
+            "loss_action_damage", "loss_action_block", "loss_action_draw",
             "behavior_kl_before_update", "behavior_importance_p99", "behavior_importance_max",
             "gae_cut_segments", "gae_joined_cuts",
             "entropy", "entropy_norm", "entropy_base", "entropy_base_norm",

@@ -577,14 +577,17 @@ public static class PublicInputsV2Tests
                             ctx.LocalPlayer.Creature, 1m, ctx.LocalPlayer.Creature, null).GetAwaiter().GetResult();
                         // Permafrost: mark activated (or play a Power) & ConductorsBaton: mark triggered
                         ctx.LocalPlayer.Relics.OfType<Permafrost>().First()._activatedThisCombat = true;
-                        ctx.LocalPlayer.Relics.OfType<ConductorsBaton>().First()._triggeredThisTurn = true;
+                        int? completion = MegaCrit.Sts2.Core.Commands.MelodyCmd.AllMelodiesCompletion(ctx.LocalPlayer);
+                        if (completion.HasValue)
+                            ctx.LocalPlayer.Relics.OfType<ConductorsBaton>().First()._triggeredCompletions.Add(completion.Value);
 
                         EncodedPair epAfter = EncodePair(l, ctx, d, Flags6939);
                         CheckClean(epAfter, "relics-after");
                         foreach (string re in combatRelics)
                         {
-                            bool okR = CheckRelicPair(epAfter, re, false, $"after-{re}");
-                            relicFacts.Add(new { relic = re, before = true, after = false, ok = okR });
+                            bool armed = re == "CONDUCTORS_BATON" && !completion.HasValue;
+                            bool okR = CheckRelicPair(epAfter, re, armed, $"after-{re}");
+                            relicFacts.Add(new { relic = re, before = true, after = armed, ok = okR });
                         }
                         CheckRelicPair(epAfter, "THROWING_AXE", false, "after-THROWING_AXE");
                         done = true;

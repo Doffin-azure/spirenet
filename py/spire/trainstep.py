@@ -53,14 +53,16 @@ if TYPE_CHECKING:
     from .learner import PPOConfig, _Accum
 
 PF_COLS = ("logp_b", "adv", "ret", "v_old", "pol", "ent_coef", "log_legal", "win", "win_mask", "floors", "hp",
-           "hp_mask", "valid", "logp_ref", "t_keep", "t_add", "beh_temp", "combat", "pot_eps", "val_w")
+           "hp_mask", "valid", "logp_ref", "t_keep", "t_add", "beh_temp", "combat", "pot_eps", "val_w",
+           "damage_rate", "block_rate", "draw_rate", "rates_mask")
 """Per-sample float32 training columns of a micro-batch (``valid`` = 1 for real samples, 0 for padding;
 ``t_keep`` / ``t_add``: the :mod:`spire.taste` terms, read only when taste is on; ``beh_temp`` / ``combat``: the
 :mod:`spire.temperature` behaviour temperature of the step (read only in a tempered iteration) and its combat flag;
 ``pot_eps``: combat potion exploration weight, read only when ``cfg.potion_exploration > 0``;
 ``val_w``: per-row value-loss IPW weight, read only when ``ipw_value`` is True)."""
 (C_LOGP, C_ADV, C_RET, C_VOLD, C_POL, C_ENT, C_LOGL, C_WIN, C_WINM, C_FLO, C_HP, C_HPM, C_VALID,
- C_REF, C_TKEEP, C_TADD, C_BTEMP, C_COMBAT, C_POTEPS, C_VALW) = range(len(PF_COLS))
+ C_REF, C_TKEEP, C_TADD, C_BTEMP, C_COMBAT, C_POTEPS, C_VALW,
+ C_DAMAGE, C_BLOCK, C_DRAW, C_RATESM) = range(len(PF_COLS))
 NF = len(PF_COLS)
 CRITIC_PF_COLS = ("ret_win", "ret_prog", "ret_surv")
 """The critic's columns, after :data:`PF_COLS` in a critic learner only (notes/critic/contract.md 4.3; the fight-head
@@ -575,10 +577,11 @@ class MicroStepper:
                 + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
         if any(cfg.action_outcome_coef):
             # 标签权重与普通路径一致；填充行和已被屏蔽的动作不提供监督。
-            live = pf[:, C_VALID] * chosen_legal.float()
-            components = outcome_losses(out["action_outcome_raw"], pi[:, 0], pf[:, C_WIN], pf[:, C_FLO],
-                                        pf[:, C_HP], (wm * live, wm * live, hm * live),
-                                        (den[D_WIN], den[D_FLO], den[D_HP]), cfg.floors_scale)
+            live = pf[:, C_VALID] * chosen_legal.float() * pf[:, C_RATESM]
+            if self.ipw_value:
+                live = live * pf[:, C_VALW]
+            components = outcome_losses(out["action_outcome_raw"], pi[:, 0], pf[:, C_DAMAGE], pf[:, C_BLOCK],
+                                        pf[:, C_DRAW], (live,) * 3, (v_den,) * 3)
             loss = loss + sum(w * v for w, v in zip(cfg.action_outcome_coef, components))
             acc.add_action_outcomes(components)
         if self.teacher is not None:

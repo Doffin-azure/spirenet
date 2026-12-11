@@ -1,6 +1,6 @@
 # SpireHost
 
-Clean-room headless C# host that drives the **unmodified** `sts2.dll` v0.114.0 directly, in the game's TestMode, on
+Clean-room headless C# host that drives the **unmodified** `sts2.dll` v0.115.0 directly, in the game's TestMode, on
 one engine thread. One executable contains everything: the run driver, the five production modules (fidelity, combat,
 rooms, events, obs), the binary protocol server and every verification tool.
 
@@ -59,8 +59,8 @@ The repository contains no game file and no game text. Three things are made fro
 
 `host\vocab\vocab.json` (the name -> id table the trained weights use) is part of the repository.
 
-Requirements: Slay the Spire 2 **v0.114.0** - the host refuses any other build
-(`SHA256(sts2.dll) = ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d`; for **v0.113.1**, use git tag
+Requirements: Slay the Spire 2 **v0.115.0** - the host refuses any other build
+(`SHA256(sts2.dll) = 395dc11003ea6abed934d9ce13cec62c151715b30399a0d7805978a4e3bdbbf0`; for **v0.113.1**, use git tag
 `v1.1`); the .NET 9 SDK; Python 3.10
 or newer (standard library only). `<install>` below is the game directory that contains `SlayTheSpire2.pck`,
 `release_info.json` and `data_sts2_<platform>\` (Steam: right-click the game, Manage, Browse local files).
@@ -93,16 +93,16 @@ What each step checks:
 
 * `prepare_game_dir.py` checks the SHA256 of `sts2.dll` and of the localisation bundle it builds before it writes
   anything, and refuses a non-empty `host\game`. The bundle is strictly pinned in `SpireHost.Core\Boot\Bootstraps.cs`
-  (`LocalizationBootstrap.ExpectedBundleSha256 = 930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb`,
-  v0.114.0 / eng, 46 tables, 7,768 entries).
-* `--export-vocab` must print `"vocab_hash_hex": "0x82D83FD5"`, `"catalog_hash_hex": "0x94BE17D6"` and an empty
+  (`LocalizationBootstrap.ExpectedBundleSha256 = 8032728c0cbe221caa4208aabb7773d76cced0a9ad1981beb87661beae56cf3f`,
+  v0.115.0 / eng, 46 tables, 7,770 entries).
+* `--export-vocab` must print `"vocab_hash_hex": "0xD47C2735"`, `"catalog_hash_hex": "0x19EDFBF9"` and an empty
   `merge_report`: the exported `vocab.json` is then byte-identical to `host\vocab\vocab.json`, and the catalog matches
-  the v0.114.0 vocabulary (`vocab_version` 4). Other values mean other game files.
+  the v0.115.0 vocabulary (`vocab_version` 5). Other values mean other game files.
 * `make-dist` builds again (now with the catalog), checks `registry == ledger` and verifies the new dist; the dist
   must report patch hash `86dfbcd76331e985ec747907aa6bfe83c5523e79e153dce2467bbe95f6d25f0a`.
 
-Tested from a fresh clone with the Steam build on Windows 10 and on Ubuntu 22.04 (WSL2, .NET SDK 9.0.321): both
-produce the hashes above and a dist that verifies.
+The v0.115.0 build has been checked on Windows with .NET SDK 9.0.321, including real SILENT A0 games and PPO
+updates. Full upstream replay coverage and Linux validation for this version remain unverified.
 
 Output of the build: `host\out\bin\SpireHost\release\SpireHost.exe` with every module assembly and `vocab\`.
 Nothing is written into a project-local `bin\` or `obj\`. The game binaries are referenced with `Private=false`, stay

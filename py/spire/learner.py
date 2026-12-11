@@ -197,8 +197,6 @@ class PPOConfig:
 
     def __post_init__(self) -> None:
         validate_coefficients(self.action_outcome_coef)
-        if any(self.action_outcome_coef) and (not math.isfinite(self.floors_scale) or self.floors_scale <= 0):
-            raise ValueError("action outcomes require a positive finite floors_scale")
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
             "kl_lr_target must be finite and positive"
         parse_advice(self.advice)  # unknown kinds / habits / bad numbers fail here, names at the vocab (Advisor)
@@ -702,6 +700,8 @@ class _Tensors:
     floors_mask: Tensor
     hp: Tensor
     hp_mask: Tensor
+    combat_rates: Tensor
+    combat_rates_mask: Tensor
     # spire.temperature: T(step) of the behaviour (ones for segments without a beh_temp record) and the combat steps
     # (IN_COMBAT and kind COMBAT / CARD_SELECT, for entropy_beh_combat); None only in tensors built by hand (tests)
     beh_temp: Tensor | None = field(default=None, kw_only=True)
@@ -1671,6 +1671,8 @@ class Learner:
         pf[:, col("floors")] = rb.floors_left / cfg.floors_scale
         pf[:, col("hp")] = rb.hp_post
         pf[:, col("hp_mask")] = rb.hp_mask
+        pf[:, col("damage_rate"):col("draw_rate") + 1] = rb.combat_rates
+        pf[:, col("rates_mask")] = rb.combat_rates_mask
         pf[:, col("valid")] = 1.0
         if self._beh_mix:
             assert rb.t_keep is not None and rb.t_add is not None, "taste / plan commit needs segments with t_keep/t_add records"
@@ -2108,6 +2110,7 @@ class Learner:
             win=t(rb.win), win_mask=t(rb.win_mask, torch.bool),
             floors=t(rb.floors_left / cfg.floors_scale), floors_mask=t(rb.win_mask, torch.bool),
             hp=t(rb.hp_post), hp_mask=t(rb.hp_mask, torch.bool),
+            combat_rates=t(rb.combat_rates), combat_rates_mask=t(rb.combat_rates_mask),
             beh_temp=t(temps), combat=t(combat, torch.bool),
             pot_eps=t(self._potion_eps_array(rb)) if self._potion_eps > 0.0 else None,
             **cols,
@@ -2216,9 +2219,11 @@ class Learner:
             loss = (loss_pi - bonus + uniform_ce + cfg.vf_coef * loss_v + cfg.aux_win * loss_win
                     + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
             if any(cfg.action_outcome_coef):
-                action_masks = tuple(m * chosen_legal.float() for m in (wm, fm, hm))
-                components = outcome_losses(out["action_outcome_raw"], a, T.win[i], T.floors[i], T.hp[i],
-                                            action_masks, (den["win"], den["floors"], den["hp"]), cfg.floors_scale)
+                am = T.combat_rates_mask[i] * chosen_legal.float()
+                if T.val_w is not None:
+                    am = am * T.val_w[i]
+                components = outcome_losses(out["action_outcome_raw"], a, *T.combat_rates[i].unbind(-1),
+                                            (am,) * 3, (den["val"],) * 3)
                 loss = loss + sum(w * v for w, v in zip(cfg.action_outcome_coef, components))
                 acc.add_action_outcomes(components)
             if self.teacher is not None:
@@ -2999,7 +3004,7 @@ class _Accum:
     def __init__(self, device: torch.device) -> None:
         z = lambda: torch.zeros((), device=device)  # noqa: E731
         self.loss = {k: z() for k in ("pi", "v", "win", "floors", "hp", "ent_bonus", "uniform_ce")}
-        self.loss.update({k: z() for k in ("action_win", "action_floors", "action_hp")})
+        self.loss.update({k: z() for k in ("action_damage", "action_block", "action_draw")})
         self.kl, self.clipfrac, self.ratio_dev, self.n_pol = z(), z(), z(), z()
         self.ratio_dev0, self.n_pol0, self.clip0 = z(), z(), z()
         self.ent_k = torch.zeros(N_KIND_SLOTS, device=device)
@@ -3072,7 +3077,7 @@ class _Accum:
         self.n_c += mask.sum()
 
     def add_action_outcomes(self, components: Sequence[Tensor]) -> None:
-        for key, component in zip(("action_win", "action_floors", "action_hp"), components):
+        for key, component in zip(("action_damage", "action_block", "action_draw"), components):
             self.loss[key] += component.detach()
 
     def grad_norm(self, g: float) -> None:

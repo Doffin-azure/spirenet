@@ -53,6 +53,7 @@ public sealed class ObsModule : IDriverModule
         registry.SetCanonicalCardClasses(ClassEncoder.CanonicalClasses, ProviderName);
         registry.SetVocabulary(unchecked((uint)l.Vocab.Hash), unchecked((uint)l.CatalogHash), l.Source);
         registry.SetModuleCounters(new ObsCounters());
+        registry.SetLifecycle(new CombatOutcomes());
     }
 }
 

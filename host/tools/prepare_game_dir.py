@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds host/game/ from your own Slay the Spire 2 v0.114.0 install.
+"""Builds host/game/ from your own Slay the Spire 2 v0.115.0 install.
 
     python host/tools/prepare_game_dir.py <STS2 install directory> [--out DIR]
 
@@ -26,10 +26,10 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-PINNED_VERSION = "v0.114.0"
-PINNED_STS2_SHA256 = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d"
-# LocalizationBootstrap accepts this bundle (the one this script builds from the v0.114.0 SlayTheSpire2.pck).
-PINNED_BUNDLE_SHA256 = "930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb"
+PINNED_VERSION = "v0.115.0"
+PINNED_STS2_SHA256 = "395dc11003ea6abed934d9ce13cec62c151715b30399a0d7805978a4e3bdbbf0"
+# 从 v0.115.0 的游戏资源生成并固定校验本地化内容。
+PINNED_BUNDLE_SHA256 = "8032728c0cbe221caa4208aabb7773d76cced0a9ad1981beb87661beae56cf3f"
 BUNDLE_NAME = "fair-localization-eng.json"
 
 # The game's own managed assemblies the host needs (the .NET runtime assemblies of the data directory are not copied:
@@ -133,7 +133,7 @@ def build_bundle(entries: dict[str, bytes], release_info: dict) -> bytes:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("install", type=Path, help="Slay the Spire 2 v0.114.0 install directory (contains SlayTheSpire2.pck)")
+    ap.add_argument("install", type=Path, help="Slay the Spire 2 v0.115.0 install directory (contains SlayTheSpire2.pck)")
     ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent.parent / "game",
                     help="output directory, must not exist or be empty (default: host/game)")
     args = ap.parse_args()

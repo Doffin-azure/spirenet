@@ -34,7 +34,7 @@ _ALIGN = 8
 _HDR = 64  # ring header bytes: int64 head at 0, int64 tail at 8
 
 _STEP_ARRAYS = ("actions", "logp", "values", "kinds", "n_legal", "policy_version", "rewards", "combat_id", "win",
-                "win_mask", "floors_left", "hp_post", "hp_mask")
+                "win_mask", "floors_left", "hp_post", "hp_mask", "combat_rates", "combat_rates_mask")
 _ADVICE_ARRAYS = ("advice_row", "advice_hp")  # only in blobs of segments that carry an advice record
 _JUDGE_ARRAYS = ("advice_rule", "advice_sign")  # only in blobs of segments that carry a habit-rule record
 _TASTE_ARRAYS = ("t_keep", "t_add")  # only in blobs of segments that carry a taste record (spire.taste)
