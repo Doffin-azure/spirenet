@@ -107,7 +107,8 @@ class Source:
             if self.args.ssh:
                 command = shlex.join(["python3", self.args.remote_script, "--snapshot", "--run", self.args.run])
                 result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                                         self.args.ssh, command], capture_output=True, text=True, timeout=15, check=True)
+                                         self.args.ssh, command], capture_output=True, text=True,
+                                        encoding="utf-8", timeout=15, check=True)
                 data = json.loads(result.stdout)
                 data["source"] = self.args.ssh
             else:
