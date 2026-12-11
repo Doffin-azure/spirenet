@@ -1,0 +1,37 @@
+# Linux 远程多目标训练
+
+使用独立的工作目录和 Python 环境。需要 Python 3.11 以上、NumPy 2 以上、支持服务器驱动的 CUDA 版 PyTorch 2.7 以上，以及 .NET 9 SDK。设置 `DOTNET_ROOT`、`PATH`、`NUGET_PACKAGES` 和 `TMPDIR`，将依赖和中间文件放在有充足空间的工作盘。通过 `CUDA_VISIBLE_DEVICES` 选择空闲 GPU，配置中的 `cuda:0` 指这张可见设备。
+
+从用户拥有的 v0.115.0 游戏安装准备 `host/game/`。游戏文件、生成的 catalog、运行日志和检查点均保持忽略状态，只通过私有连接传输。运行前核对仓库分支及提交。
+
+```bash
+bash host/make-publicized.sh
+dotnet build host/SpireHost/SpireHost.csproj -c Release -nodeReuse:false -p:UseSharedCompilation=false
+host/out/bin/SpireHost/release/SpireHost --export-vocab host/out/vocab-export --merge host/vocab/vocab.json
+cp host/out/vocab-export/catalog.json host/vocab/catalog.json
+# 将生成的 catalog 复制到可执行程序的部署输出。
+dotnet build host/SpireHost/SpireHost.csproj -c Release -nodeReuse:false -p:UseSharedCompilation=false
+bash host/make-dist.sh multiobjective-linux --no-build
+```
+
+使用输出中的真实 dist 路径，依次检查真实游戏、损失梯度和短训练。短训练采用独立名称，正式训练从随机权重开始。
+
+```bash
+python -B py/checks/check_real_combat_rates.py --dist host/dist/<dist> --episodes 5
+cd py
+python -B -m unittest discover -s checks -p test_action_outcomes.py -v
+cd ..
+python -B py/scripts/train_multiobjective.py --dist host/dist/<dist> --duration 180 --max-updates 3 --run-name environment-check
+python -B py/scripts/train_multiobjective.py --dist host/dist/<dist> --duration 3600 --run-name multiobjective-hour
+```
+
+正式任务应在 tmux 等持续会话中运行，将标准输出和退出码保存在 `runs/`。时限从训练主进程开始计算，不包含环境安装；时限到达后完成停止和检查点保存可能多用几秒。检查 `metrics.jsonl` 的最终 stop 原因、退出码和 `ckpt/latest.pt`。当前参数为一个 actor、四个游戏环境、SILENT A0；奖励、楼层预测及三个行动指标均按现有配置保留。
+
+统一进度页通过 SSH 读取运行目录的 `web-progress.json`，具体登记方式见 [监控说明](MONITOR.zh-CN.md)。固定时长训练登记“训练更新”，总数未知；固定种子评估登记“评估对局”，总数为 100。详细指标页可作为统一入口的附属链接。
+
+```bash
+python -B py/scripts/evaluate_multiobjective.py --config runs/multiobjective-hour/config.json --dist host/dist/<dist> --output runs/eval-initial --device cpu
+python -B py/scripts/evaluate_multiobjective.py --config runs/multiobjective-hour/config.json --dist host/dist/<dist> --checkpoint runs/multiobjective-hour/ckpt/latest.pt --output runs/eval-final --device cpu
+```
+
+两次评估使用同一组预先固定且排除于训练的 100 个种子。最终评估同时比较初始模型在最终策略相同状态、相同已执行动作上的预测误差。胜率很低时，预测零胜率也能降低 Brier 分数，必须结合实际通关率判断。训练损失受策略与数据分布变化影响，不能单凭损失下降认定决策能力提高。
