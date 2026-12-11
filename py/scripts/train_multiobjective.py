@@ -42,11 +42,12 @@ def main():
     if args.resume:
         command.append("--resume")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    progress_file = "web-progress-resume.json" if args.resume else "web-progress.json"
     process = subprocess.Popen(command, cwd=ROOT / "py")
     while process.poll() is None:
-        publish_training(runs / args.run_name, commit)
+        publish_training(runs / args.run_name, commit, filename=progress_file)
         time.sleep(5)
-    publish_training(runs / args.run_name, commit, process.returncode)
+    publish_training(runs / args.run_name, commit, process.returncode, filename=progress_file)
     return process.returncode
 
 

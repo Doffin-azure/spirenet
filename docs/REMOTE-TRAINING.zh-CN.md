@@ -47,6 +47,8 @@ python -B py/scripts/continue_multiobjective.py \
   --first-eval runs/eval-hour --final-eval runs/eval-day
 ```
 
-首段启动包装器仅在训练进程真正退出后将退出码写入 `--first-exit` 指定的文件。控制器应由独立 tmux 会话保持运行，标准输出保存到运行日志。重复登记会直接报错，避免重复启动续训。监控读取 `duration-plan.json` 的累计时限，统一页改为读取控制器拥有的 `web-progress-day.json`；沿用原实验与运行登记 ID，不重复累加样本。
+首段启动包装器仅在训练进程真正退出后将退出码写入 `--first-exit` 指定的文件。控制器应由独立 tmux 会话保持运行，标准输出保存到运行日志。重复登记会直接报错，避免重复启动续训。监控读取 `duration-plan.json` 的累计时限，统一页改为读取控制器拥有的 `web-progress-day.json`。沿用原实验号；采集文件或绑定提交改变时，使用新的运行登记 ID，将被完全覆盖的旧登记以 `--superseded` 归档，保留历史且不重复累加样本。
 
 控制器在首段与全天结束后分别复制 `ckpt/first-hour.pt`、`ckpt/final-day.pt` 并记录 SHA256；评估只读取这些固定副本，不与持续覆盖的 `latest.pt` 争用。每个阶段用远程 CPU 完成 100 局评估，分别写独立进度文件。一小时评估和后续 GPU 训练可以同时执行。完成后核对 `continuation-exit.json`、`day-exit.json`、检查点收据和两个评估结果，再归档。异常不会自动重新启动训练。
+
+首次启动器写 `web-progress.json`，续训启动器写 `web-progress-resume.json`，以保留首段真实终态供旧登记归档。累计控制器独立写 `web-progress-day.json`。统一页在首段终态后将旧登记标为被覆盖，再登记累计控制器，避免同时计入首段和包含首段的累计计数。
