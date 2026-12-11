@@ -23,7 +23,8 @@ def main():
     dist = args.dist.resolve()
     vocab = Vocab.load(dist / "vocab/vocab.json")
     catalog = Catalog.load(dist / "vocab/catalog.json", vocab)
-    host = HostProcess(HostConfig(command=(str(dist / "SpireHost.exe"), "--serve"), transport="stdio",
+    exe = dist / ("SpireHost.exe" if sys.platform == "win32" else "SpireHost")
+    host = HostProcess(HostConfig(command=(str(exe), "--serve"), transport="stdio",
                                   expected_hashes=(vocab.hash, catalog.hash), step_timeout=60., reset_timeout=120.))
     rng = random.Random(20261211)
     records = []

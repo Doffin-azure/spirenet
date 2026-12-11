@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     dist = args.dist.resolve()
-    exe = dist / "SpireHost.exe"
+    exe = dist / ("SpireHost.exe" if sys.platform == "win32" else "SpireHost")
     subprocess.run([str(exe), "--verify-dist"], check=True)
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
