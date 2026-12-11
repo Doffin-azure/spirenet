@@ -35,3 +35,18 @@ python -B py/scripts/evaluate_multiobjective.py --config runs/multiobjective-hou
 ```
 
 两次评估使用同一组预先固定且排除于训练的 100 个种子。最终评估同时比较初始模型在最终策略相同状态、相同已执行动作上的预测误差。胜率很低时，预测零胜率也能降低 Brier 分数，必须结合实际通关率判断。训练损失受策略与数据分布变化影响，不能单凭损失下降认定决策能力提高。
+
+## 延长到累计一天
+
+`continue_multiobjective.py` 等待首段的真实成功退出收据，核对停止原因为时限，复制第一小时检查点与配置，再通过 `--resume` 保留网络、优化器和样本计数继续训练。`--total-duration` 为累计目标秒数；续训本身的 `--duration` 会扣除已有累计时间。主训练程序的时限按每次启动计时，因此不能直接把 86400 作为已运行一小时后的续训时长。
+
+```bash
+python -B py/scripts/continue_multiobjective.py \
+  --run runs/multiobjective-hour --dist host/dist/<dist> \
+  --first-exit runs/multiobjective-hour.exit-code --total-duration 86400 \
+  --first-eval runs/eval-hour --final-eval runs/eval-day
+```
+
+首段启动包装器仅在训练进程真正退出后将退出码写入 `--first-exit` 指定的文件。控制器应由独立 tmux 会话保持运行，标准输出保存到运行日志。重复登记会直接报错，避免重复启动续训。监控读取 `duration-plan.json` 的累计时限，统一页改为读取控制器拥有的 `web-progress-day.json`；沿用原实验与运行登记 ID，不重复累加样本。
+
+控制器在首段与全天结束后分别复制 `ckpt/first-hour.pt`、`ckpt/final-day.pt` 并记录 SHA256；评估只读取这些固定副本，不与持续覆盖的 `latest.pt` 争用。每个阶段用远程 CPU 完成 100 局评估，分别写独立进度文件。一小时评估和后续 GPU 训练可以同时执行。完成后核对 `continuation-exit.json`、`day-exit.json`、检查点收据和两个评估结果，再归档。异常不会自动重新启动训练。

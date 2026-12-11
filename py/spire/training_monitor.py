@@ -57,7 +57,10 @@ def snapshot(run=None):
     latest = max([state, *metrics], key=lambda m: m.get("t", 0))
     stamp = latest.get("t")
     stopped = last.get("what") == "stop"
-    duration = cfg.get("duration_s") or 3600
+    starts = [m for m in lifecycle if m.get("what") == "start"]
+    offset = float(starts[-1].get("elapsed", 0)) if starts else 0
+    plan = read_json(root / "duration-plan.json")
+    duration = plan.get("total_duration_s") or (offset + (cfg.get("duration_s") or 3600))
     elapsed = max(0, float(latest.get("elapsed", state.get("elapsed", 0))))
     fresh = stamp is not None and now - stamp <= 90
     status = "running" if fresh else "stale"
@@ -65,9 +68,13 @@ def snapshot(run=None):
     if not metrics:
         status, message = "pending", "等待训练进程写入日志"
     if stopped:
-        complete = last.get("code", 0) == 0 and last.get("reason") == "duration"
+        complete = last.get("code", 0) == 0 and last.get("reason") == "duration" and elapsed >= duration - 1
         status = "completed" if complete else ("failed" if last.get("code", 0) else "stopped")
         message = {"completed": "训练时段已完成", "failed": "训练异常退出", "stopped": "训练已停止"}[status]
+    if stopped and status == "stopped" and plan.get("stage") in ("waiting_first_segment", "training") and last.get("reason") == "duration":
+        status, message = "pending", "首段训练已完成，等待检查点续训"
+    if plan.get("stage") == "failed":
+        status, message = "failed", "续训或评估失败，请检查控制器日志"
     if status == "running":
         elapsed += max(0, now - stamp)
     remaining = max(0, duration - elapsed) if status == "running" else (0 if status == "completed" else None)

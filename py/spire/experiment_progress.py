@@ -5,7 +5,7 @@ from pathlib import Path
 from .training_monitor import snapshot
 
 
-def publish_training(run, commit, exit_code=None):
+def publish_training(run, commit, exit_code=None, filename="web-progress.json"):
     root = Path(run)
     if not root.is_dir():
         return
@@ -25,7 +25,7 @@ def publish_training(run, commit, exit_code=None):
                     active=[{"device": os.environ.get("CUDA_VISIBLE_DEVICES", "cuda"),
                              "task": "多目标 PPO"}] if state == "running" else [],
                     message=message, commit=commit)
-    target = root / "web-progress.json"
+    target = root / filename
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(progress, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     temporary.replace(target)
