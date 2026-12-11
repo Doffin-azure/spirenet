@@ -41,6 +41,7 @@ from .distributions import (batch_choice_keys, batch_potion_mask, choice_uniform
                             kind_coefficients, legal_uniform_log_probs, potion_mix_log_probs, uniform_cross_entropy)
 from .kickstart import distil_sums, kick_loss, smooth_table
 from .critic import empty_crit
+from .action_outcomes import outcome_losses
 from .model import CAPTURE_LOCK, SpireNet, capture_graph, hl_gauss_probs, packed_layout, packed_views
 from .rules import teach_loss
 from .schema import ActionCol
@@ -572,6 +573,14 @@ class MicroStepper:
         loss_hp = ((out["hp_pred"] - pf[:, C_HP]).square() * hm).sum() / den[D_HP]
         loss = (loss_pi - bonus + uniform_ce + cfg.vf_coef * loss_v + cfg.aux_win * loss_win
                 + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
+        if any(cfg.action_outcome_coef):
+            # 标签权重与普通路径一致；填充行和已被屏蔽的动作不提供监督。
+            live = pf[:, C_VALID] * chosen_legal.float()
+            components = outcome_losses(out["action_outcome_raw"], pi[:, 0], pf[:, C_WIN], pf[:, C_FLO],
+                                        pf[:, C_HP], (wm * live, wm * live, hm * live),
+                                        (den[D_WIN], den[D_FLO], den[D_HP]), cfg.floors_scale)
+            loss = loss + sum(w * v for w, v in zip(cfg.action_outcome_coef, components))
+            acc.add_action_outcomes(components)
         if self.teacher is not None:
             assert self.kick_acc is not None
             loss = loss + kick_loss(out, pmf, pf[:, C_VALID], den[D_POL], den[D_ALL], self.kick_coef[0],

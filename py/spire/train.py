@@ -139,6 +139,7 @@ class HostSection:
 
 @dataclass(frozen=True)
 class ModelSection:
+    action_outcomes: bool = False
     preset: str = "2.5m"
     override: ModelConfig | None = None  # full explicit config instead of the preset
     seat_symmetry: bool = False  # explicit Stage A architecture; requires checkpoint migration on warm start
@@ -162,6 +163,7 @@ class ModelSection:
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
+        config = dataclasses.replace(config, action_outcomes=True) if self.action_outcomes else config
         config = dataclasses.replace(config, seat_symmetry=True) if self.seat_symmetry else config
         config = dataclasses.replace(config, relic_mech=True) if self.relic_mech else config
         config = dataclasses.replace(config, class_mech=True) if self.class_mech else config
@@ -418,6 +420,8 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
     raw = tomllib.loads(p.read_text(encoding="utf-8")) if p.suffix == ".toml" else json.loads(p.read_text("utf-8"))
     raw.update({k: v for k, v in overrides.items() if v is not None})
     cfg = build(TrainConfig, raw)
+    if cfg.model.config().action_outcomes != any(cfg.ppo.action_outcome_coef):
+        raise ValueError("model.action_outcomes and ppo.action_outcome_coef must be enabled together")
     check_forecast_flags(cfg)
     check_practice(cfg)
     check_constructed(cfg)
@@ -819,6 +823,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["random_ban"]
     if cfg.model.critic is None:  # a run without the critic has the config.json of tree p4
         del d["model"]["critic"]
+    if not cfg.model.action_outcomes:
+        del d["model"]["action_outcomes"]
+    if not any(cfg.ppo.action_outcome_coef):
+        del d["ppo"]["action_outcome_coef"]
     if cfg.model.value_bins == 0:
         for k in ("value_bins", "value_vmin", "value_vmax", "value_sigma"):
             del d["model"][k]

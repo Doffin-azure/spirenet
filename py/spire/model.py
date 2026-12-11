@@ -101,6 +101,7 @@ def capture_graph(graph: torch.cuda.CUDAGraph, fn: Any, *, pool: Any, stream: to
 
 @dataclass(frozen=True)
 class ModelConfig:
+    action_outcomes: bool = False
     d_model: int = 192
     n_layers: int = 4
     n_heads: int = 6
@@ -148,6 +149,8 @@ class ModelConfig:
     """Zero-init pure-Python Class & Deck mechanism module (False = off, omitted from model_config_dict)."""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.action_outcomes, bool):
+            raise ValueError("action_outcomes must be bool")
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
             object.__setattr__(self, "critic", CriticConfig(**self.critic))
         assert (isinstance(self.value_bins, int) and not isinstance(self.value_bins, bool)
@@ -181,6 +184,8 @@ class ModelConfig:
 def model_config_dict(config: ModelConfig) -> dict[str, Any]:
     """``asdict(config)`` omitting disabled optional feature keys (bit-identical to tree p4/p11 when off)."""
     d = asdict(config)
+    if not config.action_outcomes:
+        del d["action_outcomes"]
     if config.critic is None:
         del d["critic"]
     if config.value_bins == 0:
@@ -459,6 +464,12 @@ class SpireNet(nn.Module):
         else:
             self._ban_card_static_off, self._ban_card_levels = 0, 1
         self.reset_parameters()
+        self.action_outcome_head: nn.Module | None = None
+        if config.action_outcomes:
+            # 独立初始化新增输出，保持已有策略的初始化不变。
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(170031)
+                self.action_outcome_head = _norm_mlp(d, 3)
         # Construct after the original initialization: disabled history retains the original RNG path.
         if layout.public_history:
             self.history_proj = nn.Linear(HISTORY_ROWS * d + 2 * config.d_id + HISTORY_STATS, d, bias=False)
@@ -1069,7 +1080,13 @@ class SpireNet(nn.Module):
         g = h[:, 0]
         aux = self.aux_head(g).float()
         return {"logits": logits, **self._value_outputs(g),
+                **self._action_outcomes(a, B, A),
                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2]}, h, c
+
+    def _action_outcomes(self, a: Tensor, B: int, A: int) -> dict[str, Tensor]:
+        if self.action_outcome_head is None:
+            return {}
+        return {"action_outcome_raw": self.action_outcome_head(a).view(B, A, 3).float()}
 
     def _value_outputs(self, g: Tensor) -> dict[str, Tensor]:
         if self.val_dist is None:
@@ -1092,6 +1109,7 @@ class SpireNet(nn.Module):
         score = self.act_score(a).view(B, A).float()
         aux = self.aux_head(g).float()
         return {"logits": score.masked_fill(~legal, float("-inf")), **self._value_outputs(g),
+                **self._action_outcomes(a, B, A),
                 "pwin_logit": aux[:, 0], "floors_pred": aux[:, 1], "hp_pred": aux[:, 2],
                 **removal_terms(score, keep, rule)}
 

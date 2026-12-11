@@ -1,0 +1,84 @@
+run_name = "multiobjective-local"
+run_root = "../runs"
+topology = "processes"
+seed = 20261211
+vocab = "host"
+catalog = "host"
+
+[model]
+preset = "4m"
+seat_symmetry = true
+action_outcomes = true
+
+[tokenizer]
+pool_children = true
+cycle_ban = true
+commit_select = true
+rules_mode = "mask"
+
+[ppo]
+action_outcome_coef = [0.25, 0.1, 0.1]
+epochs = 1
+minibatch = 512
+micro_batch = 32
+lr = 0.000075
+clip = 0.2
+target_kl = 0.03
+floors_scale = 50.0
+aux_win = 0.1
+aux_floors = 0.1
+aux_hp = 0.1
+bf16 = true
+
+[ppo.gae]
+gamma = 1.0
+lam = 0.99
+macro_micro = true
+lam_macro = 0.99
+lam_micro = 0.99
+stitch_segments = true
+
+[rewards]
+floor = 0.01
+elite = 0.02
+boss = 0.1
+win = 1.0
+death = -0.1
+hp_coef = 0.1
+gamma = 0.9998
+kills = "counters"
+
+[episodes]
+lineups = [["SILENT", 1.0]]
+ascensions = [[0, 1.0]]
+seeds = "rng"
+
+[actor]
+actors = 1
+device = "cuda:0"
+use_graphs = false
+compile = false
+max_batch = 4
+min_group = 1
+max_episode_decisions = 30000
+
+[hosts]
+real = true
+real_config = "configs/real_host.toml"
+envs_per_actor = 4
+transport = "stdio"
+
+[learner]
+device = "cuda:0"
+iteration_samples = 2048
+max_staleness = 8
+fast = false
+cuda_graphs = false
+compile = false
+acting_weights = "ema"
+checkpoint_interval_s = 600.0
+
+[rollout]
+segment_len = 256
+max_pending_steps = 8192
+keep_bootstrap_sample = true

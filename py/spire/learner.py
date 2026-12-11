@@ -49,6 +49,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .advice import advice_metrics, advice_offset, habit_metrics, habit_offset, parse_advice
+from .action_outcomes import outcome_losses, validate_coefficients
 from . import critic as critic_mod
 from .critic import CriticPPOConfig
 from .critic_migration import migrate_critic_optimizer, migrate_critic_weights, tower_init_state
@@ -91,6 +92,7 @@ class TokenizerLike(Protocol):
 
 @dataclass(frozen=True)
 class PPOConfig:
+    action_outcome_coef: tuple[float, ...] = (0.0, 0.0, 0.0)
     # iteration structure
     epochs: int = 2
     minibatch: int = 4096
@@ -194,6 +196,9 @@ class PPOConfig:
     class_deck_mech_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
+        validate_coefficients(self.action_outcome_coef)
+        if any(self.action_outcome_coef) and (not math.isfinite(self.floors_scale) or self.floors_scale <= 0):
+            raise ValueError("action outcomes require a positive finite floors_scale")
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
             "kl_lr_target must be finite and positive"
         parse_advice(self.advice)  # unknown kinds / habits / bad numbers fail here, names at the vocab (Advisor)
@@ -279,6 +284,8 @@ class PPOConfig:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if not any(self.action_outcome_coef):
+            del d["action_outcome_coef"]
         if self.critic is None:  # a learner without the critic has the config of tree p4
             del d["critic"]
         if self.kickstart.floor == 0.0:  # a kickstart without a floor has the config of tree p6
@@ -788,6 +795,8 @@ class Learner:
         exp(logp_b) is >= tau goes into the minibatches with probability keep (:meth:`_kept_rows`); keep 1 = all."""
         assert cfg.kickstart.on == (teacher is not None), "a teacher iff ppo.kickstart is on"
         assert acting_weights in ("online", "ema"), f"acting_weights {acting_weights!r}: 'online' or 'ema'"
+        if bool(getattr(model, "action_outcome_head", None) is not None) != any(cfg.action_outcome_coef):
+            raise ValueError("action-outcome model and loss must be enabled together")
         self.acting_weights = acting_weights
         assert 0.0 < confident_keep <= 1.0, f"confident_keep {confident_keep}: 0 < keep <= 1"
         assert 0.0 < confident_tau <= 1.0, f"confident_tau {confident_tau}: 0 < tau <= 1"
@@ -2206,6 +2215,12 @@ class Learner:
             loss_hp = ((out["hp_pred"] - T.hp[i]).square() * hm).sum() / den["hp"]
             loss = (loss_pi - bonus + uniform_ce + cfg.vf_coef * loss_v + cfg.aux_win * loss_win
                     + cfg.aux_floors * loss_fl + cfg.aux_hp * loss_hp)
+            if any(cfg.action_outcome_coef):
+                action_masks = tuple(m * chosen_legal.float() for m in (wm, fm, hm))
+                components = outcome_losses(out["action_outcome_raw"], a, T.win[i], T.floors[i], T.hp[i],
+                                            action_masks, (den["win"], den["floors"], den["hp"]), cfg.floors_scale)
+                loss = loss + sum(w * v for w, v in zip(cfg.action_outcome_coef, components))
+                acc.add_action_outcomes(components)
             if self.teacher is not None:
                 loss = loss + kick_loss(out, pmf, torch.ones_like(pmf), den["pol"], den["all"], *self._kick_coef,
                                         self._kick_acc, None if self._smooth is None else self._smooth[T.kinds[i]])
@@ -2984,6 +2999,7 @@ class _Accum:
     def __init__(self, device: torch.device) -> None:
         z = lambda: torch.zeros((), device=device)  # noqa: E731
         self.loss = {k: z() for k in ("pi", "v", "win", "floors", "hp", "ent_bonus", "uniform_ce")}
+        self.loss.update({k: z() for k in ("action_win", "action_floors", "action_hp")})
         self.kl, self.clipfrac, self.ratio_dev, self.n_pol = z(), z(), z(), z()
         self.ratio_dev0, self.n_pol0, self.clip0 = z(), z(), z()
         self.ent_k = torch.zeros(N_KIND_SLOTS, device=device)
@@ -3054,6 +3070,10 @@ class _Accum:
         self.ent_beh_c += ent_beh.sum()
         self.ent_base_c += base_ent.sum()
         self.n_c += mask.sum()
+
+    def add_action_outcomes(self, components: Sequence[Tensor]) -> None:
+        for key, component in zip(("action_win", "action_floors", "action_hp"), components):
+            self.loss[key] += component.detach()
 
     def grad_norm(self, g: float) -> None:
         self._gn.append(g)
