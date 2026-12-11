@@ -2,11 +2,13 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "py"))
 from spire.train import config_dict, load_config
+from spire.experiment_progress import publish_training
 
 
 def main():
@@ -17,12 +19,14 @@ def main():
     parser.add_argument("--run-name", default="multiobjective-v0115")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if Path(args.run_name).name != args.run_name or args.run_name in (".", ".."):
+        parser.error("run-name must be a single directory name")
     dist = args.dist.resolve()
     exe = dist / ("SpireHost.exe" if sys.platform == "win32" else "SpireHost")
     subprocess.run([str(exe), "--verify-dist"], check=True)
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
-    host_config = runs / "local-host.toml"
+    host_config = runs / f"{args.run_name}-host.toml"
     host_config.write_text(
         "command = " + json.dumps([str(exe), "--serve"]) + "\n"
         + "vocab = " + json.dumps(str(dist / "vocab/vocab.json")) + "\n"
@@ -32,12 +36,18 @@ def main():
     cfg = config_dict(load_config(ROOT / "py/configs/runs/multiobjective-local.toml"))
     cfg.update(run_name=args.run_name, run_root=str(runs), duration_s=args.duration, max_updates=args.max_updates)
     cfg["hosts"]["real_config"] = str(host_config)
-    config_file = runs / "local-training.json"
+    config_file = runs / f"{args.run_name}-training.json"
     config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     command = [sys.executable, "-B", "-m", "spire.train", "--config", str(config_file)]
     if args.resume:
         command.append("--resume")
-    return subprocess.call(command, cwd=ROOT / "py")
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    process = subprocess.Popen(command, cwd=ROOT / "py")
+    while process.poll() is None:
+        publish_training(runs / args.run_name, commit)
+        time.sleep(5)
+    publish_training(runs / args.run_name, commit, process.returncode)
+    return process.returncode
 
 
 if __name__ == "__main__":
