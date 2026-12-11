@@ -15,7 +15,7 @@ from spire.actor import wire_to_seed, seed_to_wire
 from spire.cycle import CycleBan
 from spire.evalpanel import load_policy_net
 from spire.host import HostConfig, HostProcess
-from spire.schema import ActionCol as A, G, Kind, MapNodeCol as M, Table, ResetFlag
+from spire.schema import ActionCol as A, G, Kind, MapNodeCol as M, Table, ResetFlag, Verb
 from spire.tokenize import batch_to
 from spire.train import load_config
 from evaluate_multiobjective import write_json
@@ -41,8 +41,10 @@ def main():
     parser.add_argument("--episodes", type=int, default=30)
     parser.add_argument("--interval", type=int, default=3600)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
     assert args.episodes > 0 and args.interval >= 60
+    assert args.checkpoint is None or args.once, "指定检查点仅用于单批诊断"
     torch.set_num_threads(2)
     cfg = load_config(args.run / "config.json")
     assert cfg.episodes.lineups == (("SILENT", 1.0),) and cfg.episodes.ascensions == ((0, 1.0),)
@@ -77,7 +79,7 @@ def main():
             batch_dir = output / str(time.time_ns())
             batch_dir.mkdir()
             checkpoint = batch_dir / "policy.pt"
-            shutil.copyfile(args.run / "ckpt/latest.pt", checkpoint)
+            shutil.copyfile(args.checkpoint or args.run / "ckpt/latest.pt", checkpoint)
             net, tok, version, extra = load_policy_net(checkpoint, device="cpu")
             if version == last_version:
                 checkpoint.unlink()
@@ -115,9 +117,10 @@ def main():
                             with torch.inference_mode():
                                 logits = net(batch_to(tok.collate([sample]), torch.device("cpu")))["logits"][0]
                                 action = int(torch.multinomial(logits.softmax(-1), 1))
-                            if int(frame.glob[G.KIND]) == Kind.MAP:
+                            # 地图界面也允许使用或丢弃药水，这些操作不计为选路。
+                            if int(frame.glob[G.KIND]) == Kind.MAP and int(frame.table(Table.ACTIONS)[action, A.VERB]) == Verb.TRAVEL:
                                 actions, nodes = frame.table(Table.ACTIONS), frame.table(Table.MAP_NODES)
-                                legal = [i for i, a in enumerate(actions) if int(a[A.SRC_TABLE]) == Table.MAP_NODES and torch.isfinite(logits[i])]
+                                legal = [i for i, a in enumerate(actions) if int(a[A.VERB]) == Verb.TRAVEL and int(a[A.SRC_TABLE]) == Table.MAP_NODES and torch.isfinite(logits[i])]
                                 assert action in legal
                                 names = tok.vocab["enum:MapPointType"].entries
                                 options = [names[int(nodes[int(actions[i, A.SRC_ROW]), M.POINT_TYPE])] for i in legal]
@@ -152,7 +155,11 @@ def main():
                 progress("running", "等待下一次检查点诊断")
                 time.sleep(30)
         progress("finished", "路线诊断完成")
-    except BaseException:
+    except BaseException as error:
+        if "report" in locals():
+            report.update(state="failed", updated=time.time(), error=str(error))
+            write_json(batch_dir / "result.json", report)
+            write_json(args.run / "route-monitor.json", report)
         progress("failed", "路线诊断失败，请检查日志")
         raise
 

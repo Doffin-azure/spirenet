@@ -11,7 +11,7 @@ routePanel.innerHTML='<h2>路线选择诊断</h2><p class="muted" id="route-sour
 document.querySelector("footer").before(routePanel);
 function routes(data){
   const r=data.routes;
-  text("route-source",r ? `${r.source} · 模型 ${r.version} · ${r.policy} · ${r.episodes}/${r.expected_episodes} 局 · ${r.state === "finished" ? "本批完成" : "采样中"} · 更新 ${new Date(r.updated*1000).toLocaleString("zh-CN")}` : "等待路线诊断数据；训练历史没有候选路线记录，无法补算。");
+  text("route-source",r ? `${r.source} · 模型 ${r.version} · ${r.policy} · ${r.episodes}/${r.expected_episodes} 局 · ${{finished:"本批完成",failed:"诊断失败，保留已采集数据",running:"采样中"}[r.state] || r.state} · 更新 ${new Date(r.updated*1000).toLocaleString("zh-CN")}` : "等待路线诊断数据；训练历史没有候选路线记录，无法补算。");
   $("route-rows").replaceChildren();
   for(const g of r?.groups || []){
     const tr=document.createElement("tr"), s=g.selected;
