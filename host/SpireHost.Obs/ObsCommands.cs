@@ -65,7 +65,7 @@ public static class ObsCommands
     /// </summary>
     public static readonly string[] ServeOptionNames =
     {
-        "serve", "pipe", "max-decisions", "turn-cap", "decision-cap", "verbose", "dread", "dread-telemetry", "allow-debug-options", "hp",
+        "serve", "pipe", "max-decisions", "turn-cap", "decision-cap", "permanent-deck-limit", "verbose", "dread", "dread-telemetry", "allow-debug-options", "hp",
         // process-level options of the executable
         "game-dir", "vocab-dir", "game-log", "patch-report",
     };
@@ -124,6 +124,7 @@ public static class ObsCommands
             MaxPolicyDecisions = a.GetLong("max-decisions", 100_000),
             MaxCombatTurns = a.GetInt("turn-cap", 500),
             DecisionCap = a.GetLong("decision-cap", 400_000),
+            PermanentDeckLimit = a.GetInt("permanent-deck-limit", 0),
             AllowDebugOptions = allowDebug,
             DebugForcedHp = allowDebug ? a.GetInt("hp", 0) : 0,
             Verbose = a.Has("verbose"),

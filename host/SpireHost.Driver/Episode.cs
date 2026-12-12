@@ -77,6 +77,7 @@ public sealed class EpisodeOptions
 
     /// <summary>Livelock guard: abort when the episode has had this many decision points (policy + auto).</summary>
     public long DecisionCap = 400_000;
+    public int PermanentDeckLimit;
 
     /// <summary>
     /// TEST ONLY (win-path fuzz, long-run coverage): force every seat's max and current HP at run start. 0 = off.

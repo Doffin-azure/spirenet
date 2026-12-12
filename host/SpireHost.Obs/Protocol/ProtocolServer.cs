@@ -129,6 +129,7 @@ public sealed class ServeOptions
     public long MaxPolicyDecisions = 100_000;
     public int MaxCombatTurns = 500;
     public long DecisionCap = 400_000;
+    public int PermanentDeckLimit;
 
     /// <summary>
     /// The process was started with --allow-debug-options (ruling A4). Only then are debug options honoured:
@@ -326,6 +327,7 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
             MaxPolicyDecisions = reset.MaxDecisions > 0 ? reset.MaxDecisions : _opt.MaxPolicyDecisions,
             MaxCombatTurns = _opt.MaxCombatTurns,
             DecisionCap = _opt.DecisionCap,
+            PermanentDeckLimit = _opt.PermanentDeckLimit,
             DebugForcedHp = forcedHp,
             // Multi-seat (erratum H5; no effect with one seat): team votes unless the RESET asks for every seat's vote,
             // UNDO_END_TURN only when the RESET asks for it.

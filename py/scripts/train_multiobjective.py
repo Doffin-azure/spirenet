@@ -18,6 +18,8 @@ def main():
     parser.add_argument("--max-updates", type=int)
     parser.add_argument("--run-name", default="multiobjective-v0115")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--permanent-deck-limit", type=int, default=0)
     args = parser.parse_args()
     if Path(args.run_name).name != args.run_name or args.run_name in (".", ".."):
         parser.error("run-name must be a single directory name")
@@ -27,8 +29,11 @@ def main():
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
     host_config = runs / f"{args.run_name}-host.toml"
+    if args.permanent_deck_limit < 0:
+        parser.error("permanent-deck-limit must be nonnegative")
+    host_args = ["--permanent-deck-limit", str(args.permanent_deck_limit)] if args.permanent_deck_limit else []
     host_config.write_text(
-        "command = " + json.dumps([str(exe), "--serve"]) + "\n"
+        "command = " + json.dumps([str(exe), "--serve", *host_args]) + "\n"
         + "vocab = " + json.dumps(str(dist / "vocab/vocab.json")) + "\n"
         + "catalog = " + json.dumps(str(dist / "vocab/catalog.json")) + "\n",
         encoding="utf-8",
@@ -39,8 +44,10 @@ def main():
     config_file = runs / f"{args.run_name}-training.json"
     config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     command = [sys.executable, "-B", "-m", "spire.train", "--config", str(config_file)]
-    if args.resume:
+    if args.resume or args.resume_from:
         command.append("--resume")
+    if args.resume_from:
+        command.extend(["--resume-from", str(args.resume_from.resolve(strict=True))])
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     progress_file = "web-progress-resume.json" if args.resume else "web-progress.json"
     process = subprocess.Popen(command, cwd=ROOT / "py")

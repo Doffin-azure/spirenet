@@ -822,6 +822,12 @@ internal sealed class RunDriver
             }
 
             // T: terminal
+            if (_opt.PermanentDeckLimit > 0 && run.Players.Any(p => p.Deck.Cards.Count > _opt.PermanentDeckLimit))
+            {
+                result.Outcome = EpisodeOutcome.Loss;
+                result.Killer = "PERMANENT_DECK_LIMIT";
+                return;
+            }
             if (run.IsGameOver)
             {
                 result.Outcome = run.CurrentRoom?.IsVictoryRoom == true ? EpisodeOutcome.Win : EpisodeOutcome.Loss;
@@ -2013,7 +2019,7 @@ internal sealed class RunDriver
                 result.FinalRoom = DescribeRoom(run.CurrentRoom);
                 result.ActDomains = new List<string?>(_actDomains);
                 result.Boss3Reached = _boss3Reached;
-                result.Killer = result.Outcome == EpisodeOutcome.Loss ? DescribeKiller(run.CurrentRoom) : null;
+                result.Killer ??= result.Outcome == EpisodeOutcome.Loss ? DescribeKiller(run.CurrentRoom) : null;
                 result.FinalHp = run.Players.Count > 0 ? run.Players[0].Creature.CurrentHp : 0;
                 result.FinalHps.Clear();
                 for (int s = 0; s < run.Players.Count; s++)

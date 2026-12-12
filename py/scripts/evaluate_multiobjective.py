@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -86,7 +87,11 @@ def main():
     dist = args.dist.resolve()
     exe = dist / ("SpireHost.exe" if sys.platform == "win32" else "SpireHost")
     subprocess.run([str(exe), "--verify-dist"], check=True, stdout=subprocess.DEVNULL)
-    host = HostProcess(HostConfig(command=(str(exe), "--serve"), transport="stdio",
+    saved_command = tomllib.loads(Path(cfg.hosts.real_config).read_text(encoding="utf-8"))["command"]
+    host_args = []
+    if "--permanent-deck-limit" in saved_command:
+        host_args = ["--permanent-deck-limit", str(int(saved_command[saved_command.index("--permanent-deck-limit") + 1]))]
+    host = HostProcess(HostConfig(command=(str(exe), "--serve", *host_args), transport="stdio",
                                   expected_hashes=(vocab.hash, catalog.hash), step_timeout=60., reset_timeout=120.))
     rooms = RoomIds.from_vocab(vocab)
     progress("running")
