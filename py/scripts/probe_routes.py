@@ -18,6 +18,8 @@ from spire.host import HostConfig, HostProcess
 from spire.schema import ActionCol as A, G, Kind, MapNodeCol as M, Table, ResetFlag, Verb
 from spire.tokenize import batch_to
 from spire.train import load_config
+from spire.victory_inventory import terminal_inventory
+from spire.schema import Result
 from evaluate_multiobjective import write_json
 
 
@@ -137,6 +139,9 @@ def main():
                         game = dict(seed=seed, terminal=bool(frame.is_terminal), result=int(frame.result),
                                     floor=int(frame.glob[G.TOTAL_FLOOR]))
                         games.append(game)
+                        if frame.is_terminal and frame.result == Result.WIN:
+                            game["victory_inventory"] = terminal_inventory(frame, tok.vocab)
+                            game["version"] = version
                         with (batch_dir / "episodes.jsonl").open("a", encoding="utf-8") as stream:
                             stream.write(json.dumps(game) + "\n")
                         total += 1

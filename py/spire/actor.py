@@ -127,6 +127,7 @@ from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_la
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
 from .rewards import Facts, frame_facts
+from .victory_inventory import terminal_inventory
 from .rollout import EpisodeMeta, Outcome, RolloutStore
 from .schema import (
     RESET_FLAGS_DEFAULT,
@@ -2694,6 +2695,7 @@ class Actor:
             combats_won=tg[_G_COMBATS] if tg is not None else -1, elites_won=tg[_G_ELITES] if tg is not None else -1,
             bosses_won=tg[_G_BOSSES] if tg is not None else -1,
             final_hp=env.final_hp, final_alive=env.final_alive, seat_deaths=env.seat_deaths,
+            victory_inventory=terminal_inventory(term, self.vocab) if result == "win" else {},
             act1=self._name(self._act_names, env.act1) if env.act1 >= 0 else "",
             action_verbs={Verb(v).name: n for v, n in env.action_verbs.items()}
             if env.decisions > LONG_EPISODE_DECISIONS else {},

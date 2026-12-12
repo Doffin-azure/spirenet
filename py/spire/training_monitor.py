@@ -90,6 +90,16 @@ def snapshot(run=None):
     stride = max(1, math.ceil(len(history) / 400))
     history = history[::stride] + (history[-1:] if stride > 1 else [])
     evaluation = read_json(root / "monitor-eval.json") or None
+    victories = [dict(e, source="training") for e in episodes if e.get("result") == "win"]
+    if evaluation:
+        victories.extend(dict(e, source="evaluation") for e in evaluation.get("victories", []))
+    for path in sorted((root / "route-probes").glob("*/episodes.jsonl")):
+        victories.extend(dict(e, source="route_probe", batch=path.parent.name)
+                         for e in read_rows(path) if e.get("terminal") and e.get("result") == 1)
+    for path in sorted((root / "victory-checks").glob("*/episodes.jsonl")):
+        victories.extend({**{k: v for k, v in e.items() if not k.startswith("raw_")},
+                          "source": "recording_check", "batch": path.parent.name}
+                         for e in read_rows(path) if e.get("win") is True)
     return {"status": status, "message": message, "run": root.name, "observed_at": now,
             "duration": duration, "elapsed": elapsed, "remaining": remaining,
             "eta": now + remaining if remaining is not None and status == "running" else None,
@@ -101,6 +111,7 @@ def snapshot(run=None):
             "recent_win_rate": sum(e.get("result") == "win" for e in recent) / len(recent) if recent else None,
             "losses": losses, "history": history, "eval": evaluation,
             "routes": read_json(root / "route-monitor.json") or None,
+            "victories": victories,
             "errors": {k: state.get(k, 0) for k in ("crashes", "timeouts", "aborted", "lost")}}
 
 

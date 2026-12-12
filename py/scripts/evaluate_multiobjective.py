@@ -21,6 +21,7 @@ from spire.schema import Result, ResetFlag
 from spire.tokenize import Tokenizer, batch_to
 from spire.train import build_net, load_config, load_vocab
 from spire.training_monitor import interval
+from spire.victory_inventory import terminal_inventory
 
 
 NAMES = ("damage_per_turn", "block_per_turn", "draw_per_turn", "floors_left", "hp_post", "win_probability")
@@ -137,6 +138,9 @@ def main():
                           floor=frame_facts(frame).total_floor, decisions=n,
                           terminal_reason=frame_facts(frame).terminal_reason)
             rows.append(record)
+            if record["win"]:
+                record["victory_inventory"] = terminal_inventory(frame, vocab)
+                record["version"] = version
             with (output / "episodes.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(record) + "\n")
             progress("running")
@@ -146,6 +150,7 @@ def main():
                          for name, s in zip(NAMES, values)} for group, values in sums.items()}
         wins = sum(r["win"] for r in rows)
         report = dict(wins=wins, episodes=len(rows), win_rate=wins / len(rows),
+                      victories=[r for r in rows if r["win"]],
                       win_interval=interval(wins, len(rows)), mean_floor=float(np.mean([r["floor"] for r in rows])),
                       predictions=metrics, policy="initial greedy" if args.checkpoint is None else "EMA greedy",
                       version=version, seconds=time.time() - started, commit=commit,
