@@ -304,3 +304,18 @@ def test_reasonless_loss_is_a_death(R: dict[str, int], rooms: RoomIds) -> None:
     """TERMINAL_REASON NONE (hosts predating errata-v1) keeps the old reading: RESULT=LOSS is a death."""
     frames = run_frames(R, Result.WIN)[:-1] + [terminal_frame(Result.LOSS, 3, R["Boss"], [0], reason=0, steps=10)]
     assert episode_targets([frame_facts(f) for f in frames], rooms, CFG).outcome == Outcome.LOSS
+
+def test_poison_onset_bonus_once_per_floor(rooms: RoomIds) -> None:
+    from spire.rewards import Facts
+    from spire.rollout import reward_groups
+    from spire.schema import MsgType
+
+    start = Facts(MsgType.OBS, Result.IN_PROGRESS, Kind.COMBAT, 1, rooms.elite,
+                  True, 1.0, 1, False)
+    sequence = [(1, False), (1, True), (1, False), (1, True),
+                (2, False), (2, True)]
+    facts = [start._replace(total_floor=floor, poisoned_enemy=active) for floor, active in sequence]
+    guided = episode_targets(facts, rooms, RewardConfig(poison_event_bonus=0.01))
+    control = episode_targets(facts, rooms)
+    np.testing.assert_allclose(guided.rewards - control.rewards, [0.01, 0, 0, 0, 0.01])
+    np.testing.assert_allclose(reward_groups(guided).sum(axis=1), guided.rewards)

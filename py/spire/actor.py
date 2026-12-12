@@ -1975,7 +1975,8 @@ class Actor:
                 env.cycle.observe(frame, samples[i], extra_bans=plan_bans)
         t1 = time.perf_counter_ns()
         clock.add(_ENCODE, t1 - t0)
-        facts = [frame_facts(f) for f in frames]
+        observe_poison = self.store is not None and self.store.reward_cfg.poison_event_bonus > 0
+        facts = [frame_facts(f, observe_poison=observe_poison) for f in frames]
         n_act = np.fromiter((f.n_actions for f in frames), np.int64, len(frames))
         t2 = time.perf_counter_ns()
         clock.add(_FACTS, t2 - t1)

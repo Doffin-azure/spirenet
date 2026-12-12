@@ -80,6 +80,8 @@ from .schema import (
     N_COLS,
     TRUNCATION_REASONS,
     VOCAB_UNK,
+    CreatureCol,
+    CreatureKind,
     FrameFlag,
     G,
     MsgType,
@@ -114,6 +116,7 @@ class Facts(NamedTuple):
     draw_total: int = 0
     combat_round: int = 0
     outcomes_version: int = 0
+    poisoned_enemy: bool = False
 
     @property
     def terminal(self) -> bool:
@@ -176,7 +179,7 @@ assert _G_KIND < _G_FLOOR < _G_ROOM < _G_IC < _G_ELITES < _G_BOSSES < _G_REASON
 _FACT_G, _FACT_OFF = _gather_struct((_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_ELITES, _G_BOSSES, _G_REASON))
 
 
-def frame_facts(frame: Frame) -> Facts:
+def frame_facts(frame: Frame, *, observe_poison: bool = False) -> Facts:
     """Extract :class:`Facts` from an OBS or TERMINAL frame."""
     msg = frame.msg_type
     if msg != _OBS and msg != _TERMINAL:
@@ -188,10 +191,16 @@ def frame_facts(frame: Frame) -> Facts:
         hp = _team_hp_lists(v[_S_HP::_SEAT_W], v[_S_MAX::_SEAT_W])
     else:
         hp = team_hp_fraction(frame.table(Table.SEATS))
+    poisoned = False
+    if observe_poison and ic and msg == _OBS:
+        creatures = frame.table(Table.CREATURES)
+        poisoned = bool(np.any((creatures[:, CreatureCol.KIND] == CreatureKind.ENEMY)
+                               & (creatures[:, CreatureCol.ALIVE] > 0)
+                               & (creatures[:, CreatureCol.POISON_NEXT_TURN] > 0)))
     return Facts(msg, frame.result, kind, floor, room, bool(ic), hp, frame.n_actions, bool(frame.flags & _F_OVF),
                  elites, bosses, reason if msg == _TERMINAL else 0,
                  int(frame.glob[23]), int(frame.glob[62]), int(frame.glob[63]),
-                 int(frame.header[15]) & 0xFFFFFF, int(frame.header[15]) >> 24)
+                 int(frame.header[15]) & 0xFFFFFF, int(frame.header[15]) >> 24, poisoned)
 
 
 @dataclass(frozen=True)
@@ -222,7 +231,11 @@ class RewardConfig:
     kills: str = "counters"  # "counters": host GLOBAL[ELITES_WON / BOSSES_WON]; "rooms": inferred (old rule)
     caps_as_failure: bool = True  # policy-caused caps: death reward, zero terminal potential, no bootstrap
 
+    poison_event_bonus: float = 0.0
+
     def __post_init__(self) -> None:
+        if not np.isfinite(self.poison_event_bonus) or self.poison_event_bonus < 0:
+            raise ValueError("poison_event_bonus must be finite and nonnegative")
         if self.kills not in ("counters", "rooms"):
             raise ValueError(f"RewardConfig.kills must be 'counters' or 'rooms', got {self.kills!r}")
 
@@ -331,6 +344,14 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
         "terminal": np.zeros(n - 1),
         "hp": cfg.gamma * phi[1:] - phi[:-1],
     }
+    if cfg.poison_event_bonus:
+        # Reward the first observed onset per floor. A full prefix is available at release.
+        poison = F[:, Facts._fields.index("poisoned_enemy")].astype(bool)
+        onsets = np.flatnonzero(continues & ~poison[:-1] & poison[1:])
+        _, first = np.unique(floor[onsets], return_index=True)
+        bonus = np.zeros(n - 1)
+        bonus[onsets[first]] = cfg.poison_event_bonus
+        comp["poison_event"] = bonus
     if finished:
         comp["terminal"][-1] = cfg.win if outcome == Outcome.WIN else cfg.death
     rewards = sum(comp.values(), np.zeros(n - 1))

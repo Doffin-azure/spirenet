@@ -53,6 +53,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--episodes", type=int, default=100)
+    parser.add_argument("--observe-poison", action="store_true")
     args = parser.parse_args()
     cfg = load_config(args.config)
     # 此评估器明确支持当前单人、无历史的配置，避免静默漏掉策略输入。
@@ -105,7 +106,7 @@ def main():
             facts, predicted, reference = [], [], []
             while not frame.is_terminal and len(predicted) < cfg.actor.max_episode_decisions:
                 assert not frame_problems(frame), frame_problems(frame)
-                facts.append(frame_facts(frame))
+                facts.append(frame_facts(frame, observe_poison=args.observe_poison))
                 sample = tok.encode(frame)
                 if tok.config.cycle_ban:
                     cycle.observe(frame, sample)
@@ -122,7 +123,7 @@ def main():
                 if len(predicted) % 100 == 0:
                     progress("running")
             if frame.is_terminal:
-                facts.append(frame_facts(frame))
+                facts.append(frame_facts(frame, observe_poison=args.observe_poison))
             assert predicted, "episode contains no decisions"
             target = episode_targets(facts, rooms, cfg.rewards)
             n = len(predicted)
@@ -142,6 +143,8 @@ def main():
                           terminal=bool(frame.is_terminal), result=int(frame.result),
                           floor=frame_facts(frame).total_floor, decisions=n,
                           terminal_reason=frame_facts(frame).terminal_reason)
+            if args.observe_poison:
+                record["poison_floors"] = len({f.total_floor for f in facts if f.poisoned_enemy})
             rows.append(record)
             if record["win"]:
                 record["victory_inventory"] = terminal_inventory(frame, vocab)

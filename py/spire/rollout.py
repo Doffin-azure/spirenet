@@ -197,7 +197,7 @@ def reward_groups(t: EpisodeTargets) -> F64:
     zero = np.zeros_like(term)
     win = term if t.outcome == Outcome.WIN else zero
     surv = c["hp"] + (term if t.outcome == Outcome.LOSS else zero)
-    return np.stack([win, c["floor"] + c["elite"] + c["boss"], surv], 1)
+    return np.stack([win, c["floor"] + c["elite"] + c["boss"] + c.get("poison_event", 0), surv], 1)
 
 
 # =========================================================================== actor-side store
